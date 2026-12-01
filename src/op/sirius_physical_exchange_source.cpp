@@ -34,13 +34,15 @@
 #include <map>
 #include <mutex>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace sirius::op {
 
 struct sirius_physical_exchange_source::state {
   std::mutex mutex;
-  std::set<exchange::rank_t> const senders;
+  /// The ranks that send, or how many of the world's ranks do.
+  std::variant<std::set<exchange::rank_t>, std::size_t> const senders;
   bool const ordered;
   /// Unordered: the repository of the port from this rank's sink, once wired. Batches queued
   /// there can be spilled under memory pressure; a deque outside any repository cannot.
@@ -62,13 +64,29 @@ struct sirius_physical_exchange_source::state {
   /// Whether a task has taken any batch from this source.
   bool delivered = false;
 
-  state(std::set<exchange::rank_t> sender_ranks, bool is_ordered)
-    : senders(std::move(sender_ranks)), ordered(is_ordered)
+  state(std::variant<std::set<exchange::rank_t>, std::size_t> expected, bool is_ordered)
+    : senders(std::move(expected)), ordered(is_ordered)
   {
   }
 
+  [[nodiscard]] std::size_t sender_count() const
+  {
+    auto const* ranks = std::get_if<std::set<exchange::rank_t>>(&senders);
+    return ranks != nullptr ? ranks->size() : std::get<std::size_t>(senders);
+  }
+
+  /// Under mutex. Whether @p from may still send: a known sender, or with only a count known, any
+  /// rank while fewer than that many others have ended.
+  [[nodiscard]] bool expects(exchange::rank_t from) const
+  {
+    if (auto const* ranks = std::get_if<std::set<exchange::rank_t>>(&senders)) {
+      return ranks->contains(from);
+    }
+    return ended.contains(from) || !all_ended();
+  }
+
   /// Under mutex.
-  [[nodiscard]] bool all_ended() const { return ended.size() == senders.size(); }
+  [[nodiscard]] bool all_ended() const { return ended.size() == sender_count(); }
 
   /// Under mutex.
   [[nodiscard]] bool unordered_empty() const
@@ -82,7 +100,7 @@ struct sirius_physical_exchange_source::state {
   /// and an aggregate there would make a row of nothing.
   [[nodiscard]] bool owes_empty_batch() const
   {
-    return gpu != nullptr && !senders.empty() && !delivered && !error && all_ended() &&
+    return gpu != nullptr && sender_count() != 0 && !delivered && !error && all_ended() &&
            unordered_empty() && held.empty();
   }
 
@@ -121,7 +139,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
   {
     {
       std::lock_guard lock{s->mutex};
-      if (!s->senders.contains(from) || s->ended.contains(from)) {
+      if (!s->expects(from) || s->ended.contains(from)) {
         s->error = std::make_exception_ptr(
           sirius::internal_exception("exchange source: an unexpected batch from rank {}", from));
       } else if (s->ordered) {
@@ -143,7 +161,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
     bool done = false;
     {
       std::lock_guard lock{s->mutex};
-      if (!s->senders.contains(from)) { return; }
+      if (!s->expects(from)) { return; }
       s->ended.insert(from);
       done = s->all_ended();
     }
@@ -170,18 +188,54 @@ sirius_physical_exchange_source::sirius_physical_exchange_source(
   exchange::stream_id stream,
   std::set<exchange::rank_t> senders,
   bool ordered)
+  : sirius_physical_exchange_source(std::move(types),
+                                    estimated_cardinality,
+                                    std::move(service),
+                                    stream,
+                                    std::make_shared<state>(std::move(senders), ordered))
+{
+}
+
+std::unique_ptr<sirius_physical_exchange_source> sirius_physical_exchange_source::with_sender_count(
+  duckdb::vector<sirius::logical_type> types,
+  std::size_t estimated_cardinality,
+  std::shared_ptr<exchange::exchange_service> service,
+  exchange::stream_id stream,
+  std::size_t sender_count,
+  bool ordered)
+{
+  return std::unique_ptr<sirius_physical_exchange_source>(
+    new sirius_physical_exchange_source(std::move(types),
+                                        estimated_cardinality,
+                                        std::move(service),
+                                        stream,
+                                        std::make_shared<state>(sender_count, ordered)));
+}
+
+sirius_physical_exchange_source::sirius_physical_exchange_source(
+  duckdb::vector<sirius::logical_type> types,
+  std::size_t estimated_cardinality,
+  std::shared_ptr<exchange::exchange_service> service,
+  exchange::stream_id stream,
+  std::shared_ptr<state> state)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::EXCHANGE_SOURCE, std::move(types), estimated_cardinality),
     _service(std::move(service)),
     _stream(stream),
-    _state(std::make_shared<state>(std::move(senders), ordered))
+    _state(std::move(state))
 {
   if (!_service) { throw sirius::invalid_input_exception("exchange source: no exchange service"); }
-  for (auto const r : _state->senders) {
-    if (r >= _service->world_size()) {
-      throw sirius::invalid_input_exception(
-        "exchange source: sender rank {} of {}", r, _service->world_size());
+  if (auto const* ranks = std::get_if<std::set<exchange::rank_t>>(&_state->senders)) {
+    for (auto const r : *ranks) {
+      if (r >= _service->world_size()) {
+        throw sirius::invalid_input_exception(
+          "exchange source: sender rank {} of {}", r, _service->world_size());
+      }
     }
+  } else if (_state->sender_count() > _service->world_size()) {
+    throw sirius::invalid_input_exception("exchange source: {} senders in a world of {}",
+                                          _state->sender_count(),
+                                          _service->world_size());
   }
   _service->attach(_stream, std::make_shared<receiver>(_state));
 }
