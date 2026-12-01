@@ -1948,8 +1948,8 @@ ORDER BY RainToday;
   </doc-claim>
 
   <doc-claim>
-    <p>A scan of some pinned files reads from the pin.</p>
-    <doc-code src="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" lines="435-452" hl="450-452" caption="This is the one unit test that fails on the integration branch." file="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" start="435" sha="4a5fe1fa3"><script type="text/plain">TEST_CASE_METHOD(DomainEvidenceFixture,
+    <p>A scan of some pinned files reads the files, as on <code>main</code>.</p>
+    <doc-code src="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" lines="435-452" hl="450-452" caption="This test passes now. The branch does not serve a file subset from a pin." file="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" start="435" sha="9dbae56d5"><script type="text/plain">TEST_CASE_METHOD(DomainEvidenceFixture,
                  "pinned domain evidence requires the complete file set",
                  "[integration][gpu_execution][dynamic_filter][domain_evidence]")
 {
@@ -1967,12 +1967,12 @@ ORDER BY RainToday;
   check(query(directory.file_literal("part-b.parquet"), 95),
         {.rows = 90, .known_domain = false, .served_from_pin = false},
         {"part-b.parquet"});</script>
-      <doc-pin line="451" tone="risk" title="main expects a file read">The starrocks branch serves this scan from the pin.</doc-pin>
+      <doc-pin line="451" tone="ok" title="main expects a file read"></doc-pin>
     </doc-code>
     <doc-ask id="pin">
       <p>Which behaviour must a scan of some pinned files have?</p>
-      <label><input type="radio" name="pin" value="pin" checked> It reads from the pin, with no domain evidence <small>the test changes to <code>served_from_pin = true</code></small></label>
-      <label><input type="radio" name="pin" value="files"> It reads the files, as on <code>main</code> <small>a CN cannot use a pin for a file subset</small></label>
+      <label><input type="radio" name="pin" value="files" checked> It reads the files, as on <code>main</code> <small>a CN cannot use a pin for a file subset</small></label>
+      <label><input type="radio" name="pin" value="pin"> It reads from the pin, with no domain evidence <small>the test changes to <code>served_from_pin = true</code></small></label>
     </doc-ask>
   </doc-claim>
 </doc-claim>
@@ -2010,7 +2010,7 @@ Output "result"
 + **decodes_weather_fixtures**()               @ experimental/starrocks/crates/starrocks-plan-translator/tests/fixtures.rs:1   -- unit test
 </script>
     
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:371" data-start="365" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:371" data-start="365" data-sha="9dbae56d5">
         Ok(Self::exec_plan_result(status).into())
     }
 
@@ -2025,7 +2025,7 @@ Output "result"
         // Like `exec_plan_fragment`, an instance can run a fragment on the GPU, so offload to a
         // blocking worker rather than blocking the BRPC current-thread runtime.
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:595" data-start="589" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:595" data-start="589" data-sha="9dbae56d5">
     }
 
     /// Runs one fragment, or registers it as a receiver that runs once all its exchange senders
@@ -2054,7 +2054,16 @@ Output "result"
 +   **StagePlan::describe**()                  @ experimental/starrocks/crates/starrocks-plan-translator/src/stage_plan.rs:1   -- prints the notation
 </script>
     
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2822" data-start="2816" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/stage_plan.rs:1" data-start="1" data-sha="9dbae56d5">
+//! One query's fragment instances joined into a plan of stages.
+//!
+//! The FE splits a query into fragments and sends each compute node one
+//! `TExecPlanFragmentParams` per fragment instance, so no CN holds the whole query.
+//! [`StagePlan::from_instances`] joins every instance of one query into one plan, and
+//! [`StagePlan::describe`] prints it in the notation of the libsirius design book:
+//!
+</script>
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2822" data-start="2816" data-sha="9dbae56d5">
                 })
             })
             .collect()
@@ -2069,7 +2078,7 @@ Output "result"
             .as_ref()
             .and_then(|fragment| fragment.plan.as_ref())
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2141" data-start="2135" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2141" data-start="2135" data-sha="9dbae56d5">
                 .into());
         }
         let exec = params
@@ -2084,7 +2093,7 @@ Output "result"
         let (broadcast, hash_keys) = Self::sink_mode(
             stream_sink.output_partition.type_,
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2343" data-start="2337" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2343" data-start="2337" data-sha="9dbae56d5">
         shipped
     }
 
@@ -2099,7 +2108,8 @@ Output "result"
         let hash_keys = match partition {
             _ if destinations == 1 => Vec::new(),
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:326" data-start="320" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:326" data-start="320" data-sha="9dbae56d5">
+            names
         } else {
             translated.output_names(&desc)?
         };
@@ -2112,7 +2122,6 @@ Output "result"
             .and_then(|sink| sink.stream_sink.as_ref())
             .map(|stream_sink| &stream_sink.output_partition)
         {
-            Some(partition) if partition.type_ == TPartitionType::HASH_PARTITIONED => {
 </script></doc-calls>
   </doc-claim>
 
@@ -2189,7 +2198,8 @@ stage S2 worker frag1#0 rank 2
 +   declare_exchange_input(stream, id, sender_count)        @ experimental/starrocks/src/engine.rs:477
 </script>
     
-<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:249" data-start="243" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:249" data-start="243" data-sha="9dbae56d5">
+    ) -> Result<TranslatedPlan> {
         self.translate_fragment_with_inputs(params, exchange_inputs, &[])
     }
 
@@ -2202,9 +2212,8 @@ stage S2 worker frag1#0 rank 2
         exchange_inputs: &[ExchangeInput],
         filter_inputs: &[runtime_filter::FilterInput],
     ) -> Result<TranslatedPlan> {
-        let fragment = params
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/node_translator.rs:746" data-start="740" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/node_translator.rs:746" data-start="740" data-sha="9dbae56d5">
 /// An exchange is a fragment boundary: the receiver has nothing of its own to read, so the
 /// compute node binds one [`ExchangeInput`] per exchange node, naming the engine view
 /// (`sirius_stream_<node_id>`) the input stream is read through. The read's schema comes from
@@ -2219,7 +2228,8 @@ fn translate_exchange(
     expect_children(node, &children, 0)?;
     let exchange = node
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:326" data-start="320" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:326" data-start="320" data-sha="9dbae56d5">
+            names
         } else {
             translated.output_names(&desc)?
         };
@@ -2232,9 +2242,8 @@ fn translate_exchange(
             .and_then(|sink| sink.stream_sink.as_ref())
             .map(|stream_sink| &stream_sink.output_partition)
         {
-            Some(partition) if partition.type_ == TPartitionType::HASH_PARTITIONED => {
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:643" data-start="637" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:643" data-start="637" data-sha="9dbae56d5">
         self.log_leak_counters("fragment");
         result
     }
@@ -2249,7 +2258,7 @@ fn translate_exchange(
         let dump_seq = Self::dump_fragment(&params);
         // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2141" data-start="2135" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:2141" data-start="2135" data-sha="9dbae56d5">
                 .into());
         }
         let exec = params
@@ -2264,7 +2273,7 @@ fn translate_exchange(
         let (broadcast, hash_keys) = Self::sink_mode(
             stream_sink.output_partition.type_,
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:536" data-start="530" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:536" data-start="530" data-sha="9dbae56d5">
         }
         None => warn!("an input stream row count is unknown; planning without cardinalities"),
     }
@@ -2279,7 +2288,7 @@ fn translate_exchange(
             .declare_output_broadcast()
             .map_err(|err| format!("failed to declare the broadcast output mode: {err}"))?;
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:477" data-start="471" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:477" data-start="471" data-sha="9dbae56d5">
 
     let mut sender_rows = Vec::with_capacity(planned.stream_inputs.len());
     for schema in planned.stream_inputs {
@@ -2325,7 +2334,7 @@ fn translate_exchange(
     </doc-code>
     <doc-claim at="src/exec/streaming_fragment.cpp:303">
       <p><b>streaming_fragment.cpp:303</b> · make_streaming_sink()</p>
-      <doc-code src="src/exec/streaming_fragment.cpp" lines="303-323" hl="317" file="src/exec/streaming_fragment.cpp" start="303" sha="4a5fe1fa3"><script type="text/plain">duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_streaming_sink(
+      <doc-code src="src/exec/streaming_fragment.cpp" lines="303-323" hl="317" file="src/exec/streaming_fragment.cpp" start="303" sha="9dbae56d5"><script type="text/plain">duckdb::unique_ptr<op::sirius_physical_operator> streaming_fragment::make_streaming_sink(
   duckdb::unique_ptr<op::sirius_physical_operator> subtree)
 {
   auto types       = subtree->types;
@@ -2365,7 +2374,9 @@ fn translate_exchange(
 ~   rank scan share                            @ src/planner/distributed_plan.cpp:540   -- the scan ranges of the FE are the share
 </script>
     
-<script type="text/plain" data-excerpt="include/sirius/ffi.hpp:599" data-start="593" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="include/sirius/ffi.hpp:599" data-start="593" data-sha="9dbae56d5">
+/// Create a [`Context`] with a ring exchange (see RingExchange), configured from the YAML file at
+/// `config_path`, or from built-in defaults when it is empty. The rings, `send_bytes` and
 /// `recv_bytes` of `frame_bytes` frames, are allocated on the current CUDA device before the
 /// engine's GPU pool. Batches landing from peers may hold up to `gpu_landing_fraction` of the GPU
 /// space and `host_landing_bytes` of the host tier until their receivers take them; beyond that
@@ -2377,10 +2388,8 @@ SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_ring(const std::str
                                                                   std::uint64_t send_bytes,
                                                                   std::uint64_t recv_bytes,
                                                                   double gpu_landing_fraction,
-                                                                  std::uint64_t host_landing_bytes,
-                                                                  std::uint64_t disk_writers);
 </script>
-<script type="text/plain" data-excerpt="src/exchange/distributed_session.hpp:51" data-start="45" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="src/exchange/distributed_session.hpp:51" data-start="45" data-sha="9dbae56d5">
  * Thread-safe. No call holds the internal lock while it waits on the exchange.
  */
 class distributed_session {
@@ -2395,7 +2404,7 @@ class distributed_session {
 
     /// The exchange settings of @p params.
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/lib.rs:171" data-start="165" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/lib.rs:171" data-start="165" data-sha="9dbae56d5">
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         Ok(Self::new(value))
     }
@@ -2410,14 +2419,14 @@ pub struct ComputeNodeConfig {
     #[arg(long, default_value_t = 9050)]
     pub heartbeat_port: u16,
 </script>
-<script type="text/plain" data-excerpt="src/planner/sirius_physical_plan_generator.cpp:2442" data-start="2436" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="src/planner/sirius_physical_plan_generator.cpp:2442" data-start="2436" data-sha="9dbae56d5">
   prepare_scan_statement(*plan, op_params, context);
   insert_gpu_pipeline_operators_recursive(
     plan, op_params, context, sirius_ctx.get(), contract_provenance);
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
-  if (op_params.distributed()) {
+  if (op_params.plans_exchanges()) {
     // The scans above took this rank's share; without the exchanges each rank's answer is partial.
     if (!sirius_ctx) {
       throw sirius::internal_exception(
@@ -2425,7 +2434,7 @@ pub struct ComputeNodeConfig {
     }
     auto* gpu = sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
 </script>
-<script type="text/plain" data-excerpt="src/planner/sirius_physical_plan_generator.cpp:2449" data-start="2443" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="src/planner/sirius_physical_plan_generator.cpp:2449" data-start="2443" data-sha="9dbae56d5">
     // The scans above took this rank's share; without the exchanges each rank's answer is partial.
     if (!sirius_ctx) {
       throw sirius::internal_exception(
@@ -2440,7 +2449,7 @@ pub struct ComputeNodeConfig {
   }
 }
 </script>
-<script type="text/plain" data-excerpt="src/planner/distributed_plan.cpp:540" data-start="534" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="src/planner/distributed_plan.cpp:540" data-start="534" data-sha="9dbae56d5">
              });
   };
   if (std::any_of(info.column_ids.begin(), info.column_ids.end(), names_a_file)) {
@@ -2457,7 +2466,7 @@ pub struct ComputeNodeConfig {
 </script></doc-calls>
     <doc-claim at="src/planner/sirius_physical_plan_generator.cpp:2442">
       <p><b>sirius_physical_plan_generator.cpp:2442</b> · the distributed branch</p>
-      <doc-code src="src/planner/sirius_physical_plan_generator.cpp" lines="2442-2454" hl="2449" file="src/planner/sirius_physical_plan_generator.cpp" start="2442" sha="4a5fe1fa3"><script type="text/plain">  if (op_params.distributed()) {
+      <doc-code src="src/planner/sirius_physical_plan_generator.cpp" lines="2442-2454" hl="2449" file="src/planner/sirius_physical_plan_generator.cpp" start="2442" sha="9dbae56d5+wt"><script type="text/plain">  if (op_params.plans_exchanges()) {
     // The scans above took this rank's share; without the exchanges each rank's answer is partial.
     if (!sirius_ctx) {
       throw sirius::internal_exception(
@@ -2492,44 +2501,44 @@ pub struct ComputeNodeConfig {
     </doc-code>
     <doc-claim at="src/op/sirius_physical_exchange_sink.cpp:227">
       <p><b>sirius_physical_exchange_sink.cpp:227</b> · route()</p>
-      <doc-code src="src/op/sirius_physical_exchange_sink.cpp" lines="227-251" hl="244,250" file="src/op/sirius_physical_exchange_sink.cpp" start="227" sha="4a5fe1fa3"><script type="text/plain">  if (_spec.routing == mode::gather) {
-    slices[_spec.target] = _spec.target == _service->rank() ? handle : whole();
+      <doc-code src="src/op/sirius_physical_exchange_sink.cpp" lines="227-251" hl="244,250" file="src/op/sirius_physical_exchange_sink.cpp" start="227" sha="9dbae56d5+wt"><script type="text/plain">}
+
+std::vector<std::shared_ptr<cucascade::data_batch>> sirius_physical_exchange_sink::route(
+  cucascade::read_only_data_batch const& batch,
+  std::shared_ptr<cucascade::data_batch> const& handle,
+  ::cuda::stream_ref stream)
+{
+  using mode       = exchange_spec::mode;
+  auto const ranks = _targets.size();
+  std::vector<std::shared_ptr<cucascade::data_batch>> slices(ranks);
+  // The transport sends whole buffers: a sliced batch going to a peer is copied here, once,
+  // under the task's reservation, rather than by the transport once per peer.
+  auto const whole = [&]() -> std::shared_ptr<cucascade::data_batch> {
+    auto const view = get_cudf_table_view(batch);
+    if (!exchange::is_sliced(view)) { return handle; }
+    auto* space = batch.get_memory_space();
+    auto owned  = std::make_unique<cudf::table>(view, stream, space->get_default_allocator());
+    return make_data_batch(std::move(owned), *space, stream, batch_telemetry());
+  };
+  if (ranks == 1) {
+    slices[0] = _targets[0] == _service->rank() ? handle : whole();
     return slices;
   }
-  if (_spec.routing == mode::broadcast || ranks == 1) {
-    // Each rank's transport copies what it sends; this rank keeps the batch itself.
-    std::fill(slices.begin(), slices.end(), ranks == 1 ? handle : whole());
-    return slices;
-  }
-  auto* space = batch.get_memory_space();
-  if (space == nullptr) {
-    throw sirius::internal_exception("exchange sink: the input batch is not resident");
-  }
-  if (_spec.routing == mode::hash) {
-    auto parts = gpu_partition_impl::hash_partition(batch,
-                                                    _spec.key_columns,
-                                                    _spec.key_cast_types,
-                                                    static_cast<int>(ranks),
-                                                    stream,
-                                                    *space,
-                                                    batch_telemetry(),
-                                                    _spec.hash_seed);
-    for (std::size_t r = 0; r < parts.size(); ++r) {
-      slices[r] = std::move(parts[r]);
-    }</script>
+  if (_spec.routing == mode::broadcast) {
+    // Each rank's transport copies what it sends; this rank keeps the batch itself.</script>
         <doc-pin line="244" tone="warn" title="Must be targets.size() parts"></doc-pin>
         <doc-pin line="250" tone="warn" title="Part i must go to targets[i]"></doc-pin>
       </doc-code>
     </doc-claim>
     <doc-claim at="src/op/sirius_physical_exchange_sink.cpp:342">
       <p><b>sirius_physical_exchange_sink.cpp:342</b> · on_finalize_operator()</p>
-      <doc-code src="src/op/sirius_physical_exchange_sink.cpp" lines="342-348" hl="346" file="src/op/sirius_physical_exchange_sink.cpp" start="342" sha="4a5fe1fa3"><script type="text/plain">  if (_spec.routing == exchange_spec::mode::gather) {
-    end_to(_spec.target);
-    return;
-  }
-  for (exchange::rank_t r = 0; r < _service->world_size(); ++r) {
-    end_to(r);
-  }</script>
+      <doc-code src="src/op/sirius_physical_exchange_sink.cpp" lines="342-348" hl="346" file="src/op/sirius_physical_exchange_sink.cpp" start="342" sha="9dbae56d5+wt"><script type="text/plain">}
+
+void sirius_physical_exchange_sink::on_finalize_operator()
+{
+  // Every receiving rank is told, even after a close to another fails. A failed close aborts the
+  // query on every rank, so no receiver waits for an end that will not come; rethrowing instead
+  // would leave this pipeline half finalized.</script>
         <doc-pin line="346" tone="warn" title="The end must go to the targets only"></doc-pin>
       </doc-code>
     </doc-claim>
@@ -2537,7 +2546,7 @@ pub struct ComputeNodeConfig {
 
   <doc-claim>
     <p>An exchange source ends after the sender count of the FE.</p>
-    <doc-code src="src/op/sirius_physical_exchange_source.hpp" lines="54-62" hl="61" caption="A second constructor takes a count." file="src/op/sirius_physical_exchange_source.hpp" start="54" sha="4a5fe1fa3"><script type="text/plain">  /// @param senders The ranks that send on @p stream: every rank, or none on a rank a gather
+    <doc-code src="src/op/sirius_physical_exchange_source.hpp" lines="54-62" hl="61" caption="A second constructor takes a count." file="src/op/sirius_physical_exchange_source.hpp" start="54" sha="9dbae56d5+wt"><script type="text/plain">  /// @param senders The ranks that send on @p stream: every rank, or none on a rank a gather
   ///        does not target.
   /// @param ordered Release by (rank, batch) once every sender has ended.
   sirius_physical_exchange_source(duckdb::vector<sirius::logical_type> types,
@@ -2577,7 +2586,9 @@ running   -error->  failed    : error
 
   <doc-claim>
     <p>Several fragments of one context run at the same time.</p>
-    <doc-code src="include/sirius/ffi.hpp" lines="410-420" hl="418-419" file="include/sirius/ffi.hpp" start="410" sha="4a5fe1fa3"><script type="text/plain">/// A fragment is either **intermediate** (declares output streams, rooted in a streaming sink)
+    <doc-code src="include/sirius/ffi.hpp" lines="410-420" hl="418-419" file="include/sirius/ffi.hpp" start="410" sha="9dbae56d5+wt"><script type="text/plain">/// One plan fragment of a multi-fragment query, executed on this process's [`Context`].
+///
+/// A fragment is either **intermediate** (declares output streams, rooted in a streaming sink)
 /// or a **result** fragment (no output streams, produces Arrow). Both kinds may declare input
 /// streams fed by other fragments without copying.
 ///
@@ -2585,15 +2596,13 @@ running   -error->  failed    : error
 /// drain via relay_from or result_to_arrow.
 ///
 /// Any number of fragments may be built before any runs; run them in any order where each
-/// source runs before its receiver's relay_from. build(), run() and Context::execute_substrait
-/// execute one at a time per Context: a concurrent call waits for the one in progress. run() and
-/// destruction may happen on a thread other than build()'s. Context::interrupt() cancels a run</script>
+/// source runs before its receiver's relay_from. build(), run() and Context::execute_substrait</script>
       <doc-pin line="419" tone="risk" title="One run at a time for each Context"></doc-pin>
     </doc-code>
     <doc-note tone="risk"><strong>Largest risk</strong> If this part is late, the CN runs senders first. The exchange service then holds the early rows and cannot spill them.</doc-note>
     <doc-claim at="src/sirius_ffi.cpp:395">
       <p><b>sirius_ffi.cpp:395</b> · conn_mutex</p>
-      <doc-code src="src/sirius_ffi.cpp" lines="392-399" hl="395" file="src/sirius_ffi.cpp" start="392" sha="4a5fe1fa3"><script type="text/plain">  duckdb::unique_ptr<duckdb::DuckDB> db;
+      <doc-code src="src/sirius_ffi.cpp" lines="392-399" hl="395" file="src/sirius_ffi.cpp" start="392" sha="9dbae56d5+wt"><script type="text/plain">  duckdb::unique_ptr<duckdb::DuckDB> db;
   duckdb::unique_ptr<duckdb::Connection> conn;
   // Serializes transactions on `conn`; see in_transaction().
   std::mutex conn_mutex;
@@ -2617,7 +2626,7 @@ running   -error->  failed    : error
 +   start the stage on its own thread          @ experimental/starrocks/src/engine.rs:219   -- today one engine thread runs all fragments
 </script>
     
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:643" data-start="637" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:643" data-start="637" data-sha="9dbae56d5">
         self.log_leak_counters("fragment");
         result
     }
@@ -2632,7 +2641,7 @@ running   -error->  failed    : error
         let dump_seq = Self::dump_fragment(&params);
         // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/local_exchange.rs:238" data-start="232" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/local_exchange.rs:238" data-start="232" data-sha="9dbae56d5">
         }
         Ok(())
     }
@@ -2647,7 +2656,7 @@ running   -error->  failed    : error
     ) -> Result<Option<ReadyFragment>, String> {
         if expected_senders.is_empty() {
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/local_exchange.rs:546" data-start="540" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/local_exchange.rs:546" data-start="540" data-sha="9dbae56d5">
                 .collect(),
         )
     }
@@ -2662,7 +2671,7 @@ running   -error->  failed    : error
             return Ok(None);
         };
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:579" data-start="573" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:579" data-start="573" data-sha="9dbae56d5">
         }
     }
     for (node_id, sender_id, batches) in &request.remote_inputs {
@@ -2677,7 +2686,7 @@ running   -error->  failed    : error
         fragment
             .close_input(stream_id, sender_id_of(*sender_id)?)
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:219" data-start="213" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/engine.rs:219" data-start="213" data-sha="9dbae56d5">
     ring_exchange: Option<sirius_ffi::RingExchange>,
     interrupter: sirius_ffi::Interrupter,
 }
@@ -2705,7 +2714,7 @@ fn engine_thread(
 +   exchange_service::forget(query)            @ src/exchange/exchange_service.hpp:104
 </script>
     
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:474" data-start="468" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:474" data-start="468" data-sha="9dbae56d5">
     /// Handles the FE's cancel of a failed or finished query. The FE sends one per instance it
     /// still thinks is running, each naming the query, so the first purges the whole query and
     /// the rest only count. A normal end (QUERY_FINISHED, LIMIT_REACH) releases what the query
@@ -2720,7 +2729,7 @@ fn engine_thread(
         let query = request.query_id.as_ref().map_or_else(
             || FragmentInstanceId::from(&request.finst_id),
 </script>
-<script type="text/plain" data-excerpt="src/exchange/exchange_service.hpp:94" data-start="88" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="src/exchange/exchange_service.hpp:94" data-start="88" data-sha="9dbae56d5">
   void attach(stream_id stream, std::shared_ptr<inbound> receiver);
   /// Stops routing @p stream; later arrivals for it are dropped.
   void detach(stream_id stream);
@@ -2735,7 +2744,7 @@ fn engine_thread(
   void shutdown();
 
 </script>
-<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:643" data-start="637" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="experimental/starrocks/src/compute_node_service.rs:643" data-start="637" data-sha="9dbae56d5">
         self.log_leak_counters("fragment");
         result
     }
@@ -2750,7 +2759,7 @@ fn engine_thread(
         let dump_seq = Self::dump_fragment(&params);
         // Survey mode: accept every fragment so the FE dispatches (and we dump) the whole
 </script>
-<script type="text/plain" data-excerpt="src/exchange/exchange_service.hpp:104" data-start="98" data-sha="4a5fe1fa3">
+<script type="text/plain" data-excerpt="src/exchange/exchange_service.hpp:104" data-start="98" data-sha="9dbae56d5">
   /// past that point; their later send() and close() throw.
   void shutdown();
 
@@ -2843,7 +2852,7 @@ println!("{}", s1.describe());
 
   <doc-claim>
     <p>No call executes a built plan, so stage bodies stay Substrait.</p>
-    <doc-code src="include/sirius-c/context/context.h" lines="43-54" caption="The C context API has create and destroy only." file="include/sirius-c/context/context.h" start="43" sha="4a5fe1fa3"><script type="text/plain">SIRIUS_EXPORT sirius_status sirius_context_create(const sirius_context_config* config,
+    <doc-code src="include/sirius-c/context/context.h" lines="43-54" caption="The C context API has create and destroy only." file="include/sirius-c/context/context.h" start="43" sha="9dbae56d5"><script type="text/plain">SIRIUS_EXPORT sirius_status sirius_context_create(const sirius_context_config* config,
                                                   sirius_context** out_context,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Destroy an engine and release its resources. A null handle is allowed.

@@ -1,7 +1,8 @@
 # StarRocks fragments as one libsirius plan: gap report and step plan
 
-Branch `integration/starrocks-libsirius` (local only). All `path:line` references are to this
-branch. Nothing in section C is implemented yet.
+Branch `integration/starrocks-libsirius` (local only). The `path:line` references in sections
+A and B are to commit `4a5fe1fa3`, before any step was built. Section D records the decisions
+taken on the plan and what is built.
 
 Target, for `SELECT RainToday, count(*) FROM weather GROUP BY RainToday` on 4 compute nodes (CNs):
 
@@ -343,3 +344,41 @@ names, and start on 0, 1, 2, 6 and 7, which are independent of each other and of
 - **Hash agreement.** Both ends of x1 are Sirius CNs and use the same seed
   (`src/op/sirius_physical_exchange_sink.hpp:49`), so this query is safe. A native StarRocks
   backend cannot take part in a hash exchange.
+
+## D. Decisions and status (2026-12-01)
+
+Decisions on the plan page (`starrocks-libsirius-plan.html`):
+
+1. The reference for the result is DuckDB only; the fixtures come from CNs without `nixl-transport`.
+2. A scan of some of a pin's files reads the files, as on `main`. The branch's file-subset
+   serving (`d91adeaf0`) is taken out of this branch: `src/op/scan/parquet_scan_core.cpp`,
+   `parquet_scan_types.hpp`, `src/pin_table.{hpp,cpp}`, `src/scan_manager/sirius_scan_manager.{hpp,cpp}`
+   and `test/cpp/scan_manager/test_cached_serving_hardening.cpp` are `main`'s again, with the
+   byte-range refusal (`1642053df`) kept. The test that failed in section A passes.
+3. Each CN builds its own stages from the FE's RPCs; the joined plan is a view.
+4. Steps 3 to 5 (Plan IR) go to the authors of #2500 as a proposal. The proposal is not written.
+
+| Step | State | Evidence |
+|---|---|---|
+| 0 | Not done as written: no query has run end to end on 4 CNs | `experimental/starrocks/integration/weather-4cn.sh` starts its own FE (StarRocks 4.1.3) and 4 CNs in translate-only mode, which accept and dump every fragment and run none |
+| 1 | Done | `experimental/starrocks/crates/starrocks-plan-translator/tests/fixtures/weather-4cn/`: 4 leaf, 2 merge, 1 gather instance, with a README of the SQL, the scheduler text and which CN got which instance. The dump switch already existed (`SIRIUS_CN_DUMP_FRAGMENTS`) |
+| 2 | Done | `src/stage_plan.rs` in the translator crate; `cargo test -p starrocks-plan-translator --test stage_plan`: 12 passed, one of them the weather query on the 7 fixtures. Leaf bindings print `?` (the FE's thrift does not carry an instance's own address) and measures print without an alias |
+| 3 to 5 | Not started (upstream) | |
+| 6 | Done | `exchange_spec::targets`; `[exchange][operators]`: world of 4, targets {2, 1}, ranks 0 and 3 get neither rows nor an end |
+| 7 | Done except the connect of two or more peers through the FFI, which no test covers | `sirius_exchange_host_planned`, `operator_params::plans_exchanges()` at three planner sites, `sirius::ffi::make_context_with_exchange`, `SiriusContext::with_exchange` in `sirius-ffi`; tests in `[exchange][planner]`, `[planner][distributed]`, and an FFI test on a world of one |
+| 8 | Part: the exchange source takes a sender count (`with_sender_count`) | `[exchange][operators]` |
+| 9 to 14 | Not started | |
+
+`pixi run make test` on this state: all 8 shards and the `context`, `cuda_fault`, `fault_mgpu`,
+`multi_gpu`, `late_mat` and `late_mat_fused` steps pass. An earlier run on the same exchange
+code had one failure, `two ranks in one process exchange batches over NIXL or through host
+staging` (rank 1 reached 0 of 1 peers in 120 s), while the fixture cluster was starting on the
+same host; it passed alone and in the next full run.
+
+Found while recording the fixtures:
+
+- The FE's `EXPLAIN SCHEDULER` and the query it then runs agree on where the leaves go but not
+  on the merge and gather instances.
+- The FE cuts the 4 files into 31 byte-range splits and gives each leaf 7 or 8 of them, mixed
+  across files, so a leaf does not read whole files.
+- The exchange node ids are 2 and 4, not 1 and 2 as in the hand-written target.

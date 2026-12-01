@@ -81,14 +81,14 @@ ORDER BY RainToday;
   </doc-claim>
 
   <doc-claim>
-    <p>A scan of some pinned files reads from the pin.</p>
-    <doc-code src="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" lines="435-452" hl="450-452" caption="This is the one unit test that fails on the integration branch.">
-      <doc-pin line="451" tone="risk" title="main expects a file read">The starrocks branch serves this scan from the pin.</doc-pin>
+    <p>A scan of some pinned files reads the files, as on <code>main</code>.</p>
+    <doc-code src="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" lines="435-452" hl="450-452" caption="This test passes now. The branch does not serve a file subset from a pin.">
+      <doc-pin line="451" tone="ok" title="main expects a file read"></doc-pin>
     </doc-code>
     <doc-ask id="pin">
       <p>Which behaviour must a scan of some pinned files have?</p>
-      <label><input type="radio" name="pin" value="pin" checked> It reads from the pin, with no domain evidence <small>the test changes to <code>served_from_pin = true</code></small></label>
-      <label><input type="radio" name="pin" value="files"> It reads the files, as on <code>main</code> <small>a CN cannot use a pin for a file subset</small></label>
+      <label><input type="radio" name="pin" value="files" checked> It reads the files, as on <code>main</code> <small>a CN cannot use a pin for a file subset</small></label>
+      <label><input type="radio" name="pin" value="pin"> It reads from the pin, with no domain evidence <small>the test changes to <code>served_from_pin = true</code></small></label>
     </doc-ask>
   </doc-claim>
 </doc-claim>
