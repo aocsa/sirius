@@ -960,6 +960,30 @@ std::unique_ptr<Context> make_context_with_ring(const std::string& config_path,
       frame_bytes, send_bytes, recv_bytes, gpu_landing_fraction, host_landing_bytes, disk_writers});
 }
 
+std::unique_ptr<Context> make_context_with_exchange(const std::string& config_path,
+                                                    const std::string& peers,
+                                                    std::uint32_t worker)
+{
+  auto const peer_count =
+    peers.empty() ? std::size_t{0} : static_cast<std::size_t>(std::ranges::count(peers, ',')) + 1;
+  if (worker >= peer_count) {
+    throw std::invalid_argument("make_context_with_exchange: worker " + std::to_string(worker) +
+                                " of " + std::to_string(peer_count) + " peers");
+  }
+  auto config = config_path.empty() ? sirius::parsed_sirius_config{}
+                                    : sirius::parsed_sirius_config::from_file(config_path);
+  auto impl   = std::make_unique<Context::Impl>();
+  impl->bring_up(config);
+  // The worker last: setting it connects to the peers.
+  for (auto const& sql : {std::string{"SET sirius_exchange_host_planned = true"},
+                          "SET sirius_exchange_peers = " + duckdb::Value(peers).ToSQLString(),
+                          "SET sirius_exchange_worker = " + std::to_string(worker)}) {
+    auto res = impl->conn->Query(sql);
+    if (res->HasError()) { res->ThrowError(); }
+  }
+  return std::unique_ptr<Context>(new Context(std::move(impl)));
+}
+
 // ---------------------------------------------------------------------------
 // Fragment
 // ---------------------------------------------------------------------------

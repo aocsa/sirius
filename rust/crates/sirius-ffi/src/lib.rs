@@ -124,6 +124,30 @@ impl SiriusContext {
         })
     }
 
+    /// Bring up a host-planned context that is worker `worker` of a fixed world of engines.
+    /// `peers` is every worker's exchange listener as `host:port`, in worker order, the same on
+    /// every worker. With two or more peers this connects to all of them before it returns, so
+    /// start every worker's context together.
+    pub fn with_exchange(
+        path: Option<&Path>,
+        peers: &[String],
+        worker: u32,
+    ) -> Result<Self, Exception> {
+        let_cxx_string!(
+            config_path = path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        let_cxx_string!(peer_list = peers.join(","));
+        Ok(Self {
+            inner: RefCell::new(bridge::make_context_with_exchange(
+                &config_path,
+                &peer_list,
+                worker,
+            )?),
+        })
+    }
+
     /// Start a new [`Fragment`] on this context. The fragment borrows the context, so it cannot
     /// outlive the engine it runs on.
     pub fn fragment(&self) -> Result<Fragment<'_>, Exception> {

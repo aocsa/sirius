@@ -250,6 +250,24 @@ TEST_CASE("FFI leaf result_to_arrow returns parquet rows", "[isolated_context][s
   REQUIRE(result_i64s(*result) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
 }
 
+TEST_CASE("FFI make_context_with_exchange checks the worker, and a world of one runs a fragment",
+          "[isolated_context][sirius_ffi]")
+{
+  auto const config = isolated_memory_config_path().string();
+  CHECK_THROWS_AS(sirius::ffi::make_context_with_exchange(config, "", 0), std::invalid_argument);
+  CHECK_THROWS_AS(sirius::ffi::make_context_with_exchange(config, "127.0.0.1:27001", 1),
+                  std::invalid_argument);
+
+  sirius::test::scratch_dir scratch("ffi_embedder_world_of_one");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  auto ctx    = sirius::ffi::make_context_with_exchange(config, "127.0.0.1:27001", 0);
+  auto result = sirius::ffi::make_fragment(*ctx);
+  result->build(local_files_plan(path));
+  result->run();
+  REQUIRE(result_i64s(*result) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
 TEST_CASE("FFI relay_from chain matches a single-fragment parquet scan",
           "[isolated_context][sirius_ffi]")
 {

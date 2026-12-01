@@ -75,6 +75,16 @@ mod ffi {
             disk_writers: u64,
         ) -> Result<UniquePtr<Context>>;
 
+        /// Create a host-planned [`Context`] that is worker `worker` of a fixed world
+        /// of engines. `peers` is every worker's exchange listener as "host:port",
+        /// comma-separated in worker order. With two or more peers this connects
+        /// to all of them before it returns.
+        fn make_context_with_exchange(
+            config_path: &CxxString,
+            peers: &CxxString,
+            worker: u32,
+        ) -> Result<UniquePtr<Context>>;
+
         /// Execute a serialized Substrait plan on the GPU, writing the results
         /// into the Arrow C Data Interface stream at `out_stream_addr` — the
         /// address (as `usize`) of a caller-owned `ArrowArrayStream` the caller
@@ -412,6 +422,7 @@ impl std::fmt::Debug for ffi::ObjectStoreConfigArgs {
 pub use ffi::{
     Context, ExchangeInbox, Fragment, Interrupter, ObjectStoreConfig, ObjectStoreConfigArgs,
     OutputDrain, RingExchange, SigningMode, Transport, drop_object_store_prefix, make_context,
-    make_context_from_config, make_context_from_config_with_object_store, make_context_with_ring,
+    make_context_from_config, make_context_from_config_with_object_store,
+    make_context_with_exchange, make_context_with_ring,
     make_fragment, make_object_store_config, object_store_config_for_uri, stream_view_name,
 };

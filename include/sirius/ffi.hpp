@@ -245,6 +245,8 @@ class SIRIUS_FFI_EXPORT Context {
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
   friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_from_config(
     const std::string& config_path, std::shared_ptr<ObjectStoreConfig> cfg);
+  friend SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_exchange(
+    const std::string& config_path, const std::string& peers, std::uint32_t worker);
 };
 
 /// Holds batches a transport received from another process until Fragment::push_received
@@ -603,6 +605,16 @@ SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_ring(const std::str
                                                                   double gpu_landing_fraction,
                                                                   std::uint64_t host_landing_bytes,
                                                                   std::uint64_t disk_writers);
+
+/// Create a [`Context`] that is worker `worker` of a fixed world of engines, configured from the YAML
+/// file at `config_path` (empty = built-in defaults). `peers` is the "host:port" of every worker's
+/// exchange listener, comma-separated in worker order, the same on every worker. With two or more
+/// peers this connects to all of them before it returns, so start every worker's context
+/// together. The context is host-planned: a plan's scans read exactly the files it names, and the
+/// engine adds no exchange of its own.
+/// @throws std::invalid_argument when `worker` is not below the number of peers.
+SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_exchange(
+  const std::string& config_path, const std::string& peers, std::uint32_t worker);
 
 /// Create a [`Fragment`] on `context`. The context must outlive it.
 SIRIUS_FFI_EXPORT std::unique_ptr<Fragment> make_fragment(Context& context);
