@@ -113,6 +113,7 @@ mod node_translator;
 mod row_layout;
 pub mod runtime_filter;
 mod scan_paths;
+pub mod stage_plan;
 pub(crate) mod type_mapper;
 
 use descriptor_table::{DescriptorTable, SlotInfo, SlotKey};
