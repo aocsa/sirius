@@ -140,6 +140,11 @@ the launchers in `scripts/` remove mirrors whose process is gone before they sta
 | `broadcast` | every row to every rank | |
 | `gather` | every row to one rank | |
 
+`hash`, `range` and `broadcast` send to every rank unless the spec names `targets`: an ordered
+list of distinct ranks, where part *i* of the split goes to `targets[i]` and no other rank gets a
+row or an end. `distribute_plan()` never sets it; a host-planned stage does (see
+[Host-planned ranks](#host-planned-ranks)).
+
 Finalizing the sink ends the stream to every rank that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no rank has rows.
 
@@ -158,9 +163,22 @@ neither routed nor sent, so a range exchange needs no boundaries when no rank ha
   that a gather does not target hands on none, since an aggregate there would make a row of
   nothing.
 - A failed exchange is the exception of the source's next task.
+- **A sender count instead of a sender set** (`with_sender_count()`): for a host that says how
+  many ranks send but not which. Any rank's batch is taken, and the stream ends once that many
+  ranks have ended it. A batch from a further rank after that is an error.
 
 `exchange_service` is one process's end of every exchange. It holds what arrives for a stream
 before the stream's source is planned, and replays it when the source attaches.
+
+### Host-planned ranks
+
+`SET sirius_exchange_host_planned = true` (before the peers and the rank) is for a host that
+plans each rank's part of a query itself, such as a StarRocks compute node running the
+frontend's fragments. The process still joins the world of `sirius_exchange_peers`, but the
+planner leaves its plans alone: a scan reads every file it is given instead of this rank's
+share, and `distribute_plan()`, with its plan-shape check, does not run. The host declares the
+exchanges. Through the FFI, `sirius::ffi::make_context_with_exchange(config, peers, rank)`
+creates such a context.
 
 ### Collectives (`src/exchange/all_gather.*`)
 
@@ -398,10 +416,10 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
 | `[exchange][transport]` | All-to-all on 3 and 4 ranks over the loopback fabric; one credit per peer; shuffled notifications; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every rank; `VALUES` on rank 0 |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather, early arrivals, hints, failure; NULL keys to every rank; `VALUES` on rank 0; a target list; a sender count |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across ranks; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
-| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a rank whose planning fails |
+| `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a rank whose planning fails; a host-planned rank gets no rewrite |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_rank_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |

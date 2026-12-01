@@ -477,6 +477,31 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(distributed->children.size() == 1);
 }
 
+TEST_CASE("a host-planned rank of a world plans no exchange of its own", "[exchange][planner]")
+{
+  fixture f;
+  ranks c(2, f.gpu());
+  auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(ctx);
+  ctx->set_exchange_service_for_testing(c.all[0].service);
+  auto const sql      = std::string{"SELECT v, count(*) FROM big GROUP BY v"};
+  auto const one_rank = f.lowered(sql);
+  for (auto const* set : {"SET sirius_exchange_host_planned = true",
+                          "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'",
+                          "SET sirius_exchange_rank = 0"}) {
+    REQUIRE_FALSE(f.con->Query(set)->HasError());
+  }
+
+  // Without the setting this would wait for rank 1 to plan the same statement.
+  auto const planned = f.lowered(sql);
+  CHECK(find(*planned, T::EXCHANGE_SINK) == nullptr);
+  CHECK(find(*planned, T::EXCHANGE_SOURCE) == nullptr);
+  CHECK(planned->type == one_rank->type);
+
+  // Before `c` goes: the context would otherwise keep rank 0's service past its fabric.
+  ctx->set_exchange_service_for_testing(nullptr);
+}
+
 TEST_CASE("distribute_plan refuses what it cannot place", "[exchange][planner]")
 {
   fixture f;
