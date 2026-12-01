@@ -1,0 +1,345 @@
+# StarRocks fragments as one libsirius plan: gap report and step plan
+
+Branch `integration/starrocks-libsirius` (local only). All `path:line` references are to this
+branch. Nothing in section C is implemented yet.
+
+Target, for `SELECT RainToday, count(*) FROM weather GROUP BY RainToday` on 4 compute nodes (CNs):
+
+```text
+worker sets: frag2[4], frag1[2], frag0[1]
+bindings:    frag2 -> [CN0, CN1, CN2, CN3]   frag1 -> [CN0, CN1]   frag0 -> [CN0]
+
+Stage S1 on frag2[4]
+ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]
+└─ Aggregate partial keys=[RainToday] measures=[cnt = count(*)]
+   └─ Scan weather [RainToday]  shards=files_round_robin
+Stage S2 on frag1[2]
+ExchangeSink x2 gather -> S3 [frag0#0]
+└─ Aggregate final keys=[RainToday] measures=[cnt = count(*)]
+   └─ ExchangeSource x1 <- S1 senders=[frag2#0..3]
+Stage S3 on frag0[1]
+Output "result"
+└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]
+```
+
+## A. Integration branch
+
+**Base and order.** Base is `upstream/main` at `ebdd42360`. `main` already has both things the
+result must contain: #2500's plan construction (`26b5caba3`) and the d-sirius exchange under
+`src/exchange/`. `experimental/starrocks` has neither: it forked from `main` 300 commits ago
+(`e034d2218`) and has no `src/exchange/`. Applied as merges, in this order:
+
+1. #2671 (`7d16bde78`), clean.
+2. #2662 (`018c1bfa2`), clean. It contains two of #2671's commits.
+3. #2663 (`c8620b523`), clean.
+4. `experimental/starrocks` (`c82cf5342`): 47 files conflicted, about 100 hunks.
+
+Merges rather than a rebase: the starrocks branch is 97 commits with 13 merges of its own, and a
+merge keeps every PR head identifiable. The merge commit is `2d8a5044c`.
+
+**Conflicts resolved by hand** (all in step 4):
+
+| Area | Files | Resolution |
+|---|---|---|
+| Rust bindings | `rust/crates/sirius-sys/src/lib.rs`, `rust/crates/sirius/src/lib.rs`, `rust/crates/sirius-ffi/src/{bridge.rs,lib.rs}`, `experimental/starrocks/Cargo.toml`, `experimental/starrocks/src/{engine.rs,ring_nixl.rs}` | `main` moved the cxx bindings to `sirius-ffi` (#2436). The branch's bridge and wrapper changes were three-way merged into `sirius-ffi`; the two old paths keep `main`'s content (the C ABI crates of #2662 and #2671). The CN depends on `sirius-ffi` and names the crate `sirius_ffi`. |
+| C++ FFI | `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp` | Both sides kept: `main`'s object-store API, the branch's ring exchange, inbox, interrupt and `pin_table`. |
+| Config | `src/sirius_config.cpp`, plus `src/config/options/{memory,space}.hpp`, `src/config/validators.hpp` | `main` replaced the YAML reader the branch edited. The branch's `allocator: async \| async_capped` option was re-added as a declared option and applied when the GPU spaces are built. |
+| Scan and pins | `src/op/scan/parquet_gpu_ingestible.{hpp,cpp}`, `src/op/scan/parquet_scan_core.cpp`, `src/op/scan/parquet_scan_types.hpp`, `src/pin_table.{hpp,cpp}`, `src/scan_manager/sirius_scan_manager.{hpp,cpp}`, `src/sirius_extension.cpp`, `test/cpp/scan/test_can_serve_with_columns.cpp` | `main` moved the Parquet coalescer to `parquet_scan_core`; the branch's file-boundary batching for pins was ported there. Per-chunk file provenance is passed through `main`'s pin insert calls after `main`'s new statistics arguments. Pin registration keeps `main`'s `unique_cols` option. |
+| Context | `src/sirius_context.{hpp,cpp}` | Both sides' includes; the branch's `interrupt_check` is set where `main` now builds the completion handler. |
+| Expressions | `src/expression/{from_duckdb.cpp,function_id.hpp,function_id.cpp}`, `src/expression_evaluator/{ast_op_counter.cpp,ast_supported_types.hpp}`, `src/expression_evaluator/specializations/{cast.cpp,function.cpp}`, `src/cuda/CMakeLists.txt`, three tests, `docs/super-sirius/expression-executor.md` | `main` already had unary minus and the name-and-arity function lookup, so `main`'s versions stay. `sirius_decimal_divide` and the checked numeric casts exist only on the branch and were kept, adapted to `main` treating HUGEINT as DECIMAL128. `negate` moves from function id 34 to 35. |
+| Execution | `src/data/convertible_data_batch.hpp`, `src/downgrade/downgrade_executor.{hpp,cpp}`, `src/op/partition/gpu_partition_impl.{hpp,cpp}`, `src/op/sirius_physical_streaming_sink.cpp`, `src/op/sirius_physical_operator.hpp`, `src/op/sirius_physical_hash_join.cpp`, `src/pipeline/gpu_pipeline_executor.cpp`, four tests, `docs/super-sirius/streaming-fragments.md` | `main`'s structure, with the branch's spill-skip accounting, hash-key normalization, publish-on-success sink and interrupt checks re-applied. `downgrade_executor.cpp` was rebuilt from `main`'s file because the hunks did not line up. |
+| Build lists | `cmake/sirius-test-sources.cmake`, `src/exec/CMakeLists.txt`, `src/memory/CMakeLists.txt`, `test/cpp/config/test_topology_config.cpp` | Unions. Sources `main` deleted from `src/exec/` stay deleted. |
+
+The expression and execution rows were resolved by two helper agents from a written brief; I
+resolved the rest. Their choices are checked by the build and the tests below, not by a second
+reading.
+
+**Fixed after the merge compiled** (in the same merge commit):
+
+- `src/exec/exchange_staging.cpp` and `src/exec/streaming_fragment.cpp` overrode public methods of
+  cuCascade's `data_repository` that are no longer virtual at the cuCascade commit `main` pins.
+  They now override the `*_unlocked` hooks.
+- `test/cpp/scan/test_can_serve_with_columns.cpp`: my union left one test body open.
+
+**Submodules.** `git submodule update --init --recursive` initialized everything except
+`experimental/doris/doris`, whose pinned commit `ad35a140` is not on its remote. That submodule
+is deinitialized in this worktree; nothing in these builds uses it.
+
+**Build results** (x86_64, this host).
+
+`pixi` in `~/.pixi/bin` is an aarch64 binary; these runs used the x86_64 one in
+`/scratch/prestouser/aocsa/tools/x86_64/bin`.
+
+| What | Result |
+|---|---|
+| `pixi run make` (library, `sirius_unittest`, DuckDB extension) | Passes, after the two fixes above |
+| `pixi run make test` | 7 of 8 shards pass. Shard 2 fails 1 test case of 825 (below). The runner stops after a failed step, so the `[multi_gpu]` and late-materialization steps did not run |
+| `cargo build --release -p sirius-starrocks-cn --no-default-features` | Passes |
+| Same with `--features sirius-engine` (links `build/release/libsirius.so`) | Passes |
+| Same with default features (engine and `nixl-transport`), `NIXL_NO_STUBS_FALLBACK=1` | **Fails**: `nixl-sys v1.4.1` build script, "libnixl.so not found in any search path". This host has no shared x86_64 NIXL: `~/tools/nvda_nixl` is aarch64, and the Sirius build makes static archives only (`build/release/_deps/nixl-install/lib/libnixl.a`) |
+| Default features with the `nixl-sys` stub fallback | Compiles and links. By the crate's own note the CN refuses the stub at start-up, so this is a compile check only |
+| `cargo test --release -p sirius-starrocks-cn -p starrocks-plan-translator --no-default-features` | 425 passed, 1 ignored |
+| `cargo test -p sirius --test plan` (#2662) | 2 passed (needs `LD_LIBRARY_PATH=build/release`) |
+| Engine-linked CN tests, a CN against an FE, the StarRocks cluster | Not run |
+
+The failing unit test is `pinned domain evidence requires the complete file set`
+(`test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp:435`, assertion at
+`:159`, 4 assertions). It is a real disagreement between two features, not a merge slip:
+`main`'s test (#2456) pins two files, scans one of them, and requires that scan to read the file
+rather than the pin. The starrocks branch serves a scan over a subset of the pinned files from
+the pin (`d91adeaf0`), which is what a CN needs when the FE gives each instance some of a
+table's files. The checks before it in that test pass; only the "must read the file" check fails. I
+left it failing: which behaviour wins is a decision, not a conflict resolution.
+
+## B. Gap report
+
+### B1. What libsirius plan construction can express today
+
+The plan construction of #2500 (C ABI) and its wrappers (#2662 Rust, #2663 C++, #2671 handle
+ownership) is a construction-and-describe API over two node kinds and two column types. It has no
+consumer in the engine.
+
+| Fact | Evidence |
+|---|---|
+| Two node kinds: Parquet scan, filter | `include/sirius-c/plan/plan.h:45`; Rust `rust/crates/sirius/src/plan.rs:316-321`; C++ `include/sirius/plan/plan.hpp:31-34`; storage is `std::variant<parquet_scan, filter>` at `src/c_api/plan_internal.hpp:94` |
+| "The initial subset supports one Parquet scan of a local file or an S3 object followed by filters" | `include/sirius-c/plan/plan.h:23-26` |
+| Two data types: Boolean, Int64 | `include/sirius-c/schema.h:13`; Rust `rust/crates/sirius/src/plan.rs:173-178` |
+| Expressions: column reference, Int64 and Boolean literals, comparison | `include/sirius-c/plan/plan.h:99-135` |
+| A scan names one location; globs are not expanded | `include/sirius-c/plan/plan.h:56-58`, `:87-91` |
+| A plan is one root, built "without binding any runtime resources" | `include/sirius-c/plan/plan.h:39-42`, `:185-194` |
+| No prepare, execute or start call. The C context API is create and destroy only | `include/sirius-c/context/context.h:43-54`; "Execution and object-store bindings live in `sirius-ffi`" at `rust/crates/sirius/src/lib.rs:14` |
+| Nothing in the engine reads a `sirius_plan` | the only users of `sirius_plan_root`/`c_api/plan` outside `src/c_api/` are tests (`test/cpp/plan/test_c_api_plan.cpp`) |
+
+Line by line against the target plan:
+
+| Target plan line | Expressible today? | What is missing |
+|---|---|---|
+| `worker sets: frag2[4], frag1[2], frag0[1]` | No | No worker-set type anywhere in `include/sirius-c/`, `include/sirius/plan/`, `rust/crates/sirius/src/plan.rs` (a search for worker, stage, exchange, aggregate, shard, binding finds nothing) |
+| `bindings: frag2 -> [CN0..CN3] ...` | No | No endpoint or binding type; the context has no endpoint list (`include/sirius-c/context/context.h`) |
+| `Stage S1 on frag2[4]` (and S2, S3) | No | A plan is a single root with single-input nodes; no stage, no "runs on" property, no instance form |
+| `ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]` | No | No exchange node, exchange id, hash or gather mode, or target set |
+| `ExchangeSource x1 <- S1 senders=[frag2#0..3]` | No | No exchange source leaf, no sender set |
+| `Aggregate partial keys=[RainToday] measures=[cnt = count(*)]` | No | No aggregate node, no aggregate function, no partial/final phase or state schema |
+| `Aggregate final ...` | No | Same |
+| `Scan weather [RainToday]  shards=files_round_robin` | Partly | `sirius_plan_scan_parquet` exists, but: one file per scan, no shard rule or split list, no column projection, and `RainToday` is a string, which the schema cannot declare (`include/sirius-c/schema.h:13`) |
+| `Output "result"` | No | No output node; the root is implicit (`sirius_plan_from_root`) |
+
+So today's plan construction can express none of the nine lines in full. Only the scan has a
+starting point.
+
+The libsirius design book already specifies the missing interface (`WorkerSet`, `Exchange::hash`,
+`exchange_sink`/`exchange_source`, `Plan::create_instance`, `Shards::splits`, `Bindings`,
+`context.prepare`) and maps every FE field onto it (book `part-4/02-starrocks.md`, "Mapping the
+frontend's vocabulary" and "Open instance plans"). None of it exists in code.
+
+### B2. Is there an execute or prepare call for a built plan
+
+No. See the last three rows of the first table. The only execution entry points are in the C++
+FFI that the CN links today: `Context::execute_substrait` (`include/sirius/ffi.hpp:160`) and
+`Fragment::build` / `run` / `result_to_arrow` (`include/sirius/ffi.hpp:472`, `:548`, `:554`), all
+of which take Substrait.
+
+### B3. How the StarRocks translator lowers a fragment today
+
+- **Entry.** `exec_plan_fragment` and `exec_batch_plan_fragments` hand each instance to
+  `process_fragment`, which calls `run_or_register`
+  (`experimental/starrocks/src/compute_node_service.rs:595`, `:643`). All GPU work is serialized on one engine
+  thread that owns the one `SiriusContext` (`experimental/starrocks/src/engine.rs:1-7`, `:219`).
+- **Plan body.** `starrocks-plan-translator` turns one `TExecPlanFragmentParams` into one Substrait
+  plan (`experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:249`). Handled nodes:
+  FILE_SCAN, HDFS_SCAN, SELECT, PROJECT, AGGREGATION, EXCHANGE, SORT, HASH_JOIN, NESTLOOP_JOIN
+  (`.../node_translator.rs:206-214`); everything else, including OLAP_SCAN, is
+  `UnsupportedPlanNode` (`:219`). Aggregate phases are classified as partial or merge
+  (`.../agg_phase.rs:83-84`); `count` has no special `count(*)` path (`.../expr_translator.rs:829`),
+  and a partial count is merged with `sum`.
+- **Fragment edge, bottom.** An `EXCHANGE_NODE` becomes a Substrait `ReadRel` of the named table
+  `sirius_stream_<node_id>` (`.../node_translator.rs:746`, `:868`). The engine bridge declares the
+  stream's columns, senders and cardinality, then feeds it before the run: `declare_input_column`,
+  `declare_input_sender`, `declare_input_cardinality` (`experimental/starrocks/src/engine.rs:477`,
+  `:493`, `:524`), `relay_from` for a sender on the same CN (`:564`), `push_received` and
+  `close_input` for a remote one (`:579`, `:585`).
+- **Fragment edge, top.** The sink is not in the Substrait plan. A result sink is
+  `result_to_arrow` (`engine.rs:629`). A data stream sink is one `declare_output` per destination
+  plus `declare_output_broadcast` or `declare_output_hash_key` (`engine.rs:536-547`), which become
+  a `partition_spec` on the C++ side (`src/sirius_ffi.cpp:1134-1147`) and a `STREAMING_SINK` at
+  the plan root (`src/exec/streaming_fragment.cpp:303-322`; spec at
+  `src/exec/streaming_fragment.hpp:69-75`). Hash partitioning runs in C++; Rust passes only key
+  column indexes.
+- **Where the FE's fields are read.**
+
+  | FE field | Read at | Drives |
+  |---|---|---|
+  | `per_exch_num_senders` | `compute_node_service.rs:2822-2848` (`receiver_exchanges`) | expected sender count per exchange node; the receiver is parked until that many senders are complete (`local_exchange.rs:238`, `:546`) |
+  | `destinations` | `compute_node_service.rs:2141-2159` | one output stream per destination, in order |
+  | `output_partition.type` + destination count | `compute_node_service.rs:2343-2362` (`sink_mode`) | one destination = gather; UNPARTITIONED = broadcast; HASH_PARTITIONED = hash; anything else is refused |
+  | `output_partition.partition_exprs` | `.../starrocks-plan-translator/src/lib.rs:326-334` | hash key column indexes |
+
+  `num_senders` and `instances_number` are not read (reported by a read of another checkout of
+  the same code; not re-checked on this branch).
+- **Scheduling in the wrapper (the part to remove).** A fragment with exchange inputs is
+  registered and parked; it runs only after every expected sender has finished, when
+  `take_ready` hands it back (`experimental/starrocks/src/local_exchange.rs:238`, `:546`). Rows
+  between CNs travel in the Rust ring transport (`experimental/starrocks/src/ring_transport.rs`,
+  `ring_nixl.rs`) and land through `src/exec/exchange_ring*` and `exchange_inbox*`. This branch has
+  no `nixl_transport.rs` or `src/exec/exchange_direct.*`; the ring replaced them upstream.
+
+### B4. What the d-sirius exchange needs to send to 2 of 4 nodes
+
+The exchange is in this branch and is built unconditionally: `src/exchange/CMakeLists.txt` adds
+its sources to `sirius_objects`, and NIXL is a required dependency
+(`cmake/sirius-dependencies.cmake:24-26`).
+
+What already fits:
+
+- **The source takes any sender set.** Its constructor takes `std::set<rank_t> senders`
+  (`src/op/sirius_physical_exchange_source.hpp:57-62`), ends when every sender has ended, treats a
+  batch from a non-member as an error and ignores an end from one
+  (`src/op/sirius_physical_exchange_source.cpp:118-126`, `:142-148`). Only the planner fills it
+  with every rank (`src/planner/distributed_plan.cpp:161-166`).
+- **The transport does not care who takes part.** Credits are per peer, fixed at start
+  (`src/exchange/transport.hpp:78-81`), and ends are counted per (sender, stream). A peer that an
+  exchange never uses costs idle ring frames only.
+- **Streams are addressed by number.** `make_stream_id(query, n)` with 20 bits for `n`
+  (`src/exchange/transport.hpp:50-69`), so the FE's exchange node id can be `n`.
+
+What hard-codes "every rank" or "rank i is partition i":
+
+| Place | Today | Needed |
+|---|---|---|
+| `exchange_spec` (`src/op/sirius_physical_exchange_sink.hpp:37-68`) | hash, range, broadcast to all ranks; gather to one `target` | an ordered target list; gather becomes a list of one |
+| `sirius_physical_exchange_sink::route` (`.cpp:216-250`) | `slices(world_size)`, `hash_partition(..., world_size, ...)`, `slices[r] = parts[r]` | partition into `targets.size()` parts; part `i` goes to rank `targets[i]` |
+| End of stream (`.cpp:342-348`) | closes to `target` or to every rank | closes to the targets only |
+| NULL-key and one-row-to-everyone loops (`.cpp:169`, `:182`) | loop over `world_size` | loop over targets |
+| Range boundaries (`.cpp:129`) | expects `world_size - 1` boundaries | `targets.size() - 1` (not needed for this query) |
+| Sender set (`src/planner/distributed_plan.cpp:161-166`) | every rank, or none off the gather target | the sending stage's workers |
+| Planning model (`src/planner/distributed_plan.hpp:66-75`, `src/planner/sirius_physical_plan_generator.cpp:2442-2453`) | every rank plans the same SQL, `distribute_plan()` inserts the exchanges, then all ranks compare plan shapes in an all-gather | a host-planned fragment must get its exchange operators from the host's description, and must skip `distribute_plan()` and the shape check |
+| Scan share (`src/planner/distributed_plan.cpp:540-558`) | (rank, world size) picks this rank's files | the FE's scan ranges are the share; the rank rule must not apply |
+| Query number (`src/exchange/distributed_session.hpp:81-87`) | counted per connection, equal on all ranks because all run the same statements | supplied by the host, derived from the FE's query id |
+| World set-up (`src/exchange/nixl_fabric.hpp:61-64`, `src/exchange/distributed_session.hpp:51-59`; `SET sirius_exchange_peers`, `sirius_exchange_rank` at `src/sirius_extension.cpp:4049-4056`) | peers and rank come from SQL settings, fixed once connected | the FFI context needs the same two values at creation; a table maps each CN's brpc address to its rank |
+| Collectives (`src/exchange/all_gather.cpp`) | loop over every rank | a member list; only needed once runtime-filter merges and sort boundaries are reused (step 14) |
+
+Two more gaps are not in the exchange itself but block its use from the CN:
+
+- **One fragment at a time per context.** "build(), run() and Context::execute_substrait execute
+  one at a time per Context" (`include/sirius/ffi.hpp:416-418`). A receiving stage must run while
+  its senders run, on the same CN, or the senders stall on credits. The exchange service does
+  hold what arrives before a stream is attached, but outside any repository, so it cannot spill
+  (`src/exchange/exchange_service.hpp:52`, `:123-124`).
+- **One instance of a stage per CN.** Exchange addressing is by rank. If the FE puts two instances
+  of the same fragment on one CN, rank alone cannot tell them apart. The saved plans for this query
+  never do that; the first version should refuse it.
+
+### B5. Other findings that affect the plan
+
+- The saved `EXPLAIN SCHEDULER` output scans an OLAP table (`/tmp/aocsa-plans/sr_scheduler_exch2.txt`,
+  `0:OlapScanNode`). The translator has no OLAP scan, so for Sirius CNs `weather` must be an
+  external Parquet table, so that the FE sends HDFS or file scan nodes with file ranges.
+- The FE chooses the bindings. In the saved 4 → 2 → 1 plan the two middle instances are on
+  backends 10004 and 10003 and the root on 10005, not on the first two nodes as in the
+  hand-written target.
+- The FE's scan ranges are an explicit split list per instance, so the joined plan will print
+  `shards=explicit_splits`, not `files_round_robin` (same as the book's Q4 example).
+- The translator turns the FE's partial aggregate into a complete `count(*)` aggregate and the
+  final one into a complete `sum(cnt)` aggregate. That is correct, but it is two full aggregations
+  rather than the engine's own partial/merge split (`HASH_GROUP_BY` then `MERGE_GROUP_BY`,
+  `src/planner/distributed_plan.cpp:332-351`).
+
+## C. The plan
+
+### C1. Position on the open design point
+
+**Each CN receives and builds the instance form: only the stages it runs, one per fragment
+instance the FE sends it, with no FE change. The joined plan is a view.**
+
+Concretely, a CN turns each `TExecPlanFragmentParams` into one stage whose edges are d-sirius
+exchange operators: the sink's targets come from `destinations`, the source's sender count from
+`per_exch_num_senders`, the exchange id from the FE's exchange node id. It starts the stage when
+it arrives. The joined plan in the notation above is assembled from all instances' parameters by
+a tool (and logged by each CN for its own stages) to explain the query and to check that every
+edge agrees on both sides. It is not what runs.
+
+Why:
+
+1. A CN never sees the whole query. The FE sends it its own instances, one RPC per fragment, and
+   does not say how many more will come. A joined plan cannot be built on a CN without changing
+   the FE or adding a round of CN-to-CN plan collection before anything starts.
+2. What makes an exchange correct is local to the edge: exchange id, mode, key types, number of
+   partitions, number of senders. The FE already gives both ends of every edge those values.
+3. The FE keeps addressing instances: it expects a status report per instance, fetches the result
+   from the root instance's CN, and cancels by instance. One plan per query would have to be
+   mapped back to instances for all three.
+4. d-sirius's own model (every rank plans the same statement and compares plan shapes) does not
+   carry over anyway once stages have different widths: a rank outside a stage's worker set must
+   not run that stage, so membership has to be explicit in either form.
+
+What the user's goal keeps: a stage per fragment, an exchange per fragment boundary, a worker
+group per stage, the d-sirius exchange operators, and no fragment scheduling in the wrapper. What
+changes: the plan that is "sent to d-sirius" is each CN's own stages, not the joined plan.
+
+What the other choice (join first, send one plan to every rank) would cost:
+
+- an FE change, or a coordinator CN that collects every fragment before any stage starts;
+- a way to ship a plan between processes (the Plan IR has no serialization, and d-sirius ships no
+  plan today: `src/planner/distributed_plan.hpp:66-75`);
+- stage membership in the engine so that non-member ranks skip pipelines, sinks and collectives;
+- a mapping from the joined plan back to FE instances for reports, result fetch and cancel.
+
+What it would buy: one admission decision per query, whole-plan validation before any row moves,
+and the d-sirius plan rewrites applied across fragment boundaries. The first two are reachable in
+the instance form through the edge check (step 13); the third is step 14.
+
+### C2. Steps
+
+Owner tags: **[T]** translator and CN (`experimental/starrocks/`), **[E]** engine and d-sirius
+exchange (`src/`), **[IR]** libsirius Plan IR, which belongs upstream with the authors of #2500,
+#2662, #2663.
+
+| # | Step | Files | Verified by | Owner | Needs |
+|---|---|---|---|---|---|
+| 0 | Baseline: FE plus 4 Sirius CNs on this host (one GPU each), `weather` as an external Parquet table, `SET parallel_exchange_instance_num = 2`; run the query on today's store-and-forward path | new `experimental/starrocks/integration/weather-4cn.sh` | result equals DuckDB over `weather/part-{0..3}.parquet`; `EXPLAIN SCHEDULER` shows 4, 2 and 1 instances | T | a shared x86_64 `libnixl.so` for today's ring transport (section A), or the aarch64 host that has one |
+| 1 | Save the FE's fragments of the query as fixtures: the thrift bytes of all 7 instances | `experimental/starrocks/src/compute_node_service.rs` (dump switch), `experimental/starrocks/crates/starrocks-plan-translator/tests/fixtures/` | a unit test decodes the 7 fixtures | T | 0 |
+| 2 | The joined plan as a view: build worker sets, bindings, stages and edges from the instances' parameters and print them in the notation above | new `experimental/starrocks/crates/starrocks-plan-translator/src/stage_plan.rs` | unit test on the fixtures prints the target plan (with the FE's real bindings and `explicit_splits`); it fails if `destinations` and `per_exch_num_senders` disagree across an edge | T | 1 |
+| 3 | Plan IR: string type; scan with a file or split list and a column projection | `include/sirius-c/schema.h`, `include/sirius-c/plan/plan.h`, `src/c_api/plan.cpp`, `src/c_api/plan_internal.hpp`, `rust/crates/sirius-sys/src/handles/plan.rs`, `rust/crates/sirius/src/plan.rs`, `include/sirius/plan/plan.hpp` | C, Rust and C++ plan tests; `describe()` prints the Scan line | IR | upstream agreement |
+| 4 | Plan IR: aggregate node with keys, measures (`count(*)`), and a partial or final phase with its state schema | same files as 3 | plan tests; `describe()` prints both Aggregate lines | IR | 3 |
+| 5 | Plan IR: worker sets, exchange ids, `exchange_sink` (hash, gather) and `exchange_source` with sized target and sender sets, an `Output` node, and the instance form (`create_instance`) | same files as 3 | plan tests; `describe()` of the three instance plans prints S1, S2, S3; step 2's view is rebuilt from IR objects and prints the same text | IR | 4 |
+| 6 | Exchange sink routes to a target list | `src/op/sirius_physical_exchange_sink.{hpp,cpp}`; no change to other operators | new case in `test/cpp/exchange/`: world of 4, targets {1, 2}; rows and ends reach ranks 1 and 2 only; existing exchange tests pass with the default (all ranks) | E | none |
+| 7 | A context joins a fixed world at creation and accepts host-planned fragments: peers and rank through the FFI; fragments skip `distribute_plan()`, the shape check and the rank scan share | `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp`, `src/sirius_config.hpp`, `src/planner/sirius_physical_plan_generator.cpp` (two guards), `rust/crates/sirius-ffi/src/{bridge.rs,lib.rs}` | FFI test: a context created with 2 peers runs a plain fragment over a given file list and reads exactly those files | E | none |
+| 8 | Fragment edges as exchange operators: declare an exchange output (id, mode, keys, targets) or input (id, senders) on a `Fragment`; the lowering puts `EXCHANGE_SINK` or `EXCHANGE_SOURCE` where the streaming sink or source goes today; the host supplies the query number | new `src/exchange/fragment_edges.{hpp,cpp}`, `src/exec/streaming_fragment.{hpp,cpp}` (one call), `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp`, `rust/crates/sirius-ffi/src/{bridge.rs,lib.rs}` | new test next to `test/cpp/exchange/test_exchange_plan_reuse.cpp`: a hash-sink fragment and a source fragment exchange rows across two ranks; row counts match | E | 6, 7 |
+| 9 | Several fragments of one context run at the same time | `src/sirius_ffi.cpp` (a connection per running fragment instead of one behind `conn_mutex`), `src/exec/streaming_fragment.cpp`, `experimental/starrocks/src/engine.rs` (a thread per running fragment) | FFI test: start a receiving fragment, then its sender, in one context; both finish. Second case with more data than the ring holds | E | 8 |
+| 10 | CN start-up: exchange peers and rank as flags; table from brpc address to rank | `experimental/starrocks/src/lib.rs` (`ComputeNodeConfig`), `main.rs`, `engine.rs` | 4 CNs start on this host and each logs a connected world of 4 | T | 7 |
+| 11 | Translator emits edges instead of stream reads: a fragment's inputs and output carry exchange id, mode, key columns, target ranks and sender ranks | `experimental/starrocks/crates/starrocks-plan-translator/src/{lib.rs,node_translator.rs}`, `experimental/starrocks/src/compute_node_service.rs` (`receiver_exchanges`, `sink_mode`, the destinations loop) | translator tests on the fixtures: S1 hash on `RainToday` to 2 targets; S2 input x1 with 4 senders and a gather output; S3 input x2 with 2 senders | T | 2, 8 |
+| 12 | The CN starts every instance when it arrives; remove the parking and readiness path for data edges | `experimental/starrocks/src/{compute_node_service.rs,local_exchange.rs,engine.rs,fragment_executor.rs}` | the query from step 0 end to end: same result; CN logs show stream x1 with 4 senders and 2 targets, x2 with 2 senders and 1 target; the two CNs outside S2 receive nothing on x1 | T | 9, 10, 11 |
+| 13 | Edge check and the joined view at run time: each CN logs its stages in the notation; a test joins the logs of the 4 CNs and compares with step 2 | `experimental/starrocks/src/compute_node_service.rs`, `stage_plan.rs` | the joined text equals the view from the fixtures | T | 12 |
+| 14 | Reuse of d-sirius plan rewrites across fragments: the engine's partial/merge aggregate split, runtime-filter merge and sort boundaries over a member list | `src/planner/distributed_plan.cpp`, `src/exchange/all_gather.{hpp,cpp}`, translator | separate plan; not needed for the example query | E, T | 12 |
+
+Query end, failure and cancel (map the FE query id to the exchange query number, call
+`exchange_service::abort` and `forget`) are part of step 12.
+
+### C3. What depends on upstream
+
+Steps 3, 4 and 5 are the Plan IR and belong with the authors of #2500, #2662 and #2663. They are
+construction and `describe()` only, in the style of #2500, and the book already names the
+interface. Nothing in steps 6 to 13 waits for them: until they land, the view of step 2 lives in
+translator structs, and stage bodies keep going to the engine as Substrait through
+`sirius::ffi::Fragment`.
+
+A prepare-and-execute call for a built Plan IR object is also upstream work and is not in this
+plan. When it exists, step 11 changes from "Substrait body plus declared edges" to "one instance
+plan", and step 8's FFI additions go away.
+
+Recommendation: offer steps 3 to 5 to the PR authors as a proposal that follows the book's
+names, and start on 0, 1, 2, 6 and 7, which are independent of each other and of upstream.
+
+### C4. Risks
+
+- **Step 9 is the largest engine item.** The FFI contract today is one run at a time per context.
+  If it slips, steps 10 to 12 can still be brought up with senders run before receivers and the
+  exchange service holding early arrivals, which is enough for `weather` but cannot spill.
+- **The CN's NIXL build on this host.** Today's CN-to-CN transport needs the `nixl-sys` crate and a
+  shared `libnixl.so`, which this host does not have for x86_64 (section A). That blocks only the
+  baseline of step 0. The target path does not need it: the d-sirius exchange uses the NIXL that is
+  linked statically into `libsirius`, so after step 12 the `nixl-transport` feature is no longer
+  on the data path.
+- **Hash agreement.** Both ends of x1 are Sirius CNs and use the same seed
+  (`src/op/sirius_physical_exchange_sink.hpp:49`), so this query is safe. A native StarRocks
+  backend cannot take part in a hash exchange.
