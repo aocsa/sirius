@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>StarRocks libsirius Stages Plan</title>
+<link rel="stylesheet" href="htmlplan.css">
+<script src="htmlplan.js" defer></script>
+<body>
+
+<header>
+  <h1>StarRocks Fragments as libsirius Stages</h1>
+  <doc-changes new="14" changed="28"></doc-changes>
+  <details class="thread"><summary>Why · 2 requests</summary>
+    <doc-quote via="prompt" from="the user, through the starting session">Represent a physical plan like the example below with libsirius. The original plan must come from StarRocks (the FE's fragments), translated to a libsirius physical plan using the "physical plan construction" introduced in … pull/2500. If something is missing, report it and write a plan to add the missing pieces to the translator.</doc-quote>
+    <doc-quote via="prompt" from="the user, through the starting session">Instead of scheduling fragments, join the FE's fragments of a query into one physical plan in libsirius: a stage per fragment, an exchange per fragment boundary, and a worker group per stage (for example 4 → 2 → 1).</doc-quote>
+  </details>
+</header>
+
+<main>
+<doc-plan>
+
+<!-- ═════ 1 ═════ -->
+<doc-claim>
+  <p>The weather query runs on 4 CNs in stages of 4, 2 and 1.</p>
+  <doc-mock frame="terminal" title="mysql and CN logs · expected" w="480"><template><span class="dim">mysql></span> SET parallel_exchange_instance_num = 2;
+<span class="dim">mysql></span> SELECT RainToday, count(*) FROM weather
+       GROUP BY RainToday;
++-----------+----------+
+| RainToday | count(*) |
++-----------+----------+
+| No        |        … |
+| Yes       |        … |
++-----------+----------+
+<span class="g">✓</span> equal to the DuckDB result
+
+<span class="dim">cn-10004</span> x1 hash    <b>4 senders</b>
+<span class="dim">cn-10003</span> x1 hash    <b>4 senders</b>
+<span class="dim">cn-10005</span> x2 gather  <b>2 senders</b>
+<span data-ref="idle"><span class="dim">cn-10002</span> x1          0 batches received</span></template>
+    <doc-pin ref="idle" anchor="r" title="Not a target of x1"></doc-pin>
+  </doc-mock>
+
+  <doc-claim>
+    <p>One script starts the FE and 4 CNs on this host.</p>
+    <doc-code title="experimental/starrocks/integration/weather-4cn.sh · sketch" lang="sh">
+<script type="text/plain">
+source "$(dirname "$0")/env.sh"
+start_fe                                   # one FE, as setup.sh does today
+for i in 0 1 2 3; do                       # one GPU for each CN
+  CUDA_VISIBLE_DEVICES=$i sirius-starrocks-cn \
+    --brpc-port $((8060 + i)) --thrift-port $((9060 + i)) \
+    --exchange-rank $i --exchange-peers "$PEERS" &
+done
+mysql -e "CREATE EXTERNAL TABLE weather ... 'weather/part-{0..3}.parquet'"
+mysql -e "SET parallel_exchange_instance_num = 2; $QUERY" > cn.out
+duckdb -c "$QUERY_ON_PARQUET" > duckdb.out
+diff cn.out duckdb.out && sr_down.sh
+</script>
+      <doc-pin line="6" title="New flags, from claim 3.3"></doc-pin>
+      <doc-pin line="8" title="Parquet, because the translator has no OLAP scan"></doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The result must be equal to the DuckDB result for the same files.</p>
+    <doc-code title="reference query · sketch" lang="sql">
+<script type="text/plain">
+-- DuckDB on the CPU, with no Sirius extension
+SELECT RainToday, count(*)
+FROM read_parquet('weather/part-*.parquet')
+GROUP BY RainToday
+ORDER BY RainToday;
+</script>
+    </doc-code>
+    <doc-ask id="baseline">
+      <p>Which run is the reference for the result?</p>
+      <label><input type="radio" name="baseline" value="duckdb" checked> DuckDB only <small>a CN without <code>nixl-transport</code> saves the fixtures</small></label>
+      <label><input type="radio" name="baseline" value="x86"> DuckDB and the CN path of today, on this host <small>first build a shared x86_64 <code>libnixl.so</code></small></label>
+      <label><input type="radio" name="baseline" value="aarch64"> DuckDB and the CN path of today, on the aarch64 host <small>that host has <code>libnixl.so</code></small></label>
+    </doc-ask>
+    <doc-note tone="warn"><strong>Not tested</strong> No run showed that such a CN gets all 7 instances.</doc-note>
+  </doc-claim>
+
+  <doc-claim>
+    <p>A scan of some pinned files reads from the pin.</p>
+    <doc-code src="test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp" lines="435-452" hl="450-452" caption="This is the one unit test that fails on the integration branch.">
+      <doc-pin line="451" tone="risk" title="main expects a file read">The starrocks branch serves this scan from the pin.</doc-pin>
+    </doc-code>
+    <doc-ask id="pin">
+      <p>Which behaviour must a scan of some pinned files have?</p>
+      <label><input type="radio" name="pin" value="pin" checked> It reads from the pin, with no domain evidence <small>the test changes to <code>served_from_pin = true</code></small></label>
+      <label><input type="radio" name="pin" value="files"> It reads the files, as on <code>main</code> <small>a CN cannot use a pin for a file subset</small></label>
+    </doc-ask>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 2 ═════ -->
+<doc-claim>
+  <p>A tool prints the fragments of the FE as one joined plan.</p>
+  <doc-mock frame="terminal" title="stage_plan · expected output for the 7 fixtures" w="560" caption="This text is a view. No CN runs it."><template>worker sets: frag2[4], frag1[2], frag0[1]
+<span data-ref="bind">bindings:    frag2 -> [10002, 10003, 10004, 10005]
+             frag1 -> [10004, 10003]   frag0 -> [10005]</span>
+
+<b>Stage S1 on frag2[4]</b>
+ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]
+└─ Aggregate partial keys=[RainToday] measures=[cnt = count(*)]
+   └─ Scan weather [RainToday]  <span data-ref="splits">shards=explicit_splits</span>
+<b>Stage S2 on frag1[2]</b>
+ExchangeSink x2 gather -> S3 [frag0#0]
+└─ Aggregate final keys=[RainToday] measures=[cnt = count(*)]
+   └─ ExchangeSource x1 &lt;- S1 senders=[frag2#0..3]
+<b>Stage S3 on frag0[1]</b>
+Output "result"
+└─ ExchangeSource x2 &lt;- S2 senders=[frag1#0..1]</template>
+    <doc-pin ref="bind" anchor="tr" title="The FE selects the bindings"></doc-pin>
+    <doc-pin ref="splits" anchor="br" title="The scan ranges of the FE"></doc-pin>
+  </doc-mock>
+
+  <doc-claim>
+    <p>A CN switch saves the thrift bytes of each fragment instance.</p>
+    <doc-calls title="Fixtures" caption="The query gives 7 files.">
+<script type="text/plain">
+~ exec_batch_plan_fragments(request)           @ experimental/starrocks/src/compute_node_service.rs:371
++   **dump_fragment**(params)                  @ experimental/starrocks/src/compute_node_service.rs:595   -- only with the dump switch
+    process_fragment(params)                   @ experimental/starrocks/src/compute_node_service.rs:595
+
++ **decodes_weather_fixtures**()               @ experimental/starrocks/crates/starrocks-plan-translator/tests/fixtures.rs:1   -- unit test
+</script>
+    </doc-calls>
+  </doc-claim>
+
+  <doc-claim>
+    <p><code>stage_plan.rs</code> reads the FE fields that the CN reads today.</p>
+    <doc-calls title="The four FE fields" caption="The context rows are the reads of today.">
+<script type="text/plain">
++ **StagePlan::from_instances**(params)        @ experimental/starrocks/crates/starrocks-plan-translator/src/stage_plan.rs:1
+    per_exch_num_senders                       @ experimental/starrocks/src/compute_node_service.rs:2822   -- sender count of each exchange node
+    destinations                               @ experimental/starrocks/src/compute_node_service.rs:2141   -- targets, in the order of the FE
+    output_partition.type                      @ experimental/starrocks/src/compute_node_service.rs:2343   -- hash, gather or broadcast
+    output_partition.partition_exprs           @ experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:326   -- hash key columns
++   **StagePlan::describe**()                  @ experimental/starrocks/crates/starrocks-plan-translator/src/stage_plan.rs:1   -- prints the notation
+</script>
+    </doc-calls>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The view fails if the two ends of an edge do not agree.</p>
+    <doc-code title="stage_plan.rs · sketch" lang="rust">
+<script type="text/plain">
+fn check_edge(out: &[EdgeOutput], input: &[EdgeInput]) -> Result<(), EdgeError> {
+    let id = out[0].exchange_id;
+    // Each receiver must expect one end from each sender instance.
+    if input.iter().any(|i| i.sender_count != out.len()) {
+        return Err(EdgeError::SenderCount { id });
+    }
+    // Each sender must send to all receiver instances, in the same order.
+    if out.iter().any(|o| o.targets != out[0].targets || o.mode != out[0].mode) {
+        return Err(EdgeError::Targets { id });
+    }
+    if out[0].targets.len() != input.len() {
+        return Err(EdgeError::Width { id });
+    }
+    Ok(())
+}
+</script>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>Each CN logs its stages; a test joins the 4 logs.</p>
+    <doc-code title="log of the CN on backend 10004 · sketch" lang="text" caption="The joined logs must be equal to the view.">
+<script type="text/plain">
+stage S1 worker frag2#2 rank 2
+  ExchangeSink x1 hash(RainToday) -> ranks [2, 1]
+stage S2 worker frag1#0 rank 2
+  ExchangeSource x1 <- 4 senders
+  ExchangeSink x2 gather -> ranks [3]
+</script>
+    </doc-code>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 3 ═════ -->
+<doc-claim>
+  <p>Each CN builds only the stages that it runs.</p>
+  <doc-mock frame="terminal" title="CN on backend 10004 · expected log" w="480" caption="This CN gets two of the 7 instances."><template><span class="dim">rpc</span> exec_batch_plan_fragments  query 7f3a…
+  <b>F00#2</b>  -> stage S1, worker frag2#2
+    <span data-ref="sink">sink   x1 hash(RainToday) -> ranks [2, 1]</span>
+  <b>F01#0</b>  -> stage S2, worker frag1#0
+    <span data-ref="src">source x1 &lt;- 4 senders</span>
+    sink   x2 gather -> ranks [3]
+<span class="g">✓</span> started S1 and S2</template>
+    <doc-pin ref="sink" anchor="tr" title="From destinations"></doc-pin>
+    <doc-pin ref="src" anchor="br" title="From per_exch_num_senders"></doc-pin>
+  </doc-mock>
+  <doc-ask id="form">
+    <p>Which plan does each CN build?</p>
+    <label><input type="radio" name="form" value="instance" checked> Its own stages, from the RPCs of the FE <small>no FE change; the joined plan is a view</small></label>
+    <label><input type="radio" name="form" value="joined"> The joined plan, the same on each rank <small>adds a coordinator CN or an FE change</small></label>
+  </doc-ask>
+  <div data-if="form=joined"><doc-note tone="warn"><strong>Cost</strong> Then the plan adds plan serialization, stage membership in the engine and a map to FE instances. Claims 3.1 and 4 change.</doc-note></div>
+
+  <doc-claim>
+    <p>The translator emits edges in place of stream reads.</p>
+    <doc-calls title="Fragment edges in the translator and the CN" caption="The Substrait body does not change.">
+<script type="text/plain">
+~ translate_fragment_with_inputs(params, …)    @ experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:249
+~   translate_exchange(node)                   @ experimental/starrocks/crates/starrocks-plan-translator/src/node_translator.rs:746   -- still a ReadRel of sirius_stream_<node_id>
++     **EdgeInput** { exchange_id, sender_count }   @ experimental/starrocks/crates/starrocks-plan-translator/src/node_translator.rs:746
++   **EdgeOutput** { exchange_id, mode, keys }  @ experimental/starrocks/crates/starrocks-plan-translator/src/lib.rs:326
+
+~ run_or_register(fragment)                    @ experimental/starrocks/src/compute_node_service.rs:643
+~   destinations loop                          @ experimental/starrocks/src/compute_node_service.rs:2141   -- brpc address to rank
+-   declare_output(stream)                     @ experimental/starrocks/src/engine.rs:536   -- one for each destination
++   declare_exchange_output(id, mode, keys, target_ranks)   @ experimental/starrocks/src/engine.rs:536
++   declare_exchange_input(stream, id, sender_count)        @ experimental/starrocks/src/engine.rs:477
+</script>
+    </doc-calls>
+  </doc-claim>
+
+  <doc-claim>
+    <p>A <code>Fragment</code> declares an exchange input or an exchange output.</p>
+    <doc-code diff file="include/sirius/ffi.hpp" caption="The lowering goes into src/exchange/fragment_edges.cpp.">
+<script type="text/plain">
+@@ -463,4 +463,20 @@
+   /// unsupported type (integer, boolean, varchar, and decimal keys are supported).
+   void declare_output_hash_key(std::uint32_t column_index);
+
++  /// Send this fragment's rows on exchange `exchange_id` of the context's world. Part i of a
++  /// hash goes to `target_ranks[i]`; a gather has one target. Replaces declare_output*.
++  void declare_exchange_output(std::uint32_t exchange_id,
++                               ExchangeMode mode,
++                               rust::Slice<const std::uint32_t> key_columns,
++                               rust::Slice<const std::uint32_t> target_ranks);
++
++  /// Read input stream `stream_id` from exchange `exchange_id`. The stream ends after
++  /// `sender_count` ranks end it.
++  void declare_exchange_input(std::uint64_t stream_id,
++                              std::uint32_t exchange_id,
++                              std::uint32_t sender_count);
++
++  /// The exchange query number, which the host derives from the FE query id.
++  void set_exchange_query(std::uint64_t query);
++
+   /// Lower and plan `substrait_plan` against the declared streams.
+</script>
+    </doc-code>
+    <doc-claim at="src/exec/streaming_fragment.cpp:303">
+      <p><b>streaming_fragment.cpp:303</b> · make_streaming_sink()</p>
+      <doc-code src="src/exec/streaming_fragment.cpp" lines="303-323" hl="317">
+        <doc-pin line="317" title="One new call goes here"></doc-pin>
+      </doc-code>
+    </doc-claim>
+  </doc-claim>
+
+  <doc-claim>
+    <p>A context joins a fixed world when the host creates it.</p>
+    <doc-calls title="World set-up and the two guards" caption="Today SQL settings give the peers and the rank.">
+<script type="text/plain">
+~ make_context_with_ring(config_path, …)       @ include/sirius/ffi.hpp:599   -- also takes the peers and the rank
++   connect the world one time                 @ src/exchange/distributed_session.hpp:51
+
+~ ComputeNodeConfig                            @ experimental/starrocks/src/lib.rs:171   -- new flags: --exchange-peers, --exchange-rank
+
+~ plan generator                               @ src/planner/sirius_physical_plan_generator.cpp:2442
+~   distribute_plan(plan, …)                   @ src/planner/sirius_physical_plan_generator.cpp:2449   -- a host-planned fragment does not call it
+~   rank scan share                            @ src/planner/distributed_plan.cpp:540   -- the scan ranges of the FE are the share
+</script>
+    </doc-calls>
+    <doc-claim at="src/planner/sirius_physical_plan_generator.cpp:2442">
+      <p><b>sirius_physical_plan_generator.cpp:2442</b> · the distributed branch</p>
+      <doc-code src="src/planner/sirius_physical_plan_generator.cpp" lines="2442-2454" hl="2449">
+        <doc-pin line="2443" title="The rank share of the scans"></doc-pin>
+        <doc-pin line="2449" tone="warn" title="A host-planned fragment must not go here"></doc-pin>
+      </doc-code>
+    </doc-claim>
+  </doc-claim>
+
+  <doc-claim>
+    <p>An exchange sink sends rows only to its target list.</p>
+    <doc-code diff file="src/op/sirius_physical_exchange_sink.hpp" caption="An empty list keeps the behaviour of today.">
+<script type="text/plain">
+@@ -65,4 +65,7 @@
+   std::vector<cudf::null_order> null_precedence;
+   /// gather: the receiving rank.
+   exchange::rank_t target = 0;
++  /// The ranks that receive, in partition order: part i goes to targets[i]. Empty = every
++  /// rank, or `target` for a gather.
++  std::vector<exchange::rank_t> targets;
+ };
+</script>
+    </doc-code>
+    <doc-claim at="src/op/sirius_physical_exchange_sink.cpp:227">
+      <p><b>sirius_physical_exchange_sink.cpp:227</b> · route()</p>
+      <doc-code src="src/op/sirius_physical_exchange_sink.cpp" lines="227-251" hl="244,250">
+        <doc-pin line="244" tone="warn" title="Must be targets.size() parts"></doc-pin>
+        <doc-pin line="250" tone="warn" title="Part i must go to targets[i]"></doc-pin>
+      </doc-code>
+    </doc-claim>
+    <doc-claim at="src/op/sirius_physical_exchange_sink.cpp:342">
+      <p><b>sirius_physical_exchange_sink.cpp:342</b> · on_finalize_operator()</p>
+      <doc-code src="src/op/sirius_physical_exchange_sink.cpp" lines="342-348" hl="346">
+        <doc-pin line="346" tone="warn" title="The end must go to the targets only"></doc-pin>
+      </doc-code>
+    </doc-claim>
+  </doc-claim>
+
+  <doc-claim>
+    <p>An exchange source ends after the sender count of the FE.</p>
+    <doc-code src="src/op/sirius_physical_exchange_source.hpp" lines="54-62" hl="61" caption="A second constructor takes a count.">
+      <doc-pin line="61" tone="warn" title="The FE gives a count, not the ranks"></doc-pin>
+    </doc-code>
+    <doc-note tone="info"><strong>New since the report</strong> The source cannot refuse a wrong sender. The edge check of claim 2.3 finds it after the run.</doc-note>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 4 ═════ -->
+<doc-claim>
+  <p>A CN starts each stage when its fragment arrives.</p>
+  <doc-machine name="frag" caption="The red arrows go away.">
+<script type="text/plain">
+machine frag initial received
+state received         # The CN decoded one fragment instance.
+state parked           # Today a receiver stays here until all its senders finish.
+state running          # The engine runs the stage.
+state finished final   # The CN sent the last report to the FE.
+state failed final     # The CN sent the error to the FE.
+
+| received | running | finished |
+| parked   | failed  | .        |
+
+received  -start->  running   : at once
+- received -park->  parked    : has inputs
+- parked  -ready->  running   : senders done
+running   -ok->     finished  : done
+running   -error->  failed    : error
+</script>
+  </doc-machine>
+
+  <doc-claim>
+    <p>Several fragments of one context run at the same time.</p>
+    <doc-code src="include/sirius/ffi.hpp" lines="410-420" hl="418-419">
+      <doc-pin line="419" tone="risk" title="One run at a time for each Context"></doc-pin>
+    </doc-code>
+    <doc-note tone="risk"><strong>Largest risk</strong> If this part is late, the CN runs senders first. The exchange service then holds the early rows and cannot spill them.</doc-note>
+    <doc-claim at="src/sirius_ffi.cpp:395">
+      <p><b>sirius_ffi.cpp:395</b> · conn_mutex</p>
+      <doc-code src="src/sirius_ffi.cpp" lines="392-399" hl="395">
+        <doc-pin line="395" title="Becomes one connection for each fragment"></doc-pin>
+      </doc-code>
+    </doc-claim>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The CN removes the park path for data edges.</p>
+    <doc-calls title="The CN wrapper" caption="The Rust ring leaves the data path.">
+<script type="text/plain">
+~ run_or_register(fragment)                    @ experimental/starrocks/src/compute_node_service.rs:643
+-   register_receiver(instance, expected_senders)   @ experimental/starrocks/src/local_exchange.rs:238   -- parks the receiver
+-   take_ready()                               @ experimental/starrocks/src/local_exchange.rs:546
+-   push_received(), close_input()             @ experimental/starrocks/src/engine.rs:579   -- rows from a remote sender
++   start the stage on its own thread          @ experimental/starrocks/src/engine.rs:219   -- today one engine thread runs all fragments
+</script>
+    </doc-calls>
+  </doc-claim>
+
+  <doc-claim>
+    <p>Query end, failure and cancel go to the exchange service.</p>
+    <doc-calls title="End of a query" caption="The CN maps the FE query id to a query number.">
+<script type="text/plain">
+~ cancel_plan_fragment(request)                @ experimental/starrocks/src/compute_node_service.rs:474
++   exchange_service::abort(query, what)       @ src/exchange/exchange_service.hpp:94
+
+~ last stage of the query ends                 @ experimental/starrocks/src/compute_node_service.rs:643
++   exchange_service::forget(query)            @ src/exchange/exchange_service.hpp:104
+</script>
+    </doc-calls>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The CN refuses two instances of one fragment on one CN.</p>
+    <doc-code title="compute_node_service.rs · sketch" lang="rust">
+<script type="text/plain">
+if !self.stages.insert((query_id, fragment_id)) {
+    return Err(format!(
+        "fragment {fragment_id} has two instances on this CN; \
+         the exchange addresses one instance for each rank"
+    ));
+}
+</script>
+    </doc-code>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 5 ═════ -->
+<doc-claim>
+  <p>The Plan IR of libsirius can describe the three stages.</p>
+  <doc-code title="stage S1 of worker k · sketch, names from the design book" lang="rust" caption="Today the Plan IR has a Parquet scan and a filter only.">
+<script type="text/plain">
+let frag2 = WorkerSet::try_new("frag2", 4)?;            // the senders of x1
+let frag1 = WorkerSet::try_new("frag1", 2)?;            // the targets of x1
+let scan_options = ScanOptions::on(&frag2)
+    .with_columns(&["RainToday"])
+    .with_shards(Shards::splits(ranges)?);              // the scan ranges of this instance
+let scan = Relation::scan(&weather, scan_options)?;
+// The book gives no name to the partial phase.
+let partial = scan.aggregate(&["RainToday"], vec![cnt])?;
+let by_rain = Exchange::hash(
+    &["RainToday"], &frag1, Partitions::one_per_worker(), HashScheme::v1());
+let sink = partial.exchange_sink(x1, &by_rain)?;
+let s1 = Plan::try_new_instance(&frag2.at(k), vec![sink], vec![])?;
+println!("{}", s1.describe());
+</script>
+    <doc-pin line="8" tone="warn" title="The phases need a state schema"></doc-pin>
+  </doc-code>
+  <doc-ask id="ir">
+    <p>Who adds stages and exchanges to the Plan IR?</p>
+    <label><input type="radio" name="ir" value="authors" checked> The authors of #2500, from a proposal <small>claims 1 to 4 do not wait for it</small></label>
+    <label><input type="radio" name="ir" value="here"> This branch adds them <small>7 files; a conflict with upstream is possible</small></label>
+    <label><input type="radio" name="ir" value="nobody"> Nobody, for now <small>claim 5 goes; the view stays in the translator</small></label>
+  </doc-ask>
+
+  <doc-claim>
+    <p>The schema gets a string type.</p>
+    <doc-schema id="schema-h" lang="c" diff title="include/sirius-c/schema.h" caption="RainToday is a string.">
+<script type="text/plain">
+ /** Fixed-width primitive type identifier. Unknown identifiers are rejected by construction. */
+ typedef uint32_t sirius_data_type;
+-enum { SIRIUS_TYPE_BOOLEAN = 1, SIRIUS_TYPE_INT64 = 2 };
++enum { SIRIUS_TYPE_BOOLEAN = 1, SIRIUS_TYPE_INT64 = 2, SIRIUS_TYPE_STRING = 3 };
+</script>
+    </doc-schema>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The plan gets four node kinds.</p>
+    <doc-schema id="plan-h" lang="c" diff title="include/sirius-c/plan/plan.h">
+<script type="text/plain">
+ /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
+ typedef uint32_t sirius_plan_node_kind;
+-enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2 };
++enum {
++  SIRIUS_NODE_PARQUET_SCAN    = 1,  /* also: a split list and a column projection */
++  SIRIUS_NODE_FILTER          = 2,
++  SIRIUS_NODE_AGGREGATE       = 3,  /* keys, measures, partial or final phase */
++  SIRIUS_NODE_EXCHANGE_SINK   = 4,  /* exchange id, hash or gather, sized target set */
++  SIRIUS_NODE_EXCHANGE_SOURCE = 5,  /* exchange id, sized sender set */
++  SIRIUS_NODE_OUTPUT          = 6   /* a named result */
++};
+</script>
+    </doc-schema>
+  </doc-claim>
+
+  <doc-claim>
+    <p>No call executes a built plan, so stage bodies stay Substrait.</p>
+    <doc-code src="include/sirius-c/context/context.h" lines="43-54" caption="The C context API has create and destroy only.">
+    </doc-code>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ shared · not changing ═════ -->
+<doc-claim aux="shared">
+  <p>Shared: one edge record for each end of an exchange.</p>
+  <doc-schema id="edge" lang="rust" title="stage_plan.rs · sketch">
+<script type="text/plain">
+/// The sending end, from the output sink of one fragment instance.
+pub struct EdgeOutput {
+    pub exchange_id: u32,       // dest_node_id of the FE; also the stream number
+    pub mode: EdgeMode,         // Hash { key_columns } | Gather | Broadcast
+    pub targets: Vec<Rank>,     // from destinations, in the order of the FE
+}
+
+/// The receiving end, from one EXCHANGE_NODE of one fragment instance.
+pub struct EdgeInput {
+    pub exchange_id: u32,       // node id of the EXCHANGE_NODE
+    pub sender_count: usize,    // from per_exch_num_senders
+}
+
+pub struct Rank(pub u32);       // index of a CN in the fixed world
+</script>
+  </doc-schema>
+</doc-claim>
+
+<doc-claim aux="scope">
+  <p>Not changing: the FE, the standalone operators, the SQL path of d-sirius.</p>
+  <ul>
+    <li>The FE sends the same fragments. This plan needs no FE change.</li>
+    <li><code>distribute_plan()</code> stays as it is for SQL on d-sirius.</li>
+    <li>The standalone operators get no distributed logic. New code goes into <code>src/exchange/</code>.</li>
+    <li>The translator gets no OLAP scan. <code>weather</code> is an external Parquet table.</li>
+    <li>The plan rewrites of d-sirius do not go across fragments.</li>
+    <li>This plan pushes nothing. All commits stay local.</li>
+  </ul>
+</doc-claim>
+
+</doc-plan>
+</main>
+</body>
+</html>
