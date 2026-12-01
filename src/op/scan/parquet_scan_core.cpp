@@ -495,8 +495,7 @@ class parquet_batch_coalescer : public batch_coalescer {
                           parquet_read_mode read_mode,
                           std::shared_ptr<sirius::op::sirius_dynamic_filter_set> dynamic_filters,
                           bool skips_by_key_range,
-                          std::vector<sirius::logical_type> returned_types,
-                          bool file_boundaries = false)
+                          std::vector<sirius::logical_type> returned_types)
     : _cap(cap),
       _read_mode(read_mode),
       _source_kind(source_kind),
@@ -507,8 +506,7 @@ class parquet_batch_coalescer : public batch_coalescer {
       _counters(std::move(counters)),
       _dynamic_filters(std::move(dynamic_filters)),
       _skips_by_key_range(skips_by_key_range),
-      _returned_types(std::move(returned_types)),
-      _file_boundaries(file_boundaries)
+      _returned_types(std::move(returned_types))
   {
   }
 
@@ -711,11 +709,7 @@ class parquet_batch_coalescer : public batch_coalescer {
       cur_rows += rg.num_rows;
     }
     seal_file();
-    bool const finished = cursor == file->row_groups.size();
-    // File-boundary mode: emit at each file's end so no split ever bundles two
-    // files' row groups — every split's provenance is exactly one file.
-    if (finished && _file_boundaries && !_slices.empty()) { return {emit_current(), true}; }
-    return {nullptr, finished};
+    return {nullptr, cursor == file->row_groups.size()};
   }
 
   std::vector<std::unique_ptr<scan_info>> flush() override
@@ -836,7 +830,6 @@ class parquet_batch_coalescer : public batch_coalescer {
   std::shared_ptr<sirius::op::sirius_dynamic_filter_set> _dynamic_filters;
   /// Whether the scan's reads leave out row groups a key range rules out (see the scan core).
   const bool _skips_by_key_range;
-  const bool _file_boundaries = false;
   /// The scan's DuckDB schema, which says what type a filtered column is read as.
   std::vector<sirius::logical_type> _returned_types;
   std::vector<uint8_t> _run_original_schema;
@@ -1286,8 +1279,7 @@ std::unique_ptr<batch_coalescer> parquet_scan_core::create_batch_coalescer() con
                                                    _read_mode,
                                                    _sirius_dynamic_filters,
                                                    _skips_by_key_range,
-                                                   _info->returned_types,
-                                                   _info->batch_within_file_boundaries);
+                                                   _info->returned_types);
 }
 
 //===----------------------------------------------------------------------===//
