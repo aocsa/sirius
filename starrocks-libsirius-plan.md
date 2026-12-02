@@ -1,7 +1,7 @@
 # StarRocks fragments as one libsirius plan: gap report and step plan
 
-Branch `integration/starrocks-libsirius` (local only). The `path:line` references in sections
-A and B are to commit `4a5fe1fa3`, before any step was built. Section D records the decisions
+Branch `integration/starrocks-libsirius`. The `path:line` references in sections
+A and B are to commit `510c65fe9`, before any step was built. Section D records the decisions
 taken on the plan and what is built.
 
 Target, for `SELECT RainToday, count(*) FROM weather GROUP BY RainToday` on 4 compute nodes (CNs):
@@ -36,7 +36,7 @@ result must contain: #2500's plan construction (`26b5caba3`) and the d-sirius ex
 4. `experimental/starrocks` (`c82cf5342`): 47 files conflicted, about 100 hunks.
 
 Merges rather than a rebase: the starrocks branch is 97 commits with 13 merges of its own, and a
-merge keeps every PR head identifiable. The merge commit is `2d8a5044c`.
+merge keeps every PR head identifiable. The merge commit is `c91291f72`.
 
 **Conflicts resolved by hand** (all in step 4):
 
@@ -366,10 +366,10 @@ Decisions on the plan page (`starrocks-libsirius-plan.html`):
 | 3 to 5 | Not started (upstream) | |
 | 6 | Done | `exchange_spec::targets`; `[exchange][operators]`: world of 4, targets {2, 1}, ranks 0 and 3 get neither rows nor an end |
 | 7 | Done except the connect of two or more peers through the FFI, which no test covers | `sirius_exchange_host_planned`, `operator_params::plans_exchanges()` at three planner sites, `sirius::ffi::make_context_with_exchange`, `SiriusContext::with_exchange` in `sirius-ffi`; tests in `[exchange][planner]`, `[planner][distributed]`, and an FFI test on a world of one |
-| 8 | Done (`a3a36831d`). A fragment declares exchange inputs and an exchange output; the lowering is in `src/exchange/fragment_edges.{hpp,cpp}`; the host ends or aborts the query (`Context::end_exchange_query`, `abort_exchange_query`). Not covered: two contexts or a real network; the Rust wrapper is compiled only | `[exchange][fragment_edges]` (7 cases over the loopback fabric), one FFI test in a world of one, full suite passes |
-| 9 | Done (`5e811425a`). Each `Fragment` has its own connection; `build()` plans under planning admission; stream views are temporary; `Context::interrupt()` cancels every run in flight. N fragments at once need `sirius.max_concurrent_queries >= N` | 7 new tests in `[sirius_ffi]` and `[fragment_edges]`; full suite passes |
-| 10, 11 | Done (`e63f829d9`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
-| 12 | Done (`e8ab0a352`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
+| 8 | Done (`ed4de5613`). A fragment declares exchange inputs and an exchange output; the lowering is in `src/exchange/fragment_edges.{hpp,cpp}`; the host ends or aborts the query (`Context::end_exchange_query`, `abort_exchange_query`). Not covered: two contexts or a real network; the Rust wrapper is compiled only | `[exchange][fragment_edges]` (7 cases over the loopback fabric), one FFI test in a world of one, full suite passes |
+| 9 | Done (`2d9faf925`). Each `Fragment` has its own connection; `build()` plans under planning admission; stream views are temporary; `Context::interrupt()` cancels every run in flight. N fragments at once need `sirius.max_concurrent_queries >= N` | 7 new tests in `[sirius_ffi]` and `[fragment_edges]`; full suite passes |
+| 10, 11 | Done (`ed2360894`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
+| 12 | Done (`7a43a0605`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
 | 13 | Not started (each CN logs its edges; no test joins the logs) | |
 | 14 | Not started | |
 
@@ -403,7 +403,7 @@ What it took beyond the planned steps:
 
 - An engine fix: `make_context_with_exchange` used `SET sirius_exchange_*`, but the FFI's
   embedded database loads no Sirius extension, so those settings do not exist there
-  (`src/sirius_ffi.cpp`, in `e8ab0a352`).
+  (`src/sirius_ffi.cpp`, in `7a43a0605`).
 - The engine config needs explicit memory limits when 4 engines share a host
   (`memory.gpu.usage_limit_bytes`, `memory.host.capacity_bytes`); the defaults take 99% of a GPU
   and 90% of a NUMA node per engine.
