@@ -836,3 +836,152 @@ TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][pl
   CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {{7, 0, "x", 1}}).first ==
         SIRIUS_INVALID_ARGUMENT);
 }
+
+TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[public_plan][plan]")
+{
+  using set_handle = handle<sirius_worker_set, sirius_worker_set_release>;
+  auto workers     = [](const char* name, size_t size) {
+    sirius_worker_set* out = nullptr;
+    REQUIRE(sirius_worker_set_create(name, std::string(name).size(), size, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return set_handle(out, sirius_worker_set_release);
+  };
+  sirius_plan_node* out = nullptr;
+  // Reads the node a factory wrote to `out`; a call's status is its only argument, so the
+  // factory has returned by then.
+  auto owned = [&out](sirius_status status) {
+    REQUIRE(status == SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto instance = [](const sirius_plan_node* terminal,
+                     const char* stage,
+                     const sirius_worker_set* set,
+                     size_t worker) {
+    sirius_plan* out = nullptr;
+    auto status      = sirius_plan_create_instance(terminal, stage, 2, set, worker, &out, nullptr);
+    return std::pair{status, plan_handle(out, sirius_plan_release)};
+  };
+  auto frag2 = workers("frag2", 4);
+  auto frag1 = workers("frag1", 2);
+  auto frag0 = workers("frag0", 1);
+  CHECK(sirius_worker_set_size(frag2.get()) == 4);
+  CHECK(sirius_worker_set_size(nullptr) == 0);
+
+  const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 1, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle weather(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  const size_t key              = 0;
+
+  // S1: scan, partial count, hashed on the key to the two workers of frag1.
+  auto leaf =
+    owned(sirius_plan_scan_parquet_splits("weather", 7, &split, 1, weather.get(), &out, nullptr));
+  const sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+  auto partial               = owned(
+    sirius_plan_aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, &count, 1, &out, nullptr));
+  const sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, frag1.get()};
+  auto hashed = owned(sirius_plan_exchange_sink(partial.get(), 1, &hash, "S2", 2, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(hashed.get()) == SIRIUS_NODE_EXCHANGE_SINK);
+  CHECK(sirius_plan_node_input(hashed.get()) == partial.get());
+  CHECK(sirius_plan_node_schema(hashed.get()) == sirius_plan_node_schema(partial.get()));
+  auto [s1_status, s1] = instance(hashed.get(), "S1", frag2.get(), 3);
+  REQUIRE(s1_status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_is_instance(s1.get()) == 1);
+  CHECK(sirius_plan_instance_worker(s1.get()) == 3);
+  CHECK(std::string(sirius_plan_describe(s1.get())) ==
+        "Stage S1 on frag2[4]\n"
+        "ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*)]\n"
+        "   └─ Scan weather [RainToday]  shards=explicit_splits\n");
+
+  // S2: the partial states of all four leaves, merged, gathered to the one worker of frag0.
+  auto states = owned(sirius_plan_exchange_source(
+    1, sirius_plan_node_schema(partial.get()), frag2.get(), "S1", 2, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(states.get()) == SIRIUS_NODE_EXCHANGE_SOURCE);
+  CHECK(sirius_plan_node_input(states.get()) == nullptr);
+  const sirius_measure merged  = {SIRIUS_AGGREGATE_COUNT_STAR, 1, "cnt", 3};
+  auto final_aggregate         = owned(sirius_plan_aggregate(
+    states.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, &merged, 1, &out, nullptr));
+  const sirius_exchange gather = {SIRIUS_EXCHANGE_GATHER, nullptr, 0, frag0.get()};
+  auto gathered =
+    owned(sirius_plan_exchange_sink(final_aggregate.get(), 2, &gather, "S3", 2, &out, nullptr));
+  auto [s2_status, s2] = instance(gathered.get(), "S2", frag1.get(), 0);
+  REQUIRE(s2_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(s2.get())) ==
+        "Stage S2 on frag1[2]\n"
+        "ExchangeSink x2 gather -> S3 [frag0#0]\n"
+        "└─ Aggregate final keys=[RainToday] measures=[count(*)]\n"
+        "   └─ ExchangeSource x1 <- S1 senders=[frag2#0..3]\n");
+
+  // S3: what the two merges send, returned as the query's result.
+  auto merges = owned(sirius_plan_exchange_source(
+    2, sirius_plan_node_schema(final_aggregate.get()), frag1.get(), "S2", 2, &out, nullptr));
+  auto result = owned(sirius_plan_output(merges.get(), "result", 6, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(result.get()) == SIRIUS_NODE_OUTPUT);
+  auto [s3_status, s3] = instance(result.get(), "S3", frag0.get(), 0);
+  REQUIRE(s3_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(s3.get())) ==
+        "Stage S3 on frag0[1]\n"
+        "Output \"result\"\n"
+        "└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]\n");
+
+  // A plan that is not an instance has no stage line and no worker.
+  auto whole = plan(result.get());
+  CHECK(sirius_plan_is_instance(whole.get()) == 0);
+  CHECK(sirius_plan_instance_worker(whole.get()) == 0);
+  CHECK(std::string(sirius_plan_describe(whole.get())) ==
+        "Output \"result\"\n└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]\n");
+  // The instance keeps its nodes after every other reference is gone.
+  hashed.reset();
+  partial.reset();
+  leaf.reset();
+  frag2.reset();
+  auto* retained_sink = sirius_plan_root(s1.get());
+  CHECK(sirius_plan_node_get_kind(retained_sink) == SIRIUS_NODE_EXCHANGE_SINK);
+  auto* retained_scan = sirius_plan_node_input(sirius_plan_node_input(retained_sink));
+  CHECK(sirius_plan_node_get_kind(retained_scan) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  sirius_field retained_field{};
+  REQUIRE(sirius_schema_field(
+            sirius_plan_node_schema(retained_scan), 0, &retained_field, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(retained_field.name, retained_field.name_size) == "RainToday");
+
+  // Refusals: a worker outside its set, a node that is not a terminal, a terminal as an input,
+  // a gather to two workers or with a key, a hash without a key or on a column out of range,
+  // and an empty set or name.
+  CHECK(instance(result.get(), "S3", frag0.get(), 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(instance(merges.get(), "S3", frag0.get(), 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(instance(result.get(), "S3", nullptr, 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_output(result.get(), "again", 5, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_sink(gathered.get(), 3, &gather, "S3", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_aggregate(
+          gathered.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, nullptr, 0, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  const sirius_exchange wide_gather  = {SIRIUS_EXCHANGE_GATHER, nullptr, 0, frag1.get()};
+  const sirius_exchange keyed_gather = {SIRIUS_EXCHANGE_GATHER, &key, 1, frag0.get()};
+  const sirius_exchange keyless_hash = {SIRIUS_EXCHANGE_HASH, nullptr, 0, frag1.get()};
+  const size_t missing               = 2;
+  const sirius_exchange wrong_hash   = {SIRIUS_EXCHANGE_HASH, &missing, 1, frag1.get()};
+  const sirius_exchange unknown      = {9, &key, 1, frag1.get()};
+  const sirius_exchange untargeted   = {SIRIUS_EXCHANGE_HASH, &key, 1, nullptr};
+  for (const auto* refused :
+       {&wide_gather, &keyed_gather, &keyless_hash, &wrong_hash, &unknown, &untargeted}) {
+    CHECK(sirius_plan_exchange_sink(final_aggregate.get(), 2, refused, "S3", 2, &out, nullptr) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+  }
+  CHECK(sirius_plan_exchange_sink(final_aggregate.get(), 2, &gather, "", 0, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_source(2, nullptr, frag1.get(), "S2", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_source(
+          2, sirius_plan_node_schema(merges.get()), nullptr, "S2", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  sirius_worker_set* empty = nullptr;
+  CHECK(sirius_worker_set_create("frag9", 5, 0, &empty, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_worker_set_create("", 0, 1, &empty, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(empty == nullptr);
+  sirius_worker_set_retain(nullptr);
+  sirius_worker_set_release(nullptr);
+}

@@ -20,11 +20,12 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * The initial subset supports one Parquet scan, of a local file, of an S3 object or of a list of
- * byte-range splits of local files, followed by filters and aggregates. Each node retains its
- * input. Nodes are never fused or reordered. Operator-specific properties and additional
- * operators can be introduced separately. Node chains and expression trees are limited to 256
- * levels to bound traversal and destruction stack use.
+ * The initial subset supports one leaf, a Parquet scan (of a local file, of an S3 object or of a
+ * list of byte-range splits of local files) or an exchange source, followed by filters and
+ * aggregates, and optionally ended by a terminal: an exchange sink or a named output. Each node
+ * retains its input. Nodes are never fused or reordered. Operator-specific properties and
+ * additional operators can be introduced separately. Node chains and expression trees are
+ * limited to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -41,13 +42,22 @@ typedef struct sirius_expression sirius_expression;
  * Ownership, thread safety and failure rules are those of sirius_plan_node.
  */
 typedef struct sirius_plan sirius_plan;
+/** Immutable named group of a fixed number of workers, numbered from zero. A stage runs once
+ * on every worker of its set, and an exchange names the set it sends to or receives from. The
+ * set does not say where its workers run; that is bound when a plan is prepared.
+ * Ownership, thread safety and failure rules are those of sirius_plan_node.
+ */
+typedef struct sirius_worker_set sirius_worker_set;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
 enum {
   SIRIUS_NODE_PARQUET_SCAN       = 1,
   SIRIUS_NODE_FILTER             = 2,
   SIRIUS_NODE_PARQUET_SPLIT_SCAN = 3,
-  SIRIUS_NODE_AGGREGATE          = 4
+  SIRIUS_NODE_AGGREGATE          = 4,
+  SIRIUS_NODE_EXCHANGE_SINK      = 5,
+  SIRIUS_NODE_EXCHANGE_SOURCE    = 6,
+  SIRIUS_NODE_OUTPUT             = 7
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -226,6 +236,87 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a worker set. name is nonempty UTF-8 without NUL and is copied; size is at least 1.
+ * out_set must not be NULL.
+ * @code{.c}
+ * sirius_worker_set *workers = NULL;
+ * sirius_status status = sirius_worker_set_create("frag1", 5, 2, &workers, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_worker_set_create(const char* name,
+                                                     size_t name_size,
+                                                     size_t size,
+                                                     sirius_worker_set** out_set,
+                                                     sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Return the number of workers; zero for NULL.
+ * @code{.c}
+ * size_t workers_in_set = sirius_worker_set_size(workers);
+ * @endcode
+ */
+SIRIUS_EXPORT size_t sirius_worker_set_size(const sirius_worker_set* set) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of how an exchange routes rows to its target workers. */
+typedef uint32_t sirius_exchange_mode;
+enum { SIRIUS_EXCHANGE_HASH = 1, SIRIUS_EXCHANGE_GATHER = 2 };
+/** Borrowed description of an exchange's routing. HASH sends each row to the worker of targets
+ * chosen by a hash of the key columns, which are one or more distinct zero-based positions in
+ * the sink's input, so equal keys reach the same worker. GATHER sends every row to the one
+ * worker of targets, which must have size 1, and takes no keys. Factories copy the keys and
+ * retain targets.
+ */
+typedef struct sirius_exchange {
+  sirius_exchange_mode mode;
+  const size_t* keys;
+  size_t key_count;
+  const sirius_worker_set* targets;
+} sirius_exchange;
+/** End a stage by sending its rows through exchange exchange_id. The exchange id is the number
+ * the two ends of an exchange share; it is not checked against any other plan. stage is a
+ * nonempty UTF-8 display name of the stage that receives. The node is a terminal: it keeps its
+ * input's schema, which is what crosses the exchange, and cannot be the input of another node.
+ * input, exchange, exchange->targets, and out_node must not be NULL.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, workers};
+ * sirius_plan_node *sink = NULL;
+ * sirius_status status = sirius_plan_exchange_sink(partial, 2, &hash, "S2", 2, &sink, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
+                                                      uint32_t exchange_id,
+                                                      const sirius_exchange* exchange,
+                                                      const char* stage,
+                                                      size_t stage_size,
+                                                      sirius_plan_node** out_node,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Start a stage with the rows of exchange exchange_id. schema declares the columns that
+ * arrive, by position. senders is the set whose workers send; the source ends once that many
+ * workers have ended the exchange. stage is a nonempty UTF-8 display name of the stage that
+ * sends. schema, senders, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *source = NULL;
+ * sirius_status status = sirius_plan_exchange_source(2, state, leaves, "S1", 2, &source, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
+                                                        const sirius_schema* schema,
+                                                        const sirius_worker_set* senders,
+                                                        const char* stage,
+                                                        size_t stage_size,
+                                                        sirius_plan_node** out_node,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** End a stage by returning its rows to the caller under a nonempty UTF-8 name. The node is a
+ * terminal: it keeps its input's schema and cannot be the input of another node. input and
+ * out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *result = NULL;
+ * sirius_status status = sirius_plan_output(source, "result", 6, &result, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                               const char* name,
+                                               size_t name_size,
+                                               sirius_plan_node** out_node,
+                                               sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
@@ -247,7 +338,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a filter or aggregate; NULL for a scan or NULL node. The returned node is
+/** Borrow the input of a filter, aggregate, exchange sink or output; NULL for a scan, an
+ * exchange source or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);
@@ -273,6 +365,38 @@ SIRIUS_EXPORT sirius_schema* sirius_plan_node_schema(const sirius_plan_node* nod
 SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
                                                   sirius_plan** out_plan,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create the instance form of one stage: the plan that worker number worker of workers runs.
+ * terminal is the stage's exchange sink or output, stage a nonempty UTF-8 display name of the
+ * stage, and worker is less than the size of workers. Every worker of the set gets its own
+ * instance; instances of one stage differ in what the host gives each worker, such as its scan
+ * splits. Nothing is checked against the other stages of the query: the two ends of an
+ * exchange agree by exchange id. terminal, workers, and out_plan must not be NULL. The result
+ * retains terminal and workers independently.
+ * @code{.c}
+ * sirius_plan *instance = NULL;
+ * sirius_status status =
+ *   sirius_plan_create_instance(sink, "S1", 2, leaves, 3, &instance, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_create_instance(const sirius_plan_node* terminal,
+                                                        const char* stage,
+                                                        size_t stage_size,
+                                                        const sirius_worker_set* workers,
+                                                        size_t worker,
+                                                        sirius_plan** out_plan,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Return 1 for a plan made by sirius_plan_create_instance(), otherwise 0, also for NULL.
+ * @code{.c}
+ * uint32_t is_instance = sirius_plan_is_instance(instance);
+ * @endcode
+ */
+SIRIUS_EXPORT uint32_t sirius_plan_is_instance(const sirius_plan* plan) SIRIUS_C_NOEXCEPT;
+/** Return the worker number an instance plan runs as; zero for another plan or NULL.
+ * @code{.c}
+ * size_t worker = sirius_plan_instance_worker(instance);
+ * @endcode
+ */
+SIRIUS_EXPORT size_t sirius_plan_instance_worker(const sirius_plan* plan) SIRIUS_C_NOEXCEPT;
 /** Borrow the immutable root; NULL for a NULL plan. Retain it before releasing plan
  * if it is needed independently.
  * @code{.c}
@@ -285,8 +409,9 @@ SIRIUS_EXPORT sirius_plan_node* sirius_plan_root(const sirius_plan* plan) SIRIUS
  * accepted as S3 is shown as `s3://<redacted>` instead of its bucket or key; a local path that
  * resembles an S3 URI is still displayed as a path. A plan of one file scan and filters is
  * printed as an indented chain followed by its output schema; any other plan is printed as a
- * tree, one operator per line, root first. Formatting is diagnostic, not a serialization format
- * or stable machine-readable interface.
+ * tree, one operator per line, root first, and an instance plan starts with a line naming its
+ * stage and worker set. Formatting is diagnostic, not a serialization format or stable
+ * machine-readable interface.
  * @code{.c}
  * const char *description = sirius_plan_describe(plan);
  * @endcode
@@ -318,6 +443,19 @@ SIRIUS_EXPORT void sirius_plan_node_retain(sirius_plan_node* value) SIRIUS_C_NOE
  * @endcode
  */
 SIRIUS_EXPORT void sirius_plan_node_release(sirius_plan_node* value) SIRIUS_C_NOEXCEPT;
+/** Acquire another owning reference without allocating; NULL is allowed.
+ * @code{.c}
+ * sirius_worker_set_retain(workers);
+ * @endcode
+ */
+SIRIUS_EXPORT void sirius_worker_set_retain(sirius_worker_set* value) SIRIUS_C_NOEXCEPT;
+/** Release one owning reference; NULL is allowed.
+ * @code{.c}
+ * sirius_worker_set_release(workers);
+ * workers = NULL;
+ * @endcode
+ */
+SIRIUS_EXPORT void sirius_worker_set_release(sirius_worker_set* value) SIRIUS_C_NOEXCEPT;
 /** Acquire another owning reference without allocating; NULL is allowed.
  * @code{.c}
  * sirius_plan_retain(plan);

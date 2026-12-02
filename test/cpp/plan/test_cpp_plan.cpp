@@ -161,3 +161,66 @@ TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][
   REQUIRE_FALSE(refused.has_value());
   CHECK(refused.error().code == ErrorCode::invalid_argument);
 }
+
+TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  auto frag2 = WorkerSet::create("frag2", 4).value();
+  auto frag1 = WorkerSet::create("frag1", 2).value();
+  auto frag0 = WorkerSet::create("frag0", 1).value();
+  CHECK(frag2.size() == 4);
+
+  Field fields[]     = {{"RainToday", DataType::string, true}};
+  auto schema        = Schema::create(fields).value();
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}};
+  std::size_t keys[] = {0};
+
+  Measure count[] = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto partial    = PlanNode::scan_parquet_splits("weather", splits, schema)
+                   .value()
+                   .aggregate(AggregatePhase::partial, keys, count)
+                   .value();
+  auto s1 = Plan::create_instance(
+              "S1", frag2.at(2), partial.exchange_sink(1, Exchange::hash({0}, frag1), "S2").value())
+              .value();
+  CHECK(s1.worker() == 2);
+  CHECK(s1.root().kind() == PlanNodeKind::exchange_sink);
+
+  Measure merged[]     = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto final_aggregate = PlanNode::exchange_source(1, partial.schema(), frag2, "S1")
+                           .value()
+                           .aggregate(AggregatePhase::final, keys, merged)
+                           .value();
+  auto s2 =
+    Plan::create_instance(
+      "S2", frag1.at(1), final_aggregate.exchange_sink(2, Exchange::gather(frag0), "S3").value())
+      .value();
+
+  auto source = PlanNode::exchange_source(2, final_aggregate.schema(), frag1, "S2").value();
+  CHECK(source.kind() == PlanNodeKind::exchange_source);
+  CHECK_FALSE(source.input().has_value());
+  auto s3 = Plan::create_instance("S3", frag0.at(0), source.output("result").value()).value();
+  CHECK(s3.root().kind() == PlanNodeKind::output);
+
+  // The stage lines of the target plan, in the notation of the joined view.
+  CHECK(s1.describe().value() + s2.describe().value() + s3.describe().value() ==
+        "Stage S1 on frag2[4]\n"
+        "ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*)]\n"
+        "   └─ Scan weather [RainToday]  shards=explicit_splits\n"
+        "Stage S2 on frag1[2]\n"
+        "ExchangeSink x2 gather -> S3 [frag0#0]\n"
+        "└─ Aggregate final keys=[RainToday] measures=[count(*)]\n"
+        "   └─ ExchangeSource x1 <- S1 senders=[frag2#0..3]\n"
+        "Stage S3 on frag0[1]\n"
+        "Output \"result\"\n"
+        "└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]\n");
+
+  CHECK_FALSE(Plan::from_root(source).value().worker().has_value());
+  auto outside = Plan::create_instance("S3", frag0.at(1), source.output("result").value());
+  REQUIRE_FALSE(outside.has_value());
+  CHECK(outside.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(Plan::create_instance("S3", frag0.at(0), source).has_value());
+  CHECK_FALSE(final_aggregate.exchange_sink(2, Exchange::gather(frag1), "S3").has_value());
+  CHECK_FALSE(WorkerSet::create("frag9", 0).has_value());
+}

@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace sirius {
@@ -35,7 +36,10 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   parquet_scan       = SIRIUS_NODE_PARQUET_SCAN,
   filter             = SIRIUS_NODE_FILTER,
   parquet_split_scan = SIRIUS_NODE_PARQUET_SPLIT_SCAN,
-  aggregate          = SIRIUS_NODE_AGGREGATE
+  aggregate          = SIRIUS_NODE_AGGREGATE,
+  exchange_sink      = SIRIUS_NODE_EXCHANGE_SINK,
+  exchange_source    = SIRIUS_NODE_EXCHANGE_SOURCE,
+  output             = SIRIUS_NODE_OUTPUT
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -74,6 +78,128 @@ struct ScanSplit {
   std::string path;        ///< Native path bytes, as for PlanNode::scan_parquet().
   std::uint64_t offset{};  ///< First byte of the range.
   std::uint64_t length{};  ///< Nonzero number of bytes.
+};
+
+class WorkerSet;
+/// One worker of a set, as WorkerSet::at() returns it: the worker an instance plan runs as.
+/// @code{.cpp}
+/// sirius::Worker third = leaves->at(2);
+/// @endcode
+struct Worker;
+
+/** @brief A named group of a fixed number of workers, numbered from zero.
+ *
+ * A stage runs once on every worker of its set, and an exchange names the set it sends to or
+ * receives from. The set does not say where its workers run.
+ * @par Errors
+ * Construction returns ErrorCode::allocation_failure if allocation fails and
+ * ErrorCode::internal_error for unexpected native failures.
+ * @par Thread safety
+ * Copies share immutable storage. Concurrent const operations and copying are safe
+ * while the source is alive. Assignment and destruction require exclusive access
+ * to that wrapper. Copies can be transferred and released on any thread.
+ */
+class WorkerSet {
+ public:
+  /// Share ownership of the same immutable object.
+  /// @code{.cpp}
+  /// sirius::WorkerSet copy = *leaves;
+  /// @endcode
+  WorkerSet(const WorkerSet& other) noexcept : handle_(other.handle_)
+  {
+    sirius_worker_set_retain(handle_);
+  }
+  /// Replace this reference with another owning reference.
+  /// @code{.cpp}
+  /// copy = *leaves;
+  /// @endcode
+  WorkerSet& operator=(const WorkerSet& other) noexcept
+  {
+    sirius_worker_set_retain(other.handle_);
+    sirius_worker_set_release(handle_);
+    handle_ = other.handle_;
+    return *this;
+  }
+  /// Release this owning reference.
+  /// @code{.cpp}
+  /// { auto copy = *leaves; }
+  /// @endcode
+  ~WorkerSet() noexcept { sirius_worker_set_release(handle_); }
+
+  /// Create a set of `size` workers. An empty or non-UTF-8 name, or a size of zero, returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto leaves = sirius::WorkerSet::create("frag2", 4);
+  /// if (!leaves) return std::unexpected(leaves.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<WorkerSet, Error> create(std::string_view name,
+                                                              std::size_t size) noexcept
+  {
+    sirius_worker_set* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_worker_set_create(name.data(), name.size(), size, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return WorkerSet(result);
+  }
+
+  /// Return the number of workers.
+  /// @code{.cpp}
+  /// auto width = leaves->size();
+  /// @endcode
+  [[nodiscard]] std::size_t size() const noexcept { return sirius_worker_set_size(handle_); }
+
+  /// Name worker `index` of this set. The index is checked by Plan::create_instance().
+  /// @code{.cpp}
+  /// auto third = leaves->at(2);
+  /// @endcode
+  [[nodiscard]] Worker at(std::size_t index) const noexcept;
+
+ private:
+  explicit WorkerSet(sirius_worker_set* owned) noexcept : handle_(owned) {}
+  sirius_worker_set* handle_;
+  friend class PlanNode;
+  friend class Plan;
+};
+struct Worker {
+  WorkerSet set;        ///< The set the worker belongs to.
+  std::size_t index{};  ///< Its zero-based number in the set.
+};
+inline Worker WorkerSet::at(std::size_t index) const noexcept { return Worker{*this, index}; }
+
+/** @brief How an exchange sink routes its rows to a target worker set.
+ * @par Thread safety
+ * A value type. Concurrent const use is safe; copying it copies its key positions.
+ */
+class Exchange {
+ public:
+  /// Send each row to the worker of `targets` chosen by a hash of the key columns, which are
+  /// zero-based positions in the sink's input. Equal keys reach the same worker.
+  /// @code{.cpp}
+  /// auto by_key = sirius::Exchange::hash({0}, *merges);
+  /// @endcode
+  [[nodiscard]] static Exchange hash(std::vector<std::size_t> keys, WorkerSet targets) noexcept
+  {
+    return Exchange(SIRIUS_EXCHANGE_HASH, std::move(keys), std::move(targets));
+  }
+  /// Send every row to the one worker of `target`, a set of size 1.
+  /// @code{.cpp}
+  /// auto to_root = sirius::Exchange::gather(*root);
+  /// @endcode
+  [[nodiscard]] static Exchange gather(WorkerSet target) noexcept
+  {
+    return Exchange(SIRIUS_EXCHANGE_GATHER, {}, std::move(target));
+  }
+
+ private:
+  Exchange(sirius_exchange_mode mode, std::vector<std::size_t> keys, WorkerSet targets) noexcept
+    : mode_(mode), keys_(std::move(keys)), targets_(std::move(targets))
+  {
+  }
+  sirius_exchange_mode mode_;
+  std::vector<std::size_t> keys_;
+  WorkerSet targets_;
+  friend class PlanNode;
 };
 
 /** @brief A typed expression retaining its input scope and children.
@@ -351,6 +477,70 @@ class PlanNode {
     }
   }
 
+  /// End a stage by sending this node's rows through exchange `exchange_id`, the number
+  /// both ends of the exchange share. `stage` is a display name of the stage that receives.
+  /// The result is a terminal and cannot be the input of another node. A key out of range
+  /// or repeated, a hash without keys, a gather to a set of more than one worker, or a
+  /// terminal input returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto sink = partial->exchange_sink(2, sirius::Exchange::hash({0}, *merges), "S2");
+  /// if (!sink) return std::unexpected(sink.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> exchange_sink(std::uint32_t exchange_id,
+                                                             const Exchange& exchange,
+                                                             std::string_view stage) const noexcept
+  {
+    const sirius_exchange routing{
+      exchange.mode_, exchange.keys_.data(), exchange.keys_.size(), exchange.targets_.handle_};
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_exchange_sink(
+      handle_, exchange_id, &routing, stage.data(), stage.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Start a stage with the rows of exchange `exchange_id`. The schema declares the columns
+  /// that arrive, by position. The source ends once every worker of `senders` has ended the
+  /// exchange. `stage` is a display name of the stage that sends.
+  /// @code{.cpp}
+  /// auto source = sirius::PlanNode::exchange_source(2, partial->schema(), *leaves, "S1");
+  /// if (!source) return std::unexpected(source.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<PlanNode, Error> exchange_source(
+    std::uint32_t exchange_id,
+    const Schema& schema,
+    const WorkerSet& senders,
+    std::string_view stage) noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_exchange_source(exchange_id,
+                                                    schema.handle_,
+                                                    senders.handle_,
+                                                    stage.data(),
+                                                    stage.size(),
+                                                    &result,
+                                                    &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// End a stage by returning this node's rows to the caller under a name. The result is a
+  /// terminal and cannot be the input of another node.
+  /// @code{.cpp}
+  /// auto result = source->output("result");
+  /// if (!result) return std::unexpected(result.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> output(std::string_view name) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status = sirius_plan_output(handle_, name.data(), name.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Return the operator kind.
   /// @code{.cpp}
   /// auto kind = scan->kind();
@@ -369,8 +559,8 @@ class PlanNode {
     sirius_schema_retain(borrowed);
     return Schema(borrowed);
   }
-  /// Share ownership of the input node, or return an empty optional for a scan.
-  /// A filter and an aggregate have one.
+  /// Share ownership of the input node, or return an empty optional for a scan or an
+  /// exchange source. A filter, an aggregate, an exchange sink and an output have one.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode
@@ -434,6 +624,43 @@ class Plan {
     const auto status        = sirius_plan_from_root(root.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Plan(result);
+  }
+
+  /// Create the instance form of one stage: the plan that `worker` runs. `terminal` is the
+  /// stage's exchange sink or output and `stage` its display name. Every worker of the set
+  /// gets its own instance; instances of a stage differ in what the host gives each worker,
+  /// such as its scan splits. A node that is not a terminal, or a worker index at or beyond
+  /// the size of its set, returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto instance = sirius::Plan::create_instance("S1", leaves->at(3), *sink);
+  /// if (!instance) return std::unexpected(instance.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<Plan, Error> create_instance(std::string_view stage,
+                                                                  const Worker& worker,
+                                                                  const PlanNode& terminal) noexcept
+  {
+    sirius_plan* result      = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_create_instance(terminal.handle_,
+                                                    stage.data(),
+                                                    stage.size(),
+                                                    worker.set.handle_,
+                                                    worker.index,
+                                                    &result,
+                                                    &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Plan(result);
+  }
+
+  /// Return the worker number an instance plan runs as, or an empty optional for a plan
+  /// made by from_root().
+  /// @code{.cpp}
+  /// auto worker = instance->worker();
+  /// @endcode
+  [[nodiscard]] std::optional<std::size_t> worker() const noexcept
+  {
+    if (!sirius_plan_is_instance(handle_)) return std::nullopt;
+    return sirius_plan_instance_worker(handle_);
   }
 
   /// Share ownership of the root operator.
