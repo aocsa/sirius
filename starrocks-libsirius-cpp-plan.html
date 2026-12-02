@@ -210,43 +210,33 @@ Running: an instance plan lowers to SQL, exchange edges
 
   <doc-claim>
     <p>Each instance runs on the rank of its compute node.</p>
-    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="44-58" hl="50-58">
-      <doc-pin line="45" tone="warn" title="The thrift does not hold the address of an instance">The table comes from the README of the fixtures.</doc-pin>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="55-69" hl="61-69">
+      <doc-pin line="56" tone="warn" title="The thrift does not hold the address of an instance">The table comes from the README of the fixtures.</doc-pin>
     </doc-code>
   </doc-claim>
 
   <doc-claim>
     <p>Receivers build first, and the fragments run in dependency order.</p>
-    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="198-213" hl="202,205,208">
-      <doc-pin line="202" title="The gather, 2 merges, then 4 leaves"></doc-pin>
-      <doc-pin line="205" tone="warn" title="One fragment runs at a time">The exchange holds early rows in memory.</doc-pin>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="264-279" hl="268,271,274">
+      <doc-pin line="268" title="The gather, 2 merges, then 4 leaves"></doc-pin>
+      <doc-pin line="271" tone="warn" title="One fragment runs at a time">The exchange holds early rows in memory.</doc-pin>
     </doc-code>
   </doc-claim>
 
   <doc-claim>
     <p>Exchange 2 reaches only the two merge ranks.</p>
-    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="162-181" hl="172-179">
-      <doc-pin line="172" title="A source on each rank without a merge">One end from one sender stops this source.</doc-pin>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="233-252" hl="243-250">
+      <doc-pin line="243" title="A source on each rank without a merge">One end from one sender stops this source.</doc-pin>
     </doc-code>
   </doc-claim>
 
   <doc-claim>
-    <p>Four processes over NIXL can run the same fragments.</p>
-    <doc-calls title="Step 10 · not built" caption="Each dashed row is a proposal. Strike a row that you do not want.">
-<script type="text/plain">
-? **stage_runner** rank peers fixtures                @ test/cpp/exchange/test_exchange_nixl.cpp:289   -- a hidden test, as [nixl_multiprocess]
-?   translate the fragments of this rank              @ test/cpp/starrocks/translate_fragment.cpp:400
-?   lower_instance_plan(plan, bindings)               @ src/plan/lower_instance_plan.cpp:195
-?   build the receivers, then run in order            @ test/cpp/starrocks/test_weather_stages.cpp:202
-
-? **scripts/distributed_weather_stages.sh** 4         @ scripts/distributed_test_nixl.sh:1   -- one process and one GPU for each rank
-</script>
-    </doc-calls>
-    <doc-ask id="step10">
-      <p>Do you want step 10 next?</p>
-      <label><input type="radio" name="step10" value="yes" checked> Yes, 4 processes over NIXL <small>a real fabric, one GPU for each rank</small></label>
-      <label><input type="radio" name="step10" value="no"> No, the loopback run is sufficient <small>claim 4.4 goes</small></label>
-    </doc-ask>
+    <p>Four processes over NIXL run the same fragments.</p>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="327-358" hl="340-350" caption="One process and one GPU for each rank: TEST='[weather_stages_nixl]' scripts/distributed_test_nixl.sh 4. All 4 ranks passed in 3 runs.">
+      <doc-pin line="329" title="Each process runs the fragments of its rank"></doc-pin>
+      <doc-pin line="340" title="A merge waits for the leaves of the other processes">The exchange holds the rows that came before the build.</doc-pin>
+      <doc-pin line="355" tone="ok" title="The gather rank compares the rows with DuckDB"></doc-pin>
+    </doc-code>
   </doc-claim>
 </doc-claim>
 
@@ -259,7 +249,7 @@ Running: an instance plan lowers to SQL, exchange edges
 <doc-claim aux="scope">
   <p>Not changing: the Rust compute node, the FE, the standalone operators.</p>
   <ul>
-    <li>Steps 1 to 9 are local commits on <code>integration/starrocks-cpp</code>. Step 10 is not built.</li>
+    <li>Steps 1 to 10 are local commits on <code>integration/starrocks-cpp</code>.</li>
     <li>No FE talks to a compute node. The fragments are recorded test data.</li>
     <li>The lowering has no C ABI call, and the new plan nodes have no Rust wrapper.</li>
     <li>The fragments of one query do not run at the same time.</li>
