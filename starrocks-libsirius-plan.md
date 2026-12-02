@@ -567,3 +567,37 @@ The job script is `~/starrocks-exchange-bench/job.sh`.
   orders and broadcast or shuffle joins blind, and no runtime filter crosses a fragment (step 14).
 - Before the full run, the 22 queries ran once at SF100 on the node against DuckDB: 18 passed,
   Q2, Q10 and Q18 failed on the DOUBLE key and Q5 on the same hash-join error.
+
+**The 9 slow or failed queries with join hints or rewritten.** To tell the FE's plan from the
+engine, Q5, Q8 and Q9 ran with join hints and `disable_join_reorder` (a small filtered side is
+broadcast into the `lineitem` scan before anything is shuffled), and Q2, Q10, Q15, Q17, Q18 and
+Q21 ran in another formulation with the same answer (the selective filter applied to `lineitem`
+before its aggregate or join; Q21's two sub-queries as one aggregate per order; Q15's maximum as
+a top 1). The texts are in `~/starrocks-exchange-bench/tools-hinted`. Each returned DuckDB's
+answer to the reference's text at SF100, and the reference's rows at SF10000 (Q18 up to tied
+rows). Slurm jobs 28768 and 28827.
+
+| Query | Form | FE's own plan, faster run (s) | Hinted or rewritten run 1 (s) | run 2 (s) | d-sirius faster run (s) | Ratio to d-sirius |
+|---|---|---:|---:|---:|---:|---:|
+| 2 | rewritten | out of memory | 9.8 | 6.0 | 1.2 | 5.0 |
+| 5 | join hints | out of memory | 118.5 | 122.4 | 13.8 | 8.6 |
+| 8 | join hints | 140.8 | 167.2 | 160.2 | 18.1 | 8.9 |
+| 9 | join hints | timeout | 260.0 | 257.1 | 20.1 | 12.8 |
+| 10 | rewritten | out of memory | 43.1 | 18.5 | 14.3 | 1.3 |
+| 15 | rewritten | 0 rows | 15.2 | 14.8 | 12.6 | 1.2 |
+| 17 | rewritten | 218.7 | 36.6 | 36.4 | 11.5 | 3.2 |
+| 18 | rewritten | 83.3 | 16.5 | 16.1 | 7.0 | 2.3 |
+| 21 | rewritten | timeout | 25.3 | 24.7 | 16.7 | 1.5 |
+
+- Taking for each query the faster of its forms, the 22 queries sum to 790.5 s against the reference's 237.1 s (3.3 times).
+- Q5, Q8 and Q9 are 516.5 s of that; the other 19 sum to 274.0 s against 185.1 s (1.48 times).
+- For Q2, Q10, Q15, Q17, Q18 and Q21 the cause was the FE's plan: written so that the selective
+  side is applied first, they run in 1.2 to 5 times the reference's time.
+- For Q5, Q8 and Q9 it is not the join order alone. With hints Q5 and Q9 complete, 9 and 13
+  times slower than the reference, and Q8 is no faster than with the FE's own plan. Each of
+  them still shuffles billions of `lineitem` and `orders` rows, which d-sirius cuts with a
+  Bloom filter merged across ranks; whether that is the whole difference was not measured.
+- In job 28768 a CN died during Q9 and Q17. The step that prepares the expected answers had
+  failed there, so the check ran DuckDB over SF10000 on the node beside the CNs, and the CNs
+  were killed (`Killed`, most likely the kernel's out-of-memory killer). With that step fixed,
+  job 28827 ran Q9, Q17 and Q18 again with no CN lost; their times above are from it.
