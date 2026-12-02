@@ -644,6 +644,14 @@ failed as before.
   returns no row; the hinted or rewritten forms of all five pass.
 - What is left above 1.5 times: Q11 (its time includes 9.4 million result rows fetched by the
   MySQL client), Q2, Q16 and Q18.
-- Q5's error with the FE's own plan is not about memory: it also happens at SF100, in a
-  broadcast join with two equality conditions, and goes away when the second condition is
-  kept out of the join. It was not analysed further.
+- Q5's error with the FE's own plan is the engine changing the join order inside a fragment.
+  The FE's fragment joins `lineitem` with `orders`, then `customer`, `supplier`, `nation` and
+  `region`, each of which arrives through an exchange. An exchange input has no row estimate
+  (the optimizer plans it as 1 row), and at SF100 the engine's join-order optimizer joins the
+  five inputs with each other first and `lineitem` last. One of those joins has only
+  `c_nationkey = s_nationkey` between its sides, and the engine log shows it asking for 481 GB
+  (`OOM at operator HASH_JOIN`, retried 100 times). At SF10 the same plan keeps `lineitem`
+  first and passes. A form that keeps that condition out of the join passes because the
+  inputs are then not connected to each other. Not fixed: the fragment needs either the FE's
+  join order kept or a row estimate for its exchange inputs. Q2's error at SF10000 was not
+  checked for the same cause.
