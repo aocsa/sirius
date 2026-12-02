@@ -32,11 +32,11 @@ SESSION=("SET query_timeout = $QUERY_TIMEOUT_S" "SET pipeline_dop = 1" "SET para
 # fragment, and the FE cuts these queries into up to 12 fragments (q02 at SF10, where a CN ran up
 # to 8 at once). The memory limits keep four engines on one host from each claiming a whole GPU
 # and 90% of a NUMA node's RAM, the engine's defaults.
-ENGINE_CONFIG='sirius:
+ENGINE_CONFIG=${ENGINE_CONFIG:-'sirius:
   max_concurrent_queries: 16
   memory:
     gpu: { usage_limit_bytes: 16Gi }
-    host: { capacity_bytes: 16Gi }'
+    host: { capacity_bytes: 16Gi }'}
 export RUST_BACKTRACE=1
 
 start_cluster() {

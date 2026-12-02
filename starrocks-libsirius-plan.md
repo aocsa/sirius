@@ -371,7 +371,7 @@ Decisions on the plan page (`starrocks-libsirius-plan.html`):
 | 10, 11 | Done (`ed2360894`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
 | 12 | Done (`7a43a0605`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
 | 13 | Done. In exchange mode a CN logs each fragment instance it accepts as a stage (`stage_plan::describe_instance`), and a CN started with `SIRIUS_CN_DUMP_FRAGMENTS` also writes each instance in thrift binary. The translator's `stage_view` example joins what all CNs wrote into the plan of stages and fails if two ends of an exchange disagree. `weather-4cn-run.sh` compares the joined stages of its run with the recorded fixtures' stages, bindings left out; `tpch-4cn-run.sh` joins each query's instances and fails the query if they do not join | 13 stage-plan tests; a CN test of the binary dump; the weather run's stages equal the recorded ones; the 22 TPC-H queries each join into one plan at SF1 and SF10 |
-| 14 | Not started | |
+| 14 | Started. What each of the three rewrites does in d-sirius, what exchange mode does instead and the smallest change for each are under "Step 14: plan rewrites across fragments". One case was built and left out: with a fragment's stream input counted as an opaque build, the engine arms its own dynamic filter for a join whose build arrives from another fragment. It is correct and changes no time measured here | With the change, 197 more joins wired a filter in the 22 queries at SF10 and all 22 still returned DuckDB's result; the full C++ suite passed; the benchmark's queries at SF100 took 59.9 s without it and 59.2 s with it |
 
 `pixi run make test` on this state: all 8 shards and the `context`, `cuda_fault`, `fault_mgpu`,
 `multi_gpu`, `late_mat` and `late_mat_fused` steps pass. An earlier run on the same exchange
@@ -445,3 +445,75 @@ Limits of exchange mode that these queries do not reach: runtime filters are off
 instance of a fragment on one CN is refused; after a CN dies the other ranks refuse queries
 until every rank restarts.
 
+### Step 14: plan rewrites across fragments
+
+What d-sirius plans across its ranks, and what a query gets in exchange mode instead:
+
+| Rewrite | d-sirius | Exchange mode today | Smallest change |
+|---|---|---|---|
+| Partial and merge aggregate | The exchange sits between `HASH_GROUP_BY` and `PARTITION`, so per-batch partials stream to the receivers, which only merge (`distributed_plan.cpp`, `hash_below`) | The translator sends each FE aggregate as a complete Substrait aggregate, and the engine wraps each one in its whole local chain. A sender partitions and merges all its partials before it sends anything, and a receiver aggregates the received rows once more before its own merge. The result is correct | Read the Substrait aggregation phase in the physical planner: an initial phase stops at the partial operator, a final phase plans only the merge. The partial layout (AVG as sum and count, wide SUM carriers) becomes the schema of the edge, so the translator has to emit that layout. About 5 files in the engine and the translator |
+| Runtime filters | Each rank's Bloom for a hash-exchanged join is ORed across all ranks before the probe side is sent (`bloom_all_gather_merge`) | None across fragments: the FE's runtime filters are off, and the engine's own filter discovery stops at an exchange operator. The CN's ring path has them (`runtime_filters.rs`), with exact keys or bounds sent from the build's fragment to the scans of other fragments | A filter built where the build side ends has to reach the scan of another fragment on other ranks. The engine has no call for that. Either the CN's share protocol moves into exchange mode, or `all_gather` takes a member list and the merged filter gets a way to a scan outside its plan. The larger of the three |
+| Sort boundaries | Samples are gathered from all ranks, rows are range-partitioned and the final gather keeps rank order | Every sender sorts, and the root sorts all rows again (`translate_exchange` wraps the stream read in a sort). There is no range routing and no ordered source through the edge calls | An `ordered` flag on an exchange input and a merge at the root, about 4 files. A range-partitioned sort also needs sampling over a member list, which the FE does not plan |
+
+**The case that was built and left out.** A join whose build side is a fragment's stream input
+got no dynamic filter, because the planner asks for evidence that the build is selective and a
+stream read gives none. With one more case in `build_relation_is_opaque` (a `sirius_stream_source`
+scan counts as a `CTE_REF` does), 197 more joins wired a filter in the 22 queries at SF10, the
+filters were published, and every result still matched. A filter built from the rows that
+reached a rank is valid for that rank's join whether those rows are the whole build or a hash
+share of it, because the filtered scan feeds only that join.
+
+It made no difference in time: the benchmark's 22 queries at SF100 (below) took 59.9 s without
+it and 59.2 s with it, within the spread of single queries. The filters apply after the costly
+part: most targets were a filter operator above an exchange source, so the rows had already
+crossed the exchange, and the rest were filter operators after a scan in its pipeline (whether
+those also prune inside the scan was not checked). On this host
+the scans are limited by the local disk, so a saving in GPU work would not show either. The
+change is 5 lines and is not in the branch. What the ring path gained from filters (`orders`
+rows sent for q12 at SF1000 fell from 1.5 billion to 29 million) came from filters that reach
+the scans of other fragments, which is the second row of the table.
+
+### The d-sirius SF10000 benchmark through exchange mode (2026-12-02)
+
+The reference is the d-sirius run `v2-sf10k-n1-nogds-gcn02` of 2026-11-16: one GB200 node, 4
+ranks, TPC-H SF10000 with DOUBLE money columns read from the shared file system without GDS,
+each query twice, 237.1 s as the sum of the faster runs.
+
+A harness for the same run through the FE and 4 exchange-mode CNs is in
+`~/starrocks-exchange-bench` (outside the repository): the reference's 22 query texts over
+`FILES()`, its order (Q1 to Q8, Q10 to Q22, Q9), each query twice, its engine config, and its
+own result rows as the expected answers. `bench.sh` drives `tpch-4cn-run.sh`, whose engine
+config can now be set from the environment.
+
+What differs from the reference:
+
+- This branch's engine is `main` plus the plan-construction PRs, not the d-sirius branch of the
+  reference (`147b0f315`). It has no `SIRIUS_GDS`, no `SIRIUS_PRIORITY_DOWNSTREAM_FIRST` and no
+  `enable_complete_group_having`, and it refuses `max_dynamic_filter_bloom_bytes_per_gpu` as
+  removed.
+- The FE plans the queries, without statistics for `FILES()` tables, and there is no DuckDB
+  session, so `parquet_footer_statistics` does not apply. Each query runs in its own FE session.
+- `substring(c_phone from 1 for 2)` in Q22 is written `substring(c_phone, 1, 2)`.
+- Answers are compared as the TPC-H script does: rows paired on their non-fractional cells,
+  numbers within 0.5%.
+
+It has not run at SF10000. On this host (x86_64, 4 GPUs of 98 GB):
+
+- Reads from `/scratch` stall. During a run at SF100 the CNs' io_uring workers sat in the kernel
+  for minutes, with 0% GPU use, and the CNs could not exit until the reads returned. Direct and
+  buffered reads of 256 MB to 1 GB from three directories did not finish in 60 to 100 s, also
+  with no other reader of mine.
+- SF10000 is about 3 TB, and local disk has under 600 GB free.
+
+A comparable run needs a GB200 node: an allocation there and an aarch64 build of this branch,
+the CN and its tools.
+
+**SF100 on local disk.** As a check of the harness, the 22 queries ran on TPC-H SF100 generated
+with tpchgen-rs (DECIMAL money columns), each twice, against DuckDB's answers:
+
+- 21 of 22 queries returned DuckDB's result in both runs; the faster runs sum to 59.9 s.
+- Q5 failed in both runs, and with and without the filter change: `OOM at operator HASH_JOIN`
+  after 100 retries. The FE joins `lineitem` with a broadcast `orders` first. The test tools
+  repo has hinted forms of Q5, Q8 and Q9 for this reason (`tests/tpch-hinted`).
+- The times are those of the local disk, not of the engine: it reads 1.6 GB/s, with one reader
+  or six, and Q6 took 2.06 s in both of its runs.
