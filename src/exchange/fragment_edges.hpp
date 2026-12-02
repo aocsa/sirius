@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 
 /// A streaming fragment's edges through the exchange: a host that plans each worker's fragments
@@ -31,6 +32,10 @@
 /// exchange `n` of it is stream make_stream_id(query, n) everywhere. A worker can run several
 /// fragments of a query one after another, so a fragment's end does not retire the query: the
 /// host ends it, with end_query().
+namespace sirius::pipeline {
+class completion_handler;
+}  // namespace sirius::pipeline
+
 namespace sirius::exchange {
 
 class exchange_service;
@@ -59,6 +64,13 @@ void validate_fragment_edges(exec::fragment_spec const& spec);
 /// @throws sirius::not_implemented_exception on a column the wire cannot carry.
 [[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_fragment_sink(
   exec::fragment_spec const& spec, duckdb::unique_ptr<op::sirius_physical_operator> subtree);
+
+/// Fails the run behind @p completion when the query of @p spec's edges is aborted, until the
+/// result is destroyed. Without it a fragment notices an abort only when it next reads from or
+/// sends to the exchange, which a fragment with no exchange input, or whose inputs have ended,
+/// does at the end of its scan. Null for a fragment without edges.
+[[nodiscard]] std::shared_ptr<void> fail_on_query_abort(
+  exec::fragment_spec const& spec, std::shared_ptr<pipeline::completion_handler> completion);
 
 /// A fragment with an exchange output has run: waits (up to a minute) until the exchange holds
 /// none of the batches the query sent, as a distributed query's retirement does before its window

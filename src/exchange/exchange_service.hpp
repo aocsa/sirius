@@ -19,6 +19,7 @@
 #include "exchange/transport.hpp"
 
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -96,6 +97,13 @@ class exchange_service {
   /// so no worker waits for the others. Once per query; a query a peer aborted is not re-sent.
   void abort(distributed_query_id query, std::string const& what);
 
+  /// Runs @p on_abort with @p query's failure when the query is aborted here or by a peer, or at
+  /// once when it already is. Destroying the result ends the watch after a call in progress has
+  /// returned, so @p on_abort must not wait for the watch's owner. A fragment uses it to stop
+  /// while it reads from no stream of the query.
+  [[nodiscard]] std::shared_ptr<void> watch_abort(distributed_query_id query,
+                                                  std::function<void(std::exception_ptr)> on_abort);
+
   /// Stops the transport, joining its engine thread and freeing the batches it and this service
   /// hold, while the memory spaces they live in still exist. Plans may keep the service alive
   /// past that point; their later send() and close() throw.
@@ -141,6 +149,8 @@ class exchange_service {
     std::uint64_t received_batches{0};
   };
   std::map<distributed_query_id, traffic> _traffic;
+  struct abort_watcher;
+  std::multimap<distributed_query_id, std::weak_ptr<abort_watcher>> _abort_watchers;
   /// Every query from 1 to this one has retired here, and so has each range in _retired_above.
   distributed_query_id _retired{0};
   /// Disjoint, non-adjacent ranges above _retired + 1: first query to last query, both retired.

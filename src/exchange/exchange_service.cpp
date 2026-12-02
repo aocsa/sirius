@@ -122,9 +122,47 @@ std::shared_ptr<inbound> exchange_service::receiver_of(stream_id stream, held ev
   return nullptr;
 }
 
+struct exchange_service::abort_watcher {
+  std::mutex mutex;
+  std::function<void(std::exception_ptr)> on_abort;  // empty once called or the watch ended
+
+  void call(std::exception_ptr const& error)
+  {
+    std::lock_guard lock{mutex};
+    if (auto f = std::exchange(on_abort, nullptr)) { f(error); }
+  }
+};
+
+std::shared_ptr<void> exchange_service::watch_abort(
+  distributed_query_id query, std::function<void(std::exception_ptr)> on_abort)
+{
+  struct watch {
+    std::shared_ptr<abort_watcher> watcher;
+    ~watch()
+    {
+      std::lock_guard lock{watcher->mutex};
+      watcher->on_abort = nullptr;
+    }
+  };
+  auto watcher      = std::make_shared<abort_watcher>();
+  watcher->on_abort = std::move(on_abort);
+  std::exception_ptr aborted;
+  {
+    std::lock_guard lock{_mutex};
+    if (auto it = _aborted.find(query); it != _aborted.end()) {
+      aborted = it->second;
+    } else {
+      _abort_watchers.emplace(query, watcher);
+    }
+  }
+  if (aborted) { watcher->call(aborted); }
+  return std::make_shared<watch>(std::move(watcher));
+}
+
 bool exchange_service::end_query(distributed_query_id query, std::exception_ptr error)
 {
   std::vector<std::shared_ptr<inbound>> receivers;
+  std::vector<std::shared_ptr<abort_watcher>> watchers;
   {
     std::lock_guard lock{_mutex};
     if (retired(query) || !_aborted.emplace(query, error).second) { return false; }
@@ -134,9 +172,17 @@ bool exchange_service::end_query(distributed_query_id query, std::exception_ptr 
       if (query_of(stream) == query) { receivers.push_back(r); }
     }
     std::erase_if(_held, [query](auto const& h) { return query_of(h.first) == query; });
+    auto const [first, last] = _abort_watchers.equal_range(query);
+    for (auto it = first; it != last; ++it) {
+      if (auto watcher = it->second.lock()) { watchers.push_back(std::move(watcher)); }
+    }
+    _abort_watchers.erase(first, last);
   }
   for (auto const& r : receivers) {
     r->on_error(error);
+  }
+  for (auto const& watcher : watchers) {
+    watcher->call(error);
   }
   return true;
 }
@@ -322,6 +368,7 @@ void exchange_service::forget_range(distributed_query_id first, distributed_quer
       t->second.received_batches);
     t = _traffic.erase(t);
   }
+  _abort_watchers.erase(_abort_watchers.lower_bound(first), _abort_watchers.upper_bound(last));
   if (_transport) { _transport->forget(first, last); }
 }
 

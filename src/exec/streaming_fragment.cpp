@@ -485,6 +485,8 @@ void streaming_fragment::run()
     _engine =
       std::make_unique<sirius::sirius_engine>(_context, window->query_id(), kFragmentQueryLabel);
     _engine->initialize(std::move(_plan_root));
+    auto const abort_watch =
+      exchange::fail_on_query_abort(_spec, sirius_ctx.window_completion(window->query_id()));
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);

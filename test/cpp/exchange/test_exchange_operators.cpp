@@ -584,6 +584,57 @@ TEST_CASE("an exchange source queues arrivals where they can be spilled, while i
   CHECK(source.all_ports_empty());
 }
 
+TEST_CASE("an abort reaches the watches of its query on every worker, once, while they live",
+          "[exchange][operators]")
+{
+  workers c(2);
+  auto const what_of = [](std::exception_ptr const& error) {
+    try {
+      std::rethrow_exception(error);
+    } catch (std::exception const& e) {
+      return std::string{e.what()};
+    }
+  };
+  std::mutex mutex;
+  std::vector<std::string> seen;
+  auto const record = [&](std::string who) {
+    return [&, who = std::move(who)](std::exception_ptr error) {
+      std::lock_guard lock{mutex};
+      seen.push_back(who + ": " + what_of(error));
+    };
+  };
+  auto const count = [&] {
+    std::lock_guard lock{mutex};
+    return seen.size();
+  };
+
+  auto here  = c.all[0].service->watch_abort(5, record("here"));
+  auto there = c.all[1].service->watch_abort(5, record("there"));
+  auto other = c.all[1].service->watch_abort(6, record("other query"));
+  auto ended = c.all[0].service->watch_abort(5, record("ended watch"));
+  ended.reset();
+
+  c.all[0].service->abort(5, "injected failure");
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+  while (count() < 2) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  // A watch that starts after the abort hears of it at once.
+  auto late = c.all[1].service->watch_abort(5, record("late"));
+  c.all[1].service->abort(5, "a second abort");
+
+  std::lock_guard lock{mutex};
+  std::sort(seen.begin(), seen.end());
+  REQUIRE(seen.size() == 3);
+  CHECK_THAT(seen[0], Catch::Matchers::StartsWith("here: ") &&
+                        Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
+  CHECK_THAT(seen[1], Catch::Matchers::StartsWith("late: ") &&
+                        Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
+  CHECK_THAT(seen[2], Catch::Matchers::StartsWith("there: ") &&
+                        Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
+}
+
 TEST_CASE("an aborted query fails its streams on every worker, and only its streams",
           "[exchange][operators]")
 {

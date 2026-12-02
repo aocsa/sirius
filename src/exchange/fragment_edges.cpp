@@ -21,6 +21,7 @@
 #include "exchange/wire.hpp"
 #include "log/logging.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
+#include "pipeline/completion_handler.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
@@ -145,6 +146,16 @@ duckdb::unique_ptr<op::sirius_physical_operator> make_fragment_sink(
   }
   sink->children.push_back(std::move(subtree));
   return sink;
+}
+
+std::shared_ptr<void> fail_on_query_abort(exec::fragment_spec const& spec,
+                                          std::shared_ptr<pipeline::completion_handler> completion)
+{
+  if (!spec.edges || !completion) { return nullptr; }
+  return spec.edges->service->watch_abort(
+    spec.edges->query, [completion = std::move(completion)](std::exception_ptr error) {
+      completion->report_error(std::move(error));
+    });
 }
 
 void settle_fragment_sends(exec::fragment_spec const& spec)
