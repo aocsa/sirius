@@ -518,7 +518,7 @@ with tpchgen-rs (DECIMAL money columns), each twice, against DuckDB's answers:
   or six, and Q6 took 2.06 s in both of its runs.
 
 **SF10000 on a GB200 node.** Slurm jobs 28697 (all 22 queries) and 28751 (Q2, Q10 and Q18 again,
-with DOUBLE hash keys allowed), each on one exclusive node (`presto-gb200-gcn-08` and `-04`):
+with DOUBLE hash keys allowed), each on one exclusive node (`presto-gb200-gcn-04`):
 4 GPUs of 189 GB, one CN per GPU, the FE on the same node, the float dataset read from
 `/scratch`, the reference's config without the keys this engine does not have, a 300 s timeout.
 The job script is `~/starrocks-exchange-bench/job.sh`.
