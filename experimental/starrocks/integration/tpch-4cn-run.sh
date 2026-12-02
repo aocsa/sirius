@@ -2,7 +2,8 @@
 # Runs TPC-H queries over Parquet files on a StarRocks FE and 4 engine-linked Sirius CNs in
 # exchange mode, one GPU each, and compares each result with DuckDB's over the same files.
 # Prints `qNN PASS <ms>` or `qNN FAIL <first error line>` per query, writes
-# $SCRATCH/results/summary.tsv, and exits 1 if a query failed. A CN that dies fails its query,
+# $SCRATCH/results/summary.tsv and each query's plan of stages ($SCRATCH/results/qNN/stages.txt),
+# and exits 1 if a query failed. A CN that dies fails its query,
 # and the whole cluster starts again before the next one.
 #
 #   TPCH_QUERIES="q03 q05" TPCH_SOURCE=/scratch/sirius/datasets/tpch_sf10 tpch-4cn-run.sh
@@ -80,6 +81,7 @@ run_query() {
     mkdir -p "$dir"
     sed "s|__TPCH_DATA__|$TPCH_DATA|g" "$TOOLS_REPO/tests/tpch/$q.sql" >"$dir/query.sql"
     for log in "${logs[@]}"; do starts+=($(wc -l <"$log")); done
+    find "$SCRATCH/dumps" -name 'fragment-*.bin' | sort >"$dir/dumps-before"
 
     if ms=$(fe_query "$dir/query.sql" "$dir/result.tsv" 2>"$dir/error"); then
         if (cd "$REPO" && pixi run --locked python3 "$TOOLS_REPO/tests/tpch_files_compare.py" \
@@ -101,6 +103,11 @@ run_query() {
     attempts=$(grep -ho 'ExchangeEdges { query: [0-9]*' "$dir"/cn*.log | sort -u | wc -l)
     if [[ $verdict == PASS* && $attempts -gt 1 ]]; then
         verdict="FAIL the CNs ran fragments of $attempts queries, not of one"
+    fi
+    # The fragment instances the CNs received for this query, joined into its plan of stages.
+    if ! comm -13 "$dir/dumps-before" <(find "$SCRATCH/dumps" -name 'fragment-*.bin' | sort) |
+        xargs -r "$STAGE_VIEW" >"$dir/stages.txt" && [[ $verdict == PASS* ]]; then
+        verdict="FAIL its fragments do not join into one plan: $(grep '^error' "$dir/stages.txt" | head -n 1)"
     fi
     local dead
     dead=$(dead_cns | tr '\n' ' ')

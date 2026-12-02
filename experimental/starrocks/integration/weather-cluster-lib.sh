@@ -15,6 +15,9 @@ PYMYSQL_DIR=${PYMYSQL_DIR:-/tmp/aocsa-plans/pylib}
 # Sourced when present: puts the x86_64 pixi on PATH on hosts whose default pixi is another arch.
 TOOL_ENV=${TOOL_ENV:-/tmp/aocsa-integ-tools/env.sh}
 CN_BIN=$CN_DIR/target/release/sirius-starrocks-cn
+# stage_view <file or directory>...: prints the plan of stages of every query whose fragment
+# instances are recorded there, and fails if the instances of a query disagree about an exchange.
+STAGE_VIEW=$CN_DIR/target/release/examples/stage_view
 FE_HOME=$SCRATCH/fe
 FE_QUERY_PORT=9030   # conf/fe.conf's query_port
 CN_COUNT=4
@@ -117,11 +120,14 @@ cn_ports() {
         --starlet-port $((STARLET_PORT + 100 * i))
 }
 
-# Builds the CN against libsirius, which must be built already.
+# Builds the CN against libsirius, which must be built already, and stage_view.
 build_engine_cn() {
     [[ -f $REPO/build/release/libsirius.so ]] || { echo "no $REPO/build/release/libsirius.so" >&2; return 1; }
-    (cd "$CN_DIR" && THRIFT=$CN_DIR/.pixi/envs/cn/bin/thrift pixi run --manifest-path "$REPO/pixi.toml" --locked \
-        cargo build --release -p sirius-starrocks-cn --no-default-features --features sirius-engine)
+    (cd "$CN_DIR" && export THRIFT=$CN_DIR/.pixi/envs/cn/bin/thrift &&
+        pixi run --manifest-path "$REPO/pixi.toml" --locked \
+            cargo build --release -p sirius-starrocks-cn --no-default-features --features sirius-engine &&
+        pixi run --manifest-path "$REPO/pixi.toml" --locked \
+            cargo build --release -p starrocks-plan-translator --example stage_view)
 }
 
 # The indexes of the CNs in `cn_pids` that are no longer running.
@@ -134,7 +140,8 @@ dead_cns() {
 }
 
 # start_exchange_cns <engine config yaml>: starts the engine-linked CNs in exchange mode, CN i on
-# GPU i, and waits until the FE sees them all alive. Their pids are in `cn_pids`.
+# GPU i, and waits until the FE sees them all alive. Their pids are in `cn_pids`. CN i writes
+# every fragment instance it receives to dumps/cn<i>, for stage_view.
 start_exchange_cns() {
     local engine_config=$1 exchange_peers= brpc_peers= i
     for i in $(seq 0 $((CN_COUNT - 1))); do
@@ -151,9 +158,10 @@ start_exchange_cns() {
     cn_pids=()
     for i in $(seq 0 $((CN_COUNT - 1))); do
         echo "$engine_config" >"$SCRATCH/cn$i.yaml"
+        mkdir -p "$SCRATCH/dumps/cn$i"
         # The engine logs only when asked to: SIRIUS_LOG_LEVEL=debug writes cn-logs/engine<i>/.
         env ${SIRIUS_LOG_LEVEL:+SIRIUS_LOG_DIR="$SCRATCH/cn-logs/engine$i"} \
-            CUDA_VISIBLE_DEVICES=$i NO_COLOR=1 \
+            SIRIUS_CN_DUMP_FRAGMENTS="$SCRATCH/dumps/cn$i" CUDA_VISIBLE_DEVICES=$i NO_COLOR=1 \
             LD_LIBRARY_PATH=$REPO/build/release:$REPO/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
             "$CN_BIN" $(cn_ports "$i") --sirius-config "$SCRATCH/cn$i.yaml" \
             --exchange-peers "$exchange_peers" --brpc-peers "$brpc_peers" \

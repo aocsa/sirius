@@ -8,7 +8,7 @@
 //! `weather-4cn` is `SELECT RainToday, count(*) FROM FILES(...) GROUP BY RainToday` on 4 CNs with
 //! `parallel_exchange_instance_num = 2`, recorded whole: 4 leaf, 2 merge and 1 gather instance.
 
-use starrocks_plan_translator::stage_plan::{StagePlan, StagePlanError};
+use starrocks_plan_translator::stage_plan::{StagePlan, StagePlanError, describe_instance};
 use starrocks_thrift::data_sinks::TDataStreamSink;
 use starrocks_thrift::internal_service::{TExecPlanFragmentParams, TPlanFragmentExecParams};
 use starrocks_thrift::partitions::TPartitionType;
@@ -147,6 +147,35 @@ ExchangeSink x4 gather -> S3 [frag0#0]
 Stage S3 on frag0[1]
 Output \"result\"
 └─ ExchangeSource x4 <- S2 senders=[frag1#0..1]
+"
+    );
+}
+
+#[test]
+fn describes_each_weather_instance_on_its_own() {
+    let describe = |name: &str| describe_instance(&load_from("weather-4cn", name)).unwrap();
+    assert_eq!(
+        describe("leaf-0"),
+        "\
+ExchangeSink x2 hash(RainToday) -> [127.0.0.1:8260, 127.0.0.1:8160]
+└─ Aggregate partial keys=[RainToday] measures=[count(*)]
+   └─ Scan FILES [RainToday]  shards=explicit_splits
+"
+    );
+    // The merge reads columns that the leaf's aggregation names, and the leaf is not here.
+    assert_eq!(
+        describe("merge-1"),
+        "\
+ExchangeSink x4 gather -> [127.0.0.1:8160]
+└─ Aggregate final keys=[slot 1] measures=[count(slot 10)]
+   └─ ExchangeSource x2 <- 4 senders
+"
+    );
+    assert_eq!(
+        describe("gather"),
+        "\
+Output \"result\"
+└─ ExchangeSource x4 <- 2 senders
 "
     );
 }

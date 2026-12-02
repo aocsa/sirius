@@ -44,7 +44,7 @@ use starrocks_plan_translator::runtime_filter::{
     self, BuildDistribution, FilterInput, ProbeKeys, ProbedFilter, SHARE_KEYS, SkipReason,
 };
 use starrocks_plan_translator::{
-    ExchangeInput, PlanTranslator, StreamInputColumn, StreamInputSchema, TranslatedPlan,
+    ExchangeInput, PlanTranslator, StreamInputColumn, StreamInputSchema, TranslatedPlan, stage_plan,
 };
 use starrocks_thrift::{
     data_sinks::{TDataSinkType, TDataStreamSink, TPlanFragmentDestination, TResultSinkType},
@@ -1960,6 +1960,9 @@ impl SiriusComputeNodeService {
             self.results.reserve(id, query);
         }
         info!(instance = %id, ?edges, "accepted a fragment in exchange mode");
+        if let Ok(stage) = stage_plan::describe_instance(&params) {
+            info!(instance = %id, "the fragment as a stage:\n{stage}");
+        }
 
         // Shared with the thread, so a failed spawn leaves the fragment here to run inline.
         let pending = Arc::new(Mutex::new(Some((params, translated, edges))));
@@ -2260,8 +2263,8 @@ impl SiriusComputeNodeService {
             && desc.table_descriptors.as_ref().is_none_or(Vec::is_empty)
     }
 
-    /// Writes the received fragment params to `$SIRIUS_CN_DUMP_FRAGMENTS/fragment-<pid>-<seq>.txt`
-    /// (debug format) for offline plan analysis. No-op when the variable is unset.
+    /// Writes the received fragment params under `$SIRIUS_CN_DUMP_FRAGMENTS` for offline plan
+    /// analysis. No-op when the variable is unset.
     fn dump_fragment(params: &TExecPlanFragmentParams) -> Option<u64> {
         use std::sync::atomic::{AtomicU64, Ordering};
         let Ok(dir) = std::env::var("SIRIUS_CN_DUMP_FRAGMENTS") else {
@@ -2269,11 +2272,25 @@ impl SiriusComputeNodeService {
         };
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = Self::dump_path(&dir, "fragment", seq, "txt");
-        if let Err(err) = std::fs::write(&path, format!("{params:#?}")) {
-            tracing::warn!(error = %err, path = %path.display(), "failed to dump fragment params");
-        }
+        Self::write_fragment_dump(&dir, seq, params);
         Some(seq)
+    }
+
+    /// Writes `params` twice: `fragment-<pid>-<seq>.txt` in debug format, to read, and
+    /// `fragment-<pid>-<seq>.bin` in the thrift binary protocol, which the translator's fixtures
+    /// and its `stage_view` example read.
+    fn write_fragment_dump(dir: &str, seq: u64, params: &TExecPlanFragmentParams) {
+        let text = Self::dump_path(dir, "fragment", seq, "txt");
+        if let Err(err) = std::fs::write(&text, format!("{params:#?}")) {
+            tracing::warn!(error = %err, path = %text.display(), "failed to dump fragment params");
+        }
+        let binary = Self::dump_path(dir, "fragment", seq, "bin");
+        let written = params
+            .to_binary()
+            .and_then(|bytes| std::fs::write(&binary, bytes).map_err(|err| err.to_string()));
+        if let Err(err) = written {
+            tracing::warn!(error = %err, path = %binary.display(), "failed to dump fragment params");
+        }
     }
 
     /// Runs one fragment on `inputs`, its senders' parked output keyed by exchange node id. A
@@ -8269,5 +8286,23 @@ mod tests {
             executor.ended.lock().unwrap().is_empty(),
             "it was never on the exchange"
         );
+    }
+    #[test]
+    fn a_fragment_dump_holds_the_fragment_in_thrift_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = supported_fragment();
+        SiriusComputeNodeService::write_fragment_dump(dir.path().to_str().unwrap(), 3, &params);
+
+        let stem = format!("fragment-{}-0003", std::process::id());
+        let bytes = std::fs::read(dir.path().join(format!("{stem}.bin"))).unwrap();
+        let mut protocol = TBinaryInputProtocol::new(bytes.as_slice(), true);
+        let read = TExecPlanFragmentParams::read_from_in_protocol(&mut protocol).unwrap();
+        // Not `read == params`: a decode turns the fixture's absent destinations into an empty list.
+        assert_eq!(
+            read.params.unwrap().fragment_instance_id,
+            params.params.unwrap().fragment_instance_id
+        );
+        assert_eq!(read.fragment.unwrap().plan, params.fragment.unwrap().plan);
+        assert!(dir.path().join(format!("{stem}.txt")).exists());
     }
 }

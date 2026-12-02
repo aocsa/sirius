@@ -390,6 +390,51 @@ impl StagePlan {
     }
 }
 
+/// Prints one fragment instance as a stage, from what that instance alone carries. Against
+/// [`StagePlan::describe`], the sink lists its destinations' brpc addresses, a source says how
+/// many senders the FE declared, and a column named by a sender stage's aggregation prints as
+/// `slot <id>`.
+pub fn describe_instance(instance: &TExecPlanFragmentParams) -> Result<String, StagePlanError> {
+    let nodes = plan_nodes(instance);
+    let mut names = Names::new(std::slice::from_ref(instance));
+    for node in nodes.iter().rev() {
+        if let Some(agg) = &node.agg_node {
+            names.name_aggregate_outputs(agg);
+        }
+    }
+    let mut lines = vec![match stream_sink(instance) {
+        Some(sink) => {
+            let targets = destinations(instance);
+            let mode = edge_mode(sink, targets.len(), &names)?;
+            let addresses: Vec<String> = targets
+                .iter()
+                .map(|target| match &target.brpc_server {
+                    Some(address) => format!("{}:{}", address.hostname, address.port),
+                    None => "?".to_string(),
+                })
+                .collect();
+            format!(
+                "ExchangeSink x{} {mode} -> [{}]",
+                sink.dest_node_id,
+                addresses.join(", ")
+            )
+        }
+        None => "Output \"result\"".to_string(),
+    }];
+    for (node, text) in nodes.iter().zip(body(nodes, &names)) {
+        lines.push(if node.node_type == TPlanNodeType::EXCHANGE_NODE {
+            let declared = exec_params(instance)
+                .and_then(|exec| exec.per_exch_num_senders.get(&node.node_id))
+                .copied()
+                .unwrap_or(0);
+            format!("{text} <- {declared} senders")
+        } else {
+            text
+        });
+    }
+    Ok(lines.join("\n") + "\n")
+}
+
 /// The instances of one FE fragment. They carry the same plan, so the first one speaks for
 /// the plan and the sink.
 struct Fragment<'a> {
