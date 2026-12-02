@@ -10,10 +10,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace sirius::c_api::plan;
@@ -101,44 +105,77 @@ std::string expression_text(const sirius_expression& expression,
   definitions += label + " = " + value + "\n";
   return label;
 }
+const sirius_plan_node* input_of(const sirius_plan_node& node)
+{
+  if (auto value = std::get_if<filter>(&node.value)) { return value->input.get(); }
+  return nullptr;
+}
+/// The names of @p schema's fields, or of those at @p columns, as `a, b`.
+std::string column_names(const sirius_schema& schema, const std::vector<size_t>* columns = nullptr)
+{
+  std::string result;
+  auto count = columns ? columns->size() : schema.fields.size();
+  for (size_t i = 0; i < count; ++i) {
+    if (i) { result += ", "; }
+    result += absl::CHexEscape(schema.fields[columns ? (*columns)[i] : i].name);
+  }
+  return result;
+}
+std::string node_text(const sirius_plan_node& node,
+                      std::unordered_map<const sirius_expression*, size_t>& expressions,
+                      std::string& definitions)
+{
+  if (auto scan = std::get_if<parquet_scan>(&node.value)) {
+    struct {
+      std::string operator()(local_file const& file) const
+      {
+        return "ParquetScan(path=" + quoted(file.path) + ")";
+      }
+      std::string operator()(s3_object const&) const
+      {
+        return "ParquetScan(uri=\"" + std::string(sirius::io::s3::redacted_s3_location) + "\")";
+      }
+    } show;
+    return std::visit(show, scan->source());
+  }
+  if (auto value = std::get_if<filter>(&node.value)) {
+    return "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")";
+  }
+  const auto& scan = std::get<parquet_split_scan>(node.value);
+  return "Scan " + absl::CHexEscape(scan.table) + " [" + column_names(*node.schema) +
+         "]  shards=explicit_splits";
+}
+const char* type_name(sirius_data_type type)
+{
+  return type == SIRIUS_TYPE_INT64 ? "Int64" : type == SIRIUS_TYPE_STRING ? "String" : "Boolean";
+}
 std::string describe(const sirius_plan_node& root)
 {
   std::string result;
   std::string definitions;
   std::unordered_map<const sirius_expression*, size_t> expressions;
-  auto* node         = &root;
-  size_t indentation = 0;
-  while (node) {
-    result.append(indentation, ' ');
-    if (auto scan = std::get_if<parquet_scan>(&node->value)) {
-      struct {
-        std::string& out;
-        void operator()(local_file const& file) const
-        {
-          out += "ParquetScan(path=" + quoted(file.path) + ")\n";
-        }
-        void operator()(s3_object const&) const
-        {
-          out += "ParquetScan(uri=\"";
-          out += sirius::io::s3::redacted_s3_location;
-          out += "\")\n";
-        }
-      } show{result};
-      std::visit(show, scan->source());
-      node = nullptr;
-    } else {
-      const auto& value = std::get<filter>(node->value);
-      result += "Filter(" + expression_text(*value.predicate, expressions, definitions) + ")\n";
-      node = value.input.get();
-    }
-    indentation += 2;
+  // A file scan under filters keeps the chain form; anything else is a tree, root first.
+  bool tree = false;
+  for (auto* node = &root; node; node = input_of(*node)) {
+    tree = tree || !(std::holds_alternative<parquet_scan>(node->value) ||
+                     std::holds_alternative<filter>(node->value));
   }
+  size_t depth = 0;
+  for (auto* node = &root; node; node = input_of(*node), ++depth) {
+    if (!tree) {
+      result.append(2 * depth, ' ');
+    } else if (depth) {
+      result.append(3 * (depth - 1), ' ');
+      result += "└─ ";
+    }
+    result += node_text(*node, expressions, definitions) + '\n';
+  }
+  if (tree) { return definitions + result; }
   result += "Output: ";
   for (size_t i = 0; i < root.schema->fields.size(); ++i) {
     const auto& field = root.schema->fields[i];
     if (i) { result += ", "; }
-    result += quoted(field.name) + ": " + (field.type == SIRIUS_TYPE_INT64 ? "Int64" : "Boolean") +
-              (field.nullable ? "?" : "");
+    result += quoted(field.name) + ": " + type_name(field.type) + (field.nullable ? "?" : "");
   }
   return definitions + result + '\n';
 }
@@ -180,7 +217,8 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       auto name = bytes(fields[i].name, fields[i].name_size);
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
-      require(fields[i].type == SIRIUS_TYPE_BOOLEAN || fields[i].type == SIRIUS_TYPE_INT64,
+      require(fields[i].type == SIRIUS_TYPE_BOOLEAN || fields[i].type == SIRIUS_TYPE_INT64 ||
+                fields[i].type == SIRIUS_TYPE_STRING,
               "Unsupported field type");
       require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
       result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
@@ -215,6 +253,42 @@ sirius_status sirius_plan_scan_parquet(const char* location,
     require(schema != nullptr, "Schema is NULL");
     auto scan = parquet_scan::parse_scan_source(location, location_size);
     return new sirius_plan_node(acquire(schema), std::move(scan), 1);
+  });
+}
+sirius_status sirius_plan_scan_parquet_splits(const char* table,
+                                              size_t table_size,
+                                              const sirius_scan_split* splits,
+                                              size_t split_count,
+                                              const sirius_schema* schema,
+                                              sirius_plan_node** out_node,
+                                              sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(schema != nullptr, "Schema is NULL");
+    auto name = bytes(table, table_size);
+    require(is_valid_utf8(name), "Table name is not UTF-8");
+    require(splits && split_count, "Expected a nonempty list of splits");
+    std::vector<split> result;
+    std::map<std::string_view, std::vector<std::pair<uint64_t, uint64_t>>> ranges;
+    result.reserve(split_count);
+    for (size_t i = 0; i < split_count; ++i) {
+      auto path = bytes(splits[i].path, splits[i].path_size);
+      require(!has_uri_scheme(path), "Expected a local file path without a URI scheme");
+      require(splits[i].length != 0, "Split length is zero");
+      require(splits[i].offset <= UINT64_MAX - splits[i].length, "Split range overflows");
+      result.push_back({std::move(path), splits[i].offset, splits[i].length});
+    }
+    for (const auto& item : result) {
+      ranges[item.path].emplace_back(item.offset, item.offset + item.length);
+    }
+    for (auto& [path, spans] : ranges) {
+      std::sort(spans.begin(), spans.end());
+      for (size_t i = 1; i < spans.size(); ++i) {
+        require(spans[i - 1].second <= spans[i].first, "Two splits of one file overlap");
+      }
+    }
+    return new sirius_plan_node(
+      acquire(schema), parquet_split_scan{std::move(name), std::move(result)}, 1);
   });
 }
 sirius_status sirius_expression_column(const sirius_plan_node* input,
@@ -256,6 +330,7 @@ sirius_status sirius_expression_compare(const sirius_expression* left,
     require(left && right, "Comparison operand is NULL");
     require(operation <= SIRIUS_COMPARISON_GREATER_EQUAL, "Unknown comparison");
     require(left->type == right->type, "Comparison types differ");
+    require(left->type != SIRIUS_TYPE_STRING, "String comparisons are not supported");
     require(left->type != SIRIUS_TYPE_BOOLEAN || operation <= SIRIUS_COMPARISON_NOT_EQUAL,
             "Boolean comparisons support only equality and inequality");
     require(!left->scope || !right->scope || left->scope.get() == right->scope.get(),
@@ -295,16 +370,14 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 }
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
-  return node ? (std::holds_alternative<parquet_scan>(node->value) ? SIRIUS_NODE_PARQUET_SCAN
-                                                                   : SIRIUS_NODE_FILTER)
-              : 0;
+  if (!node) { return 0; }
+  constexpr std::array<sirius_plan_node_kind, 3> kinds{
+    SIRIUS_NODE_PARQUET_SCAN, SIRIUS_NODE_FILTER, SIRIUS_NODE_PARQUET_SPLIT_SCAN};
+  return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 {
-  if (node) {
-    if (auto value = std::get_if<filter>(&node->value)) { return value->input.get(); }
-  }
-  return nullptr;
+  return node ? const_cast<sirius_plan_node*>(input_of(*node)) : nullptr;
 }
 sirius_schema* sirius_plan_node_schema(const sirius_plan_node* node) noexcept
 {
