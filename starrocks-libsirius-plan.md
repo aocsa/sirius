@@ -439,7 +439,7 @@ What a run needs:
   for every fragment of a query it runs. The FE cuts these queries into up to 12 fragments.
 - Data on local disk. On this host a direct 4 MiB read from `/scratch/sirius/datasets` (GPFS)
   takes either about 4 ms or about 5.5 s, so a query over it can stall for tens of seconds. The
-  script's default `TPCH_DATA` still points there.
+  script copies `TPCH_SOURCE` to local disk on its first run and reads the copy.
 
 Limits of exchange mode that these queries do not reach: runtime filters are off; a second
 instance of a fragment on one CN is refused; after a CN dies the other ranks refuse queries

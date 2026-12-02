@@ -5,15 +5,18 @@
 # $SCRATCH/results/summary.tsv, and exits 1 if a query failed. A CN that dies fails its query,
 # and the whole cluster starts again before the next one.
 #
-#   TPCH_QUERIES="q03 q05" TPCH_DATA=/scratch/sirius/datasets/tpch_sf10 tpch-4cn-run.sh
+#   TPCH_QUERIES="q03 q05" TPCH_SOURCE=/scratch/sirius/datasets/tpch_sf10 tpch-4cn-run.sh
 set -euo pipefail
 
 # A checkout with tests/tpch/qNN.sql, which read FILES() under __TPCH_DATA__, and
 # tests/tpch_files_compare.py.
 TOOLS_REPO=${TOOLS_REPO:-/tmp/aocsa-integ-tools/starrocks-setup-test-tools}
-# One directory of Parquet files per table.
-TPCH_DATA=${TPCH_DATA:-/scratch/sirius/datasets/tpch_sf1}
 SCRATCH=${SCRATCH:-/tmp/aocsa-integ-tools/tpch}
+# One directory of Parquet files per table. The queries read a copy of it on local disk, made on
+# the first run: a read from the shared file system under /scratch can stall for seconds, which
+# then shows up as a query that takes tens of seconds.
+TPCH_SOURCE=${TPCH_SOURCE:-/scratch/sirius/datasets/tpch_sf1}
+TPCH_DATA=${TPCH_DATA:-$SCRATCH/data/$(basename "$TPCH_SOURCE")}
 TPCH_QUERIES=${TPCH_QUERIES:-$(printf 'q%02d ' $(seq 22))}
 QUERY_TIMEOUT_S=${QUERY_TIMEOUT_S:-120}
 
@@ -107,6 +110,11 @@ run_query() {
     echo "$verdict"
 }
 
+if [[ ! -d $TPCH_DATA ]]; then
+    mkdir -p "$TPCH_DATA.partial"
+    rsync -a --include='*/' --include='*.parquet' --exclude='*' --prune-empty-dirs "$TPCH_SOURCE/" "$TPCH_DATA.partial/"
+    mv "$TPCH_DATA.partial" "$TPCH_DATA"
+fi
 for table in customer lineitem nation orders part partsupp region supplier; do
     compgen -G "$TPCH_DATA/$table/*.parquet" >/dev/null || { echo "no Parquet files under $TPCH_DATA/$table" >&2; exit 1; }
 done
