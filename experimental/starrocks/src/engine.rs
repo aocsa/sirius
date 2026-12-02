@@ -16,8 +16,9 @@
 //!
 //! In exchange mode ([`EngineTransport::Exchange`]) nothing parks: a fragment's output goes to
 //! the workers of its destinations through the engine's exchange, and its exchange inputs arrive
-//! there. The engine thread still runs one fragment at a time, so a fragment that reads an
-//! exchange a fragment of this CN sends to must run after that one.
+//! there. The engine thread only builds such a fragment. Its run goes to a thread of its own, so
+//! a receiver that waits for its senders keeps neither a sender on this CN nor the end of a
+//! query from the engine thread.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -134,10 +135,12 @@ pub struct SiriusEngine {
     /// Parked sender fragments, published by the engine thread after every request so a reader
     /// never waits behind a running fragment.
     parked: Arc<AtomicUsize>,
-    /// The query of the run in progress, so a purge interrupts that run and no other.
+    /// The queries with runs in flight, so a purge interrupts its query's run and no other.
     running: Arc<RunningQuery>,
-    /// Stops the run in progress from any thread.
+    /// Stops every run in flight from any thread.
     interrupter: Arc<Interrupter>,
+    /// Whether runs of several queries can be in flight at once, as in exchange mode.
+    runs_overlap: bool,
     /// Parked output whose drop is queued, and interrupted runs that have not returned.
     frees: Arc<PendingFrees>,
 }
@@ -174,6 +177,7 @@ impl SiriusEngine {
     ) -> Result<(Self, Option<sirius_ffi::RingExchange>), String> {
         let (request_tx, request_rx) = channel::<EngineRequest>();
         let (ready_tx, ready_rx) = channel();
+        let runs_overlap = matches!(transport, EngineTransport::Exchange { .. });
         let parked = Arc::new(AtomicUsize::new(0));
         let published = Arc::clone(&parked);
         let running = Arc::new(RunningQuery::default());
@@ -200,6 +204,7 @@ impl SiriusEngine {
                     parked,
                     running,
                     interrupter: Arc::new(Interrupter(ready.interrupter)),
+                    runs_overlap,
                     frees: Arc::default(),
                 },
                 ready.ring_exchange,
@@ -276,9 +281,36 @@ fn engine_thread(
     // Declared after `context` so parked fragments, which borrow it, drop first.
     let mut parked = ParkedRegistry::new();
     // One request at a time until the handle (and its sender) is dropped. Ignore a send error on
-    // a response: the waiting caller may have been dropped/cancelled.
+    // a response: the waiting caller may have been dropped/cancelled. The scope joins the runs
+    // still on worker threads before the context drops.
+    std::thread::scope(|workers| {
+        serve(
+            &context,
+            &mut parked,
+            workers,
+            &requests,
+            &published,
+            &running,
+        )
+    });
+    info!("sirius-engine thread shutting down");
+}
+
+/// Serves `requests` until the channel closes. A fragment on the engine's exchange is built here
+/// and run on a thread of `workers`; everything else runs here, one request at a time.
+fn serve<'scope, 'ctx: 'scope>(
+    context: &'ctx SiriusContext,
+    parked: &mut ParkedRegistry<sirius_ffi::Fragment<'ctx>>,
+    workers: &'scope std::thread::Scope<'scope, '_>,
+    requests: &Receiver<EngineRequest>,
+    published: &AtomicUsize,
+    running: &'scope RunningQuery,
+) {
     while let Ok(request) = requests.recv() {
         match request {
+            EngineRequest::Run(request) if request.exchange.is_some() => {
+                run_on_worker(context, parked, workers, running, request);
+            }
             EngineRequest::Run(request) => {
                 let planned = PlanToRun {
                     bytes: &request.plan,
@@ -288,7 +320,7 @@ fn engine_thread(
                 let result = running
                     .run_as(request.query, || {
                         match (
-                            run_fragment(&context, &mut parked, &request, planned),
+                            run_fragment(context, parked, &request, planned),
                             &request.fallback,
                         ) {
                             (Err(RunError::Filter(err)), Some((bytes, stream_inputs))) => {
@@ -303,7 +335,7 @@ fn engine_thread(
                                     stream_inputs,
                                     filters: &[],
                                 };
-                                run_fragment(&context, &mut parked, &request, unfiltered)
+                                run_fragment(context, parked, &request, unfiltered)
                             }
                             (result, _) => result,
                         }
@@ -328,10 +360,10 @@ fn engine_thread(
                 let _ = request.respond.send(result);
             }
             EngineRequest::ExportRing { slot, respond } => {
-                let _ = respond.send(export_ring(&mut parked, &slot));
+                let _ = respond.send(export_ring(parked, &slot));
             }
             EngineRequest::KeyStats { keys, respond } => {
-                let _ = respond.send(key_stats(&context, &mut parked, &keys));
+                let _ = respond.send(key_stats(context, parked, &keys));
             }
             EngineRequest::DropParked {
                 slot,
@@ -364,7 +396,53 @@ fn engine_thread(
             }
         }
     }
-    info!("sirius-engine thread shutting down");
+}
+
+/// Builds `request`'s fragment on the engine thread and runs it on a thread of `workers`, which
+/// answers the request. Its edges are all on the exchange, so the run touches nothing of the
+/// engine thread's.
+fn run_on_worker<'scope, 'ctx: 'scope>(
+    context: &'ctx SiriusContext,
+    parked: &mut ParkedRegistry<sirius_ffi::Fragment<'ctx>>,
+    workers: &'scope std::thread::Scope<'scope, '_>,
+    running: &'scope RunningQuery,
+    request: ExecuteRequest,
+) {
+    let Some(run) = running.begin(request.query) else {
+        let purged = "the fragment's query was purged before it ran".to_string();
+        let _ = request.respond.send(Err(purged));
+        return;
+    };
+    let planned = PlanToRun {
+        bytes: &request.plan,
+        stream_inputs: &request.stream_inputs,
+        filters: &request.filters,
+    };
+    let built = match build_fragment(context, parked, &request, planned) {
+        Ok(built) => built,
+        Err(err) => {
+            let _ = request.respond.send(Err(err.into()));
+            return;
+        }
+    };
+    let respond = request.respond.clone();
+    let spawned = std::thread::Builder::new()
+        .name("sirius-fragment".to_string())
+        .spawn_scoped(workers, move || {
+            let _run = run;
+            let result = match run_built(built, &request) {
+                Ok(Ran::Rows(result)) => Ok(Some(result)),
+                Ok(Ran::Sent) => Ok(None),
+                Ok(Ran::Output(_)) => {
+                    Err("a fragment on the engine's exchange cannot park output".to_string())
+                }
+                Err(err) => Err(err.into()),
+            };
+            let _ = request.respond.send(result);
+        });
+    if let Err(err) = spawned {
+        let _ = respond.send(Err(format!("failed to spawn a fragment thread: {err}")));
+    }
 }
 
 fn export_ring(
@@ -750,8 +828,7 @@ fn build_fragment<'ctx>(
 }
 
 /// Runs a built fragment and takes its rows when it is a result fragment. It touches nothing of
-/// the engine thread's but the fragment, so this is the part a worker thread can take over once
-/// the engine runs fragments concurrently.
+/// the engine thread's but the fragment, so a worker thread can run it.
 fn run_built<'ctx>(
     built: BuiltFragment<'ctx>,
     request: &ExecuteRequest,
@@ -982,7 +1059,9 @@ impl FragmentExecutor for SiriusEngine {
 
     fn interrupt(&self, query: FragmentInstanceId) {
         self.running.purge(query);
-        if !self.running.is_running(query) {
+        // The engine's interrupt cancels every run in flight, other queries' included. Where
+        // those overlap, the query's abort on the exchange stops its runs instead.
+        if self.runs_overlap || !self.running.is_running(query) {
             return;
         }
         let (running, interrupter) = (Arc::clone(&self.running), Arc::clone(&self.interrupter));
@@ -1064,6 +1143,11 @@ mod tests {
     use parquet::arrow::ArrowWriter;
 
     use super::*;
+    use crate::fragment_executor::ExchangeOutput;
+
+    /// Two engines in one process don't fit the GPU together, so a test that starts one holds
+    /// this until its engine is gone.
+    static ONE_ENGINE: Mutex<()> = Mutex::new(());
 
     /// Builds a single-file `local_files` parquet read plan with `names` as the root output
     /// names — the shape DuckDB's Substrait reader resolves to `parquet_scan(<path>)`.
@@ -1281,6 +1365,7 @@ mod tests {
     /// test.
     #[test]
     fn engine_executes_local_files_plan() {
+        let _one_engine = ONE_ENGINE.lock().unwrap_or_else(|err| err.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows.parquet");
         let schema = Arc::new(Schema::new(vec![
@@ -1525,5 +1610,116 @@ mod tests {
             1,
             "both fan-outs were fully relayed"
         );
+    }
+
+    /// Before fragments ran on worker threads the receiver held the engine thread while it
+    /// waited, so its sender, queued behind it, never ran.
+    #[test]
+    fn a_receiver_gets_its_rows_from_a_sender_submitted_after_it_on_the_same_engine() {
+        let _one_engine = ONE_ENGINE.lock().unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![ids, names]).unwrap();
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+        }
+        // The receiver holds an admission permit while it waits for its sender, which needs one
+        // too. Small spaces, so the engine fits beside whatever else uses the GPU.
+        let config = dir.path().join("engine.yaml");
+        let yaml = "sirius:
+  max_concurrent_queries: 2
+  topology:
+    num_gpus: 1
+  space:
+    gpu:
+      - device_id: 0
+        memory_capacity: 2147483648
+    host:
+      - numa_id: 0
+        memory_capacity: 4294967296
+";
+        std::fs::write(&config, yaml).unwrap();
+        let port = (28000..30000)
+            .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+            .expect("a free port below 30000");
+        let world_of_one = EngineTransport::Exchange {
+            peers: vec![format!("127.0.0.1:{port}")],
+            worker: 0,
+        };
+        let (engine, _) =
+            SiriusEngine::start(Some(config), world_of_one).expect("bring up sirius engine");
+
+        const QUERY: u64 = 77;
+        let submit = |plan: &TranslatedPlan, inputs, output| {
+            let (respond, answer) = channel();
+            engine
+                .send(EngineRequest::Run(ExecuteRequest {
+                    plan: plan.to_substrait_bytes(),
+                    stream_inputs: plan.stream_inputs.clone(),
+                    inputs: Vec::new(),
+                    remote_inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    broadcast: false,
+                    hash_keys: Vec::new(),
+                    drains: None,
+                    filters: Vec::new(),
+                    fallback: None,
+                    query: Some(FragmentInstanceId::from_halves(QUERY as i64, 0)),
+                    exchange: Some(ExchangeEdges {
+                        query: QUERY,
+                        inputs,
+                        output,
+                    }),
+                    respond,
+                }))
+                .expect("queue the fragment");
+            answer
+        };
+        let columns = [("id", false), ("name", true)];
+        let receiver = submit(&stream_read_plan(4, &columns), vec![(4, 1)], None);
+        let sender = submit(
+            &local_files_plan_with_base_schema(path.to_str().unwrap(), &columns),
+            Vec::new(),
+            Some(ExchangeOutput {
+                node_id: 4,
+                routing: ExchangeRouting::Gather,
+                target_workers: vec![0],
+            }),
+        );
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let answer_of = |answer: Receiver<Result<Option<FragmentResult>, String>>, who| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            answer.recv_timeout(left).unwrap_or_else(|_| {
+                // So the engine's teardown does not wait for the run for good.
+                engine.abort_exchange_query(QUERY, "the test gave up");
+                panic!("the {who} did not return within 30 s");
+            })
+        };
+        let sent = answer_of(sender, "sender").expect("run the sender");
+        assert!(sent.is_none(), "a sender fragment returns no rows");
+        let received = answer_of(receiver, "receiver")
+            .expect("run the receiver")
+            .expect("the receiver returns rows");
+        let mut ids: Vec<i64> = received
+            .batches
+            .iter()
+            .flat_map(|batch| {
+                let ids = batch.column(0).as_any().downcast_ref::<Int64Array>();
+                ids.expect("the first column is the ids").values().to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3]);
+        engine.end_exchange_query(QUERY);
     }
 }

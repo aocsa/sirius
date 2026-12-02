@@ -205,10 +205,11 @@ impl SiriusContext {
         (!inner.is_null()).then_some(RingExchange { inner })
     }
 
-    /// A handle that cancels this context's run in progress from another thread.
+    /// A handle that cancels every run in progress on this context from another thread: each
+    /// [`Fragment::run`] and `execute_substrait` in flight, whichever query it belongs to.
     ///
-    /// `SiriusContext` stays on the thread that runs queries; hand the returned
-    /// [`Interrupter`] to the threads that need to cancel them.
+    /// `SiriusContext` stays on one thread; hand the returned [`Interrupter`] to the threads
+    /// that need to cancel its runs.
     pub fn interrupter(&self) -> Interrupter {
         Interrupter {
             inner: self.inner.borrow().interrupter(),
@@ -266,9 +267,9 @@ impl SiriusContext {
     }
 }
 
-/// Cancels the query running on the [`SiriusContext`] it came from, from any thread.
+/// Cancels every run in progress on the [`SiriusContext`] it came from, from any thread.
 ///
-/// The cancelled call stops within one GPU task, including one retrying out of
+/// Each cancelled call stops within one GPU task, including one retrying out of
 /// memory, and returns DuckDB's interrupt error ("Interrupted!"); the context stays
 /// usable. With no call in progress [`Interrupter::interrupt`] does nothing, so an
 /// interrupt never carries over to a later query. The handle may outlive its
@@ -285,7 +286,7 @@ unsafe impl Send for Interrupter {}
 unsafe impl Sync for Interrupter {}
 
 impl Interrupter {
-    /// Cancel the query in progress on this handle's context, if any.
+    /// Cancel every run in progress on this handle's context, if any.
     pub fn interrupt(&self) {
         self.inner.interrupt();
     }
@@ -320,6 +321,14 @@ pub struct Fragment<'ctx> {
     inner: UniquePtr<bridge::Fragment>,
     _context: PhantomData<&'ctx SiriusContext>,
 }
+
+// SAFETY: once `make_fragment` has returned, a C++ `Fragment` uses only its own connection and
+// members of `Context::Impl` that are fixed after construction or lock internally, and C++
+// documents that `run()` and destruction may happen on another thread than `build()`'s, while
+// the context's other fragments are made, built and run. It never touches the `RefCell` around
+// the Rust context, which only `SiriusContext`'s own calls borrow. A `Fragment` is still one
+// thread's at a time, so it is not `Sync`, and neither is `SiriusContext`.
+unsafe impl Send for Fragment<'_> {}
 
 impl Fragment<'_> {
     /// Declare one column of input stream `stream_id`, in plan order. `ty` is a DuckDB type name
@@ -1249,6 +1258,75 @@ mod tests {
     }
 
     /// An `Interrupter` can be handed to another thread; the context cannot.
+    /// A world of one: a receiver built here runs on another thread, where it waits for a
+    /// sender that is built and run after it. Requires a GPU.
+    #[test]
+    fn a_receiver_runs_on_another_thread_while_its_sender_is_built_and_run() {
+        let _guard = GPU_CONTEXT_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.parquet");
+        write_users_parquet(&path);
+        // Two permits: the receiver holds one while it waits for its sender. Small spaces, so
+        // the engine fits beside whatever else uses the GPU.
+        let config = dir.path().join("sirius.yaml");
+        let yaml = "sirius:
+  max_concurrent_queries: 2
+  topology:
+    num_gpus: 1
+  space:
+    gpu:
+      - device_id: 0
+        memory_capacity: 2147483648
+    host:
+      - numa_id: 0
+        memory_capacity: 4294967296
+";
+        std::fs::write(&config, yaml).unwrap();
+        let port = (28000..30000)
+            .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+            .expect("a free port");
+        let ctx = SiriusContext::with_exchange(Some(&config), &[format!("127.0.0.1:{port}")], 0)
+            .expect("bring up a world of one");
+
+        let mut receiver = ctx.fragment().unwrap();
+        receiver.set_exchange_query(1).unwrap();
+        receiver.declare_input_column(0, "id", "BIGINT").unwrap();
+        receiver.declare_input_column(0, "name", "VARCHAR").unwrap();
+        receiver.declare_exchange_input(0, 1, 1).unwrap();
+        receiver.build(&stream_read_plan(0)).unwrap();
+
+        let send = || -> Result<(), cxx::Exception> {
+            let mut sender = ctx.fragment()?;
+            sender.set_exchange_query(1)?;
+            sender.declare_exchange_output(1, super::ExchangeMode::kGather, &[], &[0])?;
+            sender.build(&local_files_plan(
+                path.to_str().unwrap(),
+                vec!["id".to_string(), "name".to_string()],
+            ))?;
+            sender.run()
+        };
+        let received = std::thread::scope(|scope| {
+            let received = scope.spawn(move || {
+                receiver.run().map_err(|err| err.to_string())?;
+                receiver.result_to_arrow().map_err(|err| err.to_string())
+            });
+            if let Err(err) = send() {
+                // So the receiver stops waiting and the test fails instead of hanging.
+                ctx.abort_exchange_query(1, "the sender failed").unwrap();
+                panic!("the sender failed: {err}");
+            }
+            received.join().unwrap()
+        })
+        .expect("run the receiver");
+        assert_eq!(
+            rows(&received),
+            [(1, "a"), (2, "b"), (3, "c")].map(|(id, name)| (id, name.to_string()))
+        );
+        ctx.end_exchange_query(1).unwrap();
+    }
+
     #[test]
     fn interrupter_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}

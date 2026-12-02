@@ -1,12 +1,15 @@
-//! Which query the engine thread is running, so a purge can stop that run and no other, and the
-//! GPU memory a purge has asked to free that is not free yet.
+//! Which queries have runs in flight on the engine, so a purge can stop its query's run and no
+//! other, and the GPU memory a purge has asked to free that is not free yet.
 //!
 //! The engine's interrupt reaches only a run already inside its gate: one that lands just before
 //! the gate opens is dropped. So a purge repeats it for as long as the record, updated under the
 //! same lock, says its query's run has not returned. Holding the lock while interrupting means the
 //! interrupt can only reach that run, or a closed gate: the engine thread cannot start another
-//! query's run before it takes the lock to say so.
+//! query's run before it takes the lock to say so. That holds while the engine runs one fragment
+//! at a time. In exchange mode several queries' runs are in flight and the interrupt, which
+//! cancels them all, is not used.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -18,13 +21,14 @@ const PURGED_QUERIES: usize = 4096;
 
 #[derive(Debug)]
 struct State {
-    /// The query of the run in progress, by [`FragmentInstanceId::query_hi`].
-    running: Option<u64>,
+    /// How many runs each query has in flight, by [`FragmentInstanceId::query_hi`]. A query
+    /// with none has no entry.
+    running: HashMap<u64, usize>,
     /// Queries purged here: a run of one that was still queued never starts.
     purged: RecentQueries<()>,
 }
 
-/// The engine thread's current run, and the queries whose runs must stop.
+/// The runs in flight on the engine, and the queries whose runs must stop.
 #[derive(Debug)]
 pub(crate) struct RunningQuery {
     state: Mutex<State>,
@@ -34,7 +38,7 @@ impl Default for RunningQuery {
     fn default() -> Self {
         Self {
             state: Mutex::new(State {
-                running: None,
+                running: HashMap::new(),
                 purged: RecentQueries::new(REMEMBER_FOR, PURGED_QUERIES),
             }),
         }
@@ -42,24 +46,32 @@ impl Default for RunningQuery {
 }
 
 impl RunningQuery {
-    /// Runs `run` as a run of `query`, so [`interrupt_while_running`](Self::interrupt_while_running)
-    /// can stop it. Returns `None`, without running it, when `query` was already purged.
+    /// Records a run of `query` as in flight until the returned [`Run`] drops, so
+    /// [`interrupt_while_running`](Self::interrupt_while_running) can stop it. Returns `None`
+    /// when `query` was already purged: the run must then not start.
+    pub(crate) fn begin(&self, query: Option<FragmentInstanceId>) -> Option<Run<'_>> {
+        let query = query.map(FragmentInstanceId::query_hi);
+        let mut state = self.lock();
+        if let Some(query) = query {
+            if state.purged.get(query).is_some() {
+                return None;
+            }
+            *state.running.entry(query).or_default() += 1;
+        }
+        Some(Run {
+            running: self,
+            query,
+        })
+    }
+
+    /// Runs `run` as a run of `query`. Returns `None`, without running it, when `query` was
+    /// already purged.
     pub(crate) fn run_as<T>(
         &self,
         query: Option<FragmentInstanceId>,
         run: impl FnOnce() -> T,
     ) -> Option<T> {
-        let query = query.map(FragmentInstanceId::query_hi);
-        {
-            let mut state = self.lock();
-            if query.is_some_and(|query| state.purged.get(query).is_some()) {
-                return None;
-            }
-            state.running = query;
-        }
-        // Cleared however the run ends, a panic included: a stale record would keep a purge
-        // interrupting, and its frees pending, for good.
-        let _finished = Finished(self);
+        let _run = self.begin(query)?;
         Some(run())
     }
 
@@ -70,14 +82,14 @@ impl RunningQuery {
             .get_or_insert_with(query.query_hi(), || ());
     }
 
-    /// Whether a run of `query` is in progress.
+    /// Whether a run of `query` is in flight.
     pub(crate) fn is_running(&self, query: FragmentInstanceId) -> bool {
-        self.lock().running == Some(query.query_hi())
+        self.lock().running.contains_key(&query.query_hi())
     }
 
-    /// Calls `interrupt` every `every` for as long as a run of `query` is in progress, but no
-    /// longer than `limit`, and returns how many times it did. Never while another query's run
-    /// is.
+    /// Calls `interrupt` every `every` for as long as a run of `query` is in flight, but no
+    /// longer than `limit`, and returns how many times it did. For an engine that runs one
+    /// fragment at a time: `interrupt` then never lands while another query's run is in flight.
     pub(crate) fn interrupt_while_running(
         &self,
         query: FragmentInstanceId,
@@ -90,7 +102,7 @@ impl RunningQuery {
         loop {
             {
                 let state = self.lock();
-                if state.running != Some(query.query_hi()) || Instant::now() >= deadline {
+                if !state.running.contains_key(&query.query_hi()) || Instant::now() >= deadline {
                     return sent;
                 }
                 interrupt();
@@ -107,12 +119,26 @@ impl RunningQuery {
     }
 }
 
-/// Clears the run record when the run ends.
-struct Finished<'a>(&'a RunningQuery);
+/// One run in flight. Dropping it ends the record however the run ended, a panic included: a
+/// stale record would keep a purge interrupting, and its frees pending, for good.
+#[derive(Debug)]
+pub(crate) struct Run<'a> {
+    running: &'a RunningQuery,
+    query: Option<u64>,
+}
 
-impl Drop for Finished<'_> {
+impl Drop for Run<'_> {
     fn drop(&mut self) {
-        self.0.lock().running = None;
+        let Some(query) = self.query else {
+            return;
+        };
+        let mut state = self.running.lock();
+        if let Some(runs) = state.running.get_mut(&query) {
+            *runs -= 1;
+            if *runs == 0 {
+                state.running.remove(&query);
+            }
+        }
     }
 }
 
@@ -299,6 +325,27 @@ mod tests {
             running.run_as(Some(FragmentInstanceId::from_halves(6, 7)), || 42),
             Some(42)
         );
+    }
+
+    #[test]
+    fn a_query_is_running_until_the_last_of_its_runs_ends() {
+        let running = RunningQuery::default();
+        let (ours, theirs) = (
+            FragmentInstanceId::from_halves(7, 1),
+            FragmentInstanceId::from_halves(8, 1),
+        );
+        let receiver = running.begin(Some(ours)).unwrap();
+        let sender = running
+            .begin(Some(FragmentInstanceId::from_halves(7, 2)))
+            .unwrap();
+        let other = running.begin(Some(theirs)).unwrap();
+        drop(receiver);
+        assert!(running.is_running(ours), "its sender still runs");
+        drop(other);
+        assert!(!running.is_running(theirs));
+        assert!(running.is_running(ours), "another query's end is not ours");
+        drop(sender);
+        assert!(!running.is_running(ours));
     }
 
     #[test]

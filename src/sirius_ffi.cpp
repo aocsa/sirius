@@ -24,6 +24,7 @@
 #include "duckdb/catalog/catalog.hpp"                    // duckdb::Catalog
 #include "duckdb/catalog/catalog_transaction.hpp"        // duckdb::CatalogTransaction
 #include "duckdb/common/enums/optimizer_type.hpp"        // duckdb::OptimizerType
+#include "duckdb/common/string_util.hpp"                 // duckdb::StringUtil
 #include "duckdb/execution/column_binding_resolver.hpp"  // duckdb::ColumnBindingResolver
 #include "duckdb/main/client_context.hpp"                // duckdb::ClientContext
 #include "duckdb/main/config.hpp"                        // duckdb::DBConfig
@@ -992,14 +993,16 @@ std::unique_ptr<Context> make_context_with_exchange(const std::string& config_pa
                                     : sirius::parsed_sirius_config::from_file(config_path);
   auto impl   = std::make_unique<Context::Impl>();
   impl->bring_up(config);
-  // The worker last: setting it connects to the peers.
-  for (auto const& sql : {std::string{"SET sirius_exchange_host_planned = true"},
-                          "SET sirius_exchange_peers = " + duckdb::Value(peers).ToSQLString(),
-                          "SET sirius_exchange_worker = " + std::to_string(worker)}) {
-    auto res = impl->conn->Query(sql);
-    if (res->HasError()) { res->ThrowError(); }
-  }
-  impl->session_options = duckdb::session_operator_params(*impl->conn->context);
+  // Assigned, not SET: the embedded database loads no Sirius extension, so it has none of the
+  // sirius_exchange_* settings.
+  auto options                  = duckdb::session_operator_params(*impl->conn->context);
+  options.exchange_host_planned = true;
+  options.exchange_peers        = duckdb::StringUtil::Split(peers, ',');
+  options.exchange_worker         = worker;
+  // Connects to the peers, as SET sirius_exchange_worker does once the peers are set.
+  if (options.distributed()) { static_cast<void>(impl->context->get_exchange_service(options)); }
+  duckdb::session_operator_params(*impl->conn->context) = options;
+  impl->session_options                                 = std::move(options);
   return std::unique_ptr<Context>(new Context(std::move(impl)));
 }
 
