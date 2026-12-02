@@ -651,9 +651,19 @@ also ran once at SF100 on the node against DuckDB first, and all 22 passed.
   join-order pass joined the five inputs with each other first and `lineitem` last. One of
   those joins had only `c_nationkey = s_nationkey` between its sides and asked for 481 GB. A
   context made by `make_context_with_exchange` now turns that pass off (`b265facf2`). Q5 with
-  the FE's own plan then passes at SF100, and at SF10000 it passes in 98 to 123 s on the final
-  commit (3 of 3 runs). On `b265facf2` alone it reached the timeout in 2 of 2 runs; why the
-  abort fix changes that was not established.
+  the FE's own plan then passes at SF100 and at SF10000.
+- **Q5 with the FE's own plan at SF10000.** The FE shuffles all of `lineitem` and the year's
+  `orders` on the order key into one join stage (at SF100 it broadcasts `orders` instead). It
+  passes in 83 to 137 s: 5 of 5 runs on `b265facf2` and 8 of 8 on `9700c32a3`, in a fresh
+  cluster and after Q3 and Q4 (jobs 29059, 29062, 29096, 29097). The abort fix does not change
+  it. The time is that of moving GPU memory to host: in three logged runs each CN moved 530 to
+  760 GiB during the query, on a 189 GB GPU with a 180 GiB host pool, because the probe rows
+  arrive before the join's build side is complete.
+  It reached the timeout once, in job 28984 on `b265facf2`, and again in the run right after
+  it in the same cluster, which on that commit was still running the first one's fragments.
+  That run was not reproduced. In it the build side reached two CNs after 62 s and 163 s,
+  against 33 to 48 s in the runs that pass; there is no engine log of it, so what slowed it is
+  not known.
 - **A failed query and the ones after it.** A fragment learned that its query was aborted
   only when it next read from or sent to the exchange. One with no exchange input, or whose
   inputs had ended, went on scanning and joining and kept its GPU memory. On `b265facf2`, the
