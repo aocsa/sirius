@@ -50,7 +50,8 @@ add_library(
   sirius_cpp23_plan_test OBJECT
   test/cpp/plan/test_lower_instance_plan.cpp
   test/cpp/starrocks/translate_fragment.cpp
-  test/cpp/starrocks/test_translate_fragment.cpp)
+  test/cpp/starrocks/test_translate_fragment.cpp
+  test/cpp/starrocks/test_weather_stages.cpp)
 target_compile_features(sirius_cpp23_plan_test PRIVATE cxx_std_23)
 target_compile_definitions(
   sirius_cpp23_plan_test
