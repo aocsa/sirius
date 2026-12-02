@@ -198,12 +198,12 @@ class SIRIUS_FFI_EXPORT Context {
   /// This context's ring exchange, or null unless it was made by make_context_with_ring().
   [[nodiscard]] std::unique_ptr<RingExchange> ring_exchange() const;
 
-  /// Cancels the Fragment::run() or execute_substrait() in progress on this Context. Safe to
-  /// call from any thread while the run executes on another; it never waits for the run. The
-  /// run stops within one GPU task, including one retrying out-of-memory, and throws DuckDB's
-  /// interrupt error ("Interrupted!"); the query releases what it holds as on any failure, and
-  /// the Context stays usable. With no run in progress it does nothing: an interrupt never
-  /// carries over to a later run.
+  /// Cancels every Fragment::run() and execute_substrait() in progress on this Context,
+  /// including one that waits for a query admission permit. Safe to call from any thread while
+  /// the runs execute on others; it never waits for a run. Each run stops within one GPU task,
+  /// including one retrying out-of-memory, and throws DuckDB's interrupt error ("Interrupted!");
+  /// the query releases what it holds as on any failure, and the Context stays usable. With no
+  /// run in progress it does nothing: an interrupt never carries over to a later run.
   void interrupt() noexcept;
 
   /// A handle that calls interrupt() from threads that cannot share the Context itself. It may
@@ -435,10 +435,25 @@ class SIRIUS_FFI_EXPORT Interrupter {
 /// drain via relay_from or result_to_arrow.
 ///
 /// Any number of fragments may be built before any runs; run them in any order where each
-/// source runs before its receiver's relay_from. build(), run() and Context::execute_substrait
-/// execute one at a time per Context: a concurrent call waits for the one in progress. run() and
-/// destruction may happen on a thread other than build()'s. Context::interrupt() cancels a run
-/// from another thread.
+/// source runs before its receiver's relay_from. run() and destruction may happen on a thread
+/// other than build()'s.
+///
+/// Each Fragment has its own connection to the Context's database, so the fragments of one
+/// Context may be made, built and run at the same time on different threads, and beside
+/// Context::execute_substrait. A fragment that reads an exchange input can therefore wait in
+/// run() while the fragment that sends to it is built and run. One Fragment is still one
+/// thread's at a time: its own build() and run() wait for each other. Context::interrupt()
+/// cancels every run in progress.
+///
+/// A run holds one of the engine's query admission permits from its start until it returns;
+/// build() holds none. The limit is `sirius.max_concurrent_queries`, 1 by default, so by default
+/// runs still execute one at a time. To run N fragments at once, configure a limit of N or more,
+/// which requires `per_stream_reservation: false` (the default). A run that finds no permit
+/// waits for one, as a query does, until Context::interrupt() cancels it. A fragment that waits
+/// for its senders keeps its permit, so with a limit too small to admit those senders too, none
+/// of them ever runs. Context::interrupt() ends that wait, and so does
+/// Context::abort_exchange_query(): the receiver fails and gives its permit back, and each
+/// sender fails once it is admitted.
 class SIRIUS_FFI_EXPORT Fragment {
  public:
   ~Fragment();
@@ -513,8 +528,9 @@ class SIRIUS_FFI_EXPORT Fragment {
                                const std::vector<std::uint32_t>& target_workers);
 
   /// Lower and plan `substrait_plan` against the declared streams.
-  /// Creates a view `sirius_stream_<id>` for each declared input stream. A failed build() rolls
-  /// back and leaves the Fragment unbuilt, so it may be called again.
+  /// Creates a temporary view `sirius_stream_<id>` on this fragment's connection for each
+  /// declared input stream, so other fragments may read the same stream id. A failed build()
+  /// rolls back and leaves the Fragment unbuilt, so it may be called again.
   /// @throws if already built, on an unknown input type name, a declared input the plan never
   /// reads, an invalid output partitioning (see declare_output*), or translation/planning
   /// failure.

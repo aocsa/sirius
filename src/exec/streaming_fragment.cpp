@@ -416,9 +416,10 @@ void streaming_fragment::build()
     duckdb::unique_ptr<op::sirius_physical_operator> subtree;
     {
       // create_plan reads the pinned-table registry, which only the slot keeps stable. run()
-      // opens the window and compares this epoch to detect a stale plan.
+      // opens the window and compares this epoch to detect a stale plan. Planning access, as on
+      // the transparent path: it keeps pins and unpins out and lets other fragments run.
       duckdb::SiriusContext::SlotGuard plan_slot(
-        sirius_ctx, _context, sirius::exec::query_admission::access::maintenance);
+        sirius_ctx, _context, sirius::exec::query_admission::access::planning);
       _planned_pin_epoch = sirius_ctx.get_scan_manager().pin_registry_epoch();
       sirius::planner::sirius_physical_plan_generator generator(_context);
       // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
@@ -528,9 +529,10 @@ std::size_t streaming_fragment::relay_from(streaming_fragment& source,
     throw sirius::invalid_input_exception(
       "streaming_fragment: relay_from() must run before this fragment's run()");
   }
-  if (&source._context != &_context) {
+  // Batches and their repositories belong to the engine, not to a connection.
+  if (&sirius_context_of(source._context) != &sirius_context_of(_context)) {
     throw sirius::invalid_input_exception(
-      "streaming_fragment: relay_from() requires both fragments to share a ClientContext");
+      "streaming_fragment: relay_from() requires both fragments to share a Sirius context");
   }
   if (source.is_result()) {
     throw sirius::invalid_input_exception(

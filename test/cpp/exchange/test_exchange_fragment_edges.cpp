@@ -29,6 +29,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <duckdb/main/query_result.hpp>
+#include <utils/parquet_fixture_utils.hpp>
 #include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 
@@ -40,6 +41,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -103,19 +105,17 @@ std::vector<std::string> sorted_rows(duckdb::QueryResult& result)
   return rows;
 }
 
-/// One engine, and `lineitem`: about 150,000 rows of (l_orderkey BIGINT, l_linenumber BIGINT,
-/// l_extendedprice DECIMAL(15,2)) read from Parquet.
+/// A connection to one engine, the shared one unless given another, and `lineitem`: about 150,000
+/// rows of (l_orderkey BIGINT, l_linenumber BIGINT, l_extendedprice DECIMAL(15,2)) read from
+/// Parquet.
 struct fixture {
   std::unique_ptr<duckdb::Connection> con;
   std::string lineitem;
 
-  fixture()
+  fixture() : fixture(shared_engine()) {}
+
+  explicit fixture(duckdb::DuckDB& engine) : con(std::make_unique<duckdb::Connection>(engine))
   {
-    REQUIRE(sirius::test::g_integration_env != nullptr);
-    if (!sirius::test::g_integration_env->is_active()) {
-      sirius::test::g_integration_env->resume();
-    }
-    con = std::make_unique<duckdb::Connection>(sirius::test::g_integration_env->make_connection());
     auto const parquet = std::filesystem::path(SIRIUS_PROJECT_ROOT) /
                          "test/cpp/integration/data/parquet/lineitem.parquet";
     REQUIRE(std::filesystem::exists(parquet));
@@ -123,10 +123,23 @@ struct fixture {
                parquet.string() + "') WHERE l_orderkey % 4 = 0)";
   }
 
+  [[nodiscard]] static duckdb::DuckDB& shared_engine()
+  {
+    REQUIRE(sirius::test::g_integration_env != nullptr);
+    if (!sirius::test::g_integration_env->is_active()) {
+      sirius::test::g_integration_env->resume();
+    }
+    return sirius::test::g_integration_env->database();
+  }
+
+  [[nodiscard]] duckdb::SiriusContext& engine() const
+  {
+    return *con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  }
+
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
   {
-    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    return *ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
+    return *engine().get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
   }
 
   /// What @p sql returns in one process, for the fragments' answer to equal.
@@ -196,15 +209,26 @@ struct fixture {
   }
 };
 
-/// Runs @p fragment, which reads from the exchange. Should it still wait for its senders after a
-/// minute, aborts @p query on @p worker, so a lost row or end fails the test instead of hanging it.
+/// Starts @p fragment, which reads from the exchange, on another thread. Should it still wait for
+/// its senders after a minute, aborts @p query on @p worker, so a lost row or end fails the test
+/// instead of hanging it.
+std::future<void> start_receiver(streaming_fragment& fragment,
+                                 workers& c,
+                                 worker_t worker,
+                                 std::uint64_t query)
+{
+  return std::async(std::launch::async, [&fragment, &c, worker, query] {
+    auto run = std::async(std::launch::async, [&] { fragment.run(); });
+    if (run.wait_for(std::chrono::minutes{1}) != std::future_status::ready) {
+      c.all[worker].service->abort(query, "the test's fragment waited a minute for its senders");
+    }
+    run.get();
+  });
+}
+
 void run_receiver(streaming_fragment& fragment, workers& c, worker_t worker, std::uint64_t query)
 {
-  auto run = std::async(std::launch::async, [&] { fragment.run(); });
-  if (run.wait_for(std::chrono::minutes{1}) != std::future_status::ready) {
-    c.all[worker].service->abort(query, "the test's fragment waited a minute for its senders");
-  }
-  run.get();
+  start_receiver(fragment, c, worker, query).get();
 }
 
 exchange_spec gather_to(worker_t target)
@@ -240,6 +264,44 @@ TEST_CASE_METHOD(fixture,
     from->run();
     CHECK_THROWS_AS(from->take_result(), sirius::invalid_input_exception);
     run_receiver(*to, c, 1, 7);
+    auto result = to->take_result();
+    REQUIRE_FALSE(result->HasError());
+    CHECK(sorted_rows(*result) == expected);
+  });
+}
+
+TEST_CASE("a fragment that waits for its exchange input runs while its sender is built and run",
+          "[exchange][fragment_edges]")
+{
+  // The shared engine admits one query at a time. The receiver holds its permit while it waits,
+  // so its sender needs a second one.
+  sirius::test::scratch_dir scratch("fragment_edges_receiver_first");
+  auto const engine = sirius::test::open_sirius_db(
+    nullptr,
+    sirius::test::write_config_admitting(
+      sirius::test::integration_config_path(), 2, scratch.path() / "two_queries.yaml"));
+  fixture receiving(*engine);
+  fixture sending(*engine);
+  auto const expected = sending.answer("SELECT * FROM " + sending.lineitem);
+  workers c(2, sending.gpu());
+  receiving.in_transaction([&] {
+    auto to = receiving.receiver(c, 1, /*query=*/7, /*exchange_id=*/3, /*sender_count=*/1);
+    to->build();
+    auto received          = start_receiver(*to, c, 1, 7);
+    auto const admitted_by = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (receiving.engine().admission_counts().active_queries == 0 &&
+           std::chrono::steady_clock::now() < admitted_by) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    REQUIRE(receiving.engine().admission_counts().active_queries == 1);
+
+    sending.in_transaction([&] {
+      auto from =
+        sending.sender("SELECT * FROM " + sending.lineitem, c, 0, 7, 3, hash_to({0}, {1}));
+      from->build();
+      from->run();
+    });
+    received.get();
     auto result = to->take_result();
     REQUIRE_FALSE(result->HasError());
     CHECK(sorted_rows(*result) == expected);

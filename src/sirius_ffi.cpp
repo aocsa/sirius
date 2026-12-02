@@ -81,42 +81,45 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace sirius::ffi {
 
-// What a Context and its Interrupters share. `open` brackets the run that interrupt() may cancel,
-// so an interrupt never lands between runs or in the COMMIT/ROLLBACK after one: a failed ROLLBACK
-// would leave the connection's transaction open, and every later BEGIN on it would fail. `conn`
-// is cleared before the Context tears the connection down.
+// What a Context and its Interrupters share. `running` holds the connection of each run that
+// interrupt() may cancel, only while that run executes, so an interrupt never lands between runs
+// or in the COMMIT/ROLLBACK after one: a failed ROLLBACK would leave the connection's transaction
+// open, and every later BEGIN on it would fail. A run leaves before its connection is torn down.
 struct Interrupter::Gate {
   std::mutex mutex;
-  duckdb::Connection* conn{nullptr};
-  bool open{false};
+  std::vector<duckdb::Connection*> running;
 
   void interrupt() noexcept
   {
     std::lock_guard<std::mutex> lock(mutex);
-    // Sets the ClientContext's interrupt flag, which the GPU executor checks per task.
-    if (conn && open) { conn->Interrupt(); }
+    // Sets each ClientContext's interrupt flag, which the GPU executor checks per task.
+    for (auto* conn : running) {
+      conn->Interrupt();
+    }
   }
 };
 
 namespace {
 
-// Opens `gate` for one run. Closing it clears an interrupt that arrived during the run, so the
-// next run starts uninterrupted (BEGIN TRANSACTION clears the flag too, but nothing relies on it).
+// Opens `gate` for one run on `conn`. Closing it clears an interrupt that arrived during the run,
+// so the connection's next run starts uninterrupted (BEGIN TRANSACTION clears the flag too, but
+// nothing relies on it).
 class interruptible_run {
  public:
-  explicit interruptible_run(Interrupter::Gate& gate) : gate_(gate)
+  interruptible_run(Interrupter::Gate& gate, duckdb::Connection& conn) : gate_(gate), conn_(conn)
   {
     std::lock_guard<std::mutex> lock(gate_.mutex);
-    gate_.open = true;
+    gate_.running.push_back(&conn_);
   }
   ~interruptible_run()
   {
     std::lock_guard<std::mutex> lock(gate_.mutex);
-    gate_.open = false;
-    gate_.conn->context->ClearInterrupt();
+    std::erase(gate_.running, &conn_);
+    conn_.context->ClearInterrupt();
   }
 
   interruptible_run(const interruptible_run&)            = delete;
@@ -124,6 +127,7 @@ class interruptible_run {
 
  private:
   Interrupter::Gate& gate_;
+  duckdb::Connection& conn_;
 };
 
 constexpr const char* kSiriusStateKey   = "sirius_state";
@@ -341,8 +345,8 @@ sirius::exec::bound_plan lower_substrait(duckdb::Connection& conn,
 }
 
 // Run `body` in a transaction on `conn`; a failed rollback does not replace body's error.
-// `serial` is held throughout because every Fragment of a Context shares `conn`, and a second
-// BEGIN on it fails (and invalidates the open transaction) instead of waiting.
+// `serial` is held throughout because a second BEGIN on `conn` fails (and invalidates the open
+// transaction) instead of waiting.
 template <typename Body>
 void in_transaction(std::mutex& serial, duckdb::Connection& conn, Body&& body)
 {
@@ -393,9 +397,13 @@ std::unique_ptr<std::vector<std::uint8_t>> export_to_ring(
 struct Context::Impl {
   duckdb::shared_ptr<duckdb::SiriusContext> context;
   duckdb::unique_ptr<duckdb::DuckDB> db;
+  // The connection of execute_substrait, pin_table and unpin_table. Each Fragment has its own.
   duckdb::unique_ptr<duckdb::Connection> conn;
   // Serializes transactions on `conn`; see in_transaction().
   std::mutex conn_mutex;
+  // The session options `conn` had once the context was made, when they differ from the
+  // configuration's: every Fragment's connection starts from them.
+  std::optional<sirius::operator_params> session_options;
   // The published scope set. An execution captures the current set when its binding begins,
   // inside the connection transaction; object-store I/O routing is not implemented here. No
   // registry lock is held while conn_mutex is taken.
@@ -418,14 +426,10 @@ struct Context::Impl {
   Impl()                       = default;
   Impl(const Impl&)            = delete;
   Impl& operator=(const Impl&) = delete;
-  // Detaches every Interrupter, then frees the ring's and the exchange's buffers while the memory
-  // space they come from still exists.
+  // Frees the ring's and the exchange's buffers while the memory space they come from still
+  // exists.
   ~Impl()
   {
-    {
-      std::lock_guard<std::mutex> lock(gate->mutex);
-      gate->conn = nullptr;
-    }
     if (ring) { ring->close(); }
     if (exchange) { exchange->close(); }
   }
@@ -488,6 +492,25 @@ struct Context::Impl {
         "Fragment: exchange inbox requires a single GPU memory space");
     }
     return *exchange;
+  }
+
+  // A connection that plans and runs as `conn` does: the engine, the per-connection Sirius state
+  // (guard depths, capture bookkeeping) and stream catalog that OnConnectionOpened registers on
+  // the transparent path, and the session options. Thread-safe once the context is made.
+  duckdb::unique_ptr<duckdb::Connection> open_connection() const
+  {
+    auto opened  = duckdb::make_uniq<duckdb::Connection>(*db);
+    auto& client = *opened->context;
+    client.registered_state->Insert(kSiriusStateKey, context);
+    client.registered_state->Insert("sirius_connection_state",
+                                    duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
+    client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
+                                    duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
+    duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
+      client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
+    // Assigned, not SET: setting the exchange worker would connect to the peers again.
+    if (session_options) { duckdb::session_operator_params(client) = *session_options; }
+    return opened;
   }
 
   void bring_up(const sirius::parsed_sirius_config& config,
@@ -559,26 +582,9 @@ struct Context::Impl {
     // This DuckDB instance is private to the engine, and the cache validates file mtimes.
     duckdb::DBConfig::GetConfig(*db->instance)
       .SetOptionByName("parquet_metadata_cache", duckdb::Value::BOOLEAN(true));
-    conn = duckdb::make_uniq<duckdb::Connection>(*db);
-    {
-      std::lock_guard<std::mutex> lock(gate->mutex);
-      gate->conn = conn.get();
-    }
-    // Register the engine on the connection and disable DuckDB optimizer rewrites this
-    // no-fallback FFI path cannot safely execute.
-    auto& client = *conn->context;
-    client.registered_state->Insert(kSiriusStateKey, context);
-    // Per-connection Sirius state (guard depths, capture bookkeeping) for the
-    // embedded connection, mirroring OnConnectionOpened on the transparent path.
-    client.registered_state->Insert("sirius_connection_state",
-                                    duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
-
-    // Fragment bind path: register catalog + sirius_stream_source before any plan binds.
-    client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
-                                    duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
+    conn = open_connection();
+    // Fragment bind path: register sirius_stream_source before any plan binds.
     sirius::exec::register_stream_source_function(*db->instance);
-    duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
-      client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
 
     // pin_table/unpin_table on the embedded catalog, so Context::pin_table can run
     // the same table function the extension registers (same bind, same behavior).
@@ -589,7 +595,8 @@ struct Context::Impl {
     }
     // Fragment plans compute DECIMAL `/` and AVG with sirius_decimal_divide().
     sirius::register_decimal_divide_function(*db->instance);
-    auto& disabled = duckdb::DBConfig::GetConfig(client).options.disabled_optimizers;
+    // Disable DuckDB optimizer rewrites this no-fallback FFI path cannot safely execute.
+    auto& disabled = duckdb::DBConfig::GetConfig(*db->instance).options.disabled_optimizers;
     disabled.insert(duckdb::OptimizerType::IN_CLAUSE);
     disabled.insert(duckdb::OptimizerType::COMPRESSED_MATERIALIZATION);
     disabled.insert(sirius::planner::unsupported_optimizers.begin(),
@@ -689,7 +696,7 @@ void Context::execute_substrait(const std::string& plan, std::uintptr_t out_stre
     // call still queued before this boundary may observe a later publication.
     snapshot = impl_->object_store.capture();
     run_capture_pause_hook();
-    interruptible_run interruptible(*impl_->gate);
+    interruptible_run interruptible(*impl_->gate, *impl_->conn);
     // The same result path as a zero-output Fragment.
     sirius::exec::fragment_spec spec;
     spec.plan_source = [&](duckdb::ClientContext&) {
@@ -992,6 +999,7 @@ std::unique_ptr<Context> make_context_with_exchange(const std::string& config_pa
     auto res = impl->conn->Query(sql);
     if (res->HasError()) { res->ThrowError(); }
   }
+  impl->session_options = duckdb::session_operator_params(*impl->conn->context);
   return std::unique_ptr<Context>(new Context(std::move(impl)));
 }
 
@@ -1013,9 +1021,15 @@ void Context::abort_exchange_query(std::uint64_t query, const std::string& reaso
 
 // PIMPL around one streaming_fragment.
 struct Fragment::Impl {
-  explicit Impl(Context::Impl& ctx) : ctx(ctx) {}
+  explicit Impl(Context::Impl& ctx) : ctx(ctx), conn(ctx.open_connection()) {}
 
   Context::Impl& ctx;
+  // This fragment's own connection, so its transactions and its execution window overlap those
+  // of the Context's other fragments. Declared before `fragment`, which borrows its
+  // ClientContext.
+  duckdb::unique_ptr<duckdb::Connection> conn;
+  // Serializes this fragment's transactions on `conn`; see in_transaction().
+  std::mutex conn_mutex;
 
   // An input stream declared before build(). type_names are parsed at build(), inside a
   // transaction, because parsing may need a catalog lookup.
@@ -1069,7 +1083,7 @@ struct Fragment::Impl {
       spec.types.reserve(declared.type_names.size());
       for (const auto& type_name : declared.type_names) {
         spec.types.push_back(
-          sirius::from_duckdb(duckdb::TransformStringToLogicalType(type_name, *ctx.conn->context)));
+          sirius::from_duckdb(duckdb::TransformStringToLogicalType(type_name, *conn->context)));
       }
       spec.expected_senders = declared.expected_senders;
       if (spec.expected_senders.empty()) { spec.expected_senders.insert(0); }
@@ -1090,18 +1104,19 @@ struct Fragment::Impl {
     }
   }
 
-  // CREATE OR REPLACE VIEW sirius_stream_<id> AS SELECT * FROM sirius_stream_source(<id>)
+  // CREATE OR REPLACE TEMP VIEW sirius_stream_<id> AS SELECT * FROM sirius_stream_source(<id>)
   // Needs an open transaction, and the ids declared in the stream_bind_catalog so the view's
   // SELECT binds: call it from the plan source, which streaming_fragment::build() runs after
-  // declaring them.
+  // declaring them. Temporary, so the view is this connection's alone: fragments that read the
+  // same stream id build at the same time, which in the database's catalog is a write conflict.
   void create_stream_views()
   {
     for (const auto& [id, _] : inputs) {
       const auto view_name = stream_view_name_of(id);
-      const auto sql       = "CREATE OR REPLACE VIEW main." + view_name + " AS SELECT * FROM " +
+      const auto sql       = "CREATE OR REPLACE TEMP VIEW " + view_name + " AS SELECT * FROM " +
                        std::string(sirius::exec::kStreamSourceFunctionName) + "(" +
                        std::to_string(id) + ")";
-      auto res = ctx.conn->Query(sql);
+      auto res = conn->Query(sql);
       if (res->HasError()) { res->ThrowError(); }
     }
   }
@@ -1223,7 +1238,7 @@ void Fragment::build(const std::string& substrait_plan)
   std::shared_ptr<const sirius::object_store_scope::scope_set> captured;
   // Type-name parsing, CREATE VIEW, and Substrait lowering all need an active transaction. A
   // failure rolls back the views, so a half-declared fragment leaves nothing behind.
-  in_transaction(impl_->ctx.conn_mutex, *impl_->ctx.conn, [&] {
+  in_transaction(impl_->conn_mutex, *impl_->conn, [&] {
     // Captured once the transaction is held and before any binding consumes credentials.
     captured = impl_->ctx.object_store.capture();
     run_capture_pause_hook();
@@ -1232,14 +1247,16 @@ void Fragment::build(const std::string& substrait_plan)
     spec.outputs         = impl_->outputs;
     spec.exchange_output = impl_->exchange_output;
     if (impl_->exchange_query) {
+      // Asked for by the connection's settings, the Context's own: a world of one is not
+      // connected when the Context is made, only by the first fragment that asks.
       spec.edges =
         sirius::exec::exchange_edges{impl_->ctx.context->get_exchange_service(
-                                       *duckdb::query_operator_options(*impl_->ctx.conn->context)),
+                                       *duckdb::query_operator_options(*impl_->conn->context)),
                                      *impl_->exchange_query};
     }
     spec.plan_source = [this, &substrait_plan, captured](duckdb::ClientContext&) {
       impl_->create_stream_views();
-      return lower_substrait(*impl_->ctx.conn, substrait_plan, *captured);
+      return lower_substrait(*impl_->conn, substrait_plan, *captured);
     };
     // streaming_fragment rejects a partition mode on fewer than two outputs.
     if (impl_->broadcast_outputs) {
@@ -1254,8 +1271,8 @@ void Fragment::build(const std::string& substrait_plan)
       spec.partitioning = std::move(hash);
     }
 
-    fragment = std::make_unique<sirius::exec::streaming_fragment>(*impl_->ctx.conn->context,
-                                                                  std::move(spec));
+    fragment =
+      std::make_unique<sirius::exec::streaming_fragment>(*impl_->conn->context, std::move(spec));
     fragment->build();
   });
   impl_->object_store = std::move(captured);
@@ -1386,8 +1403,8 @@ void Fragment::run()
 {
   impl_->require_built("run()");
   // Scans read DuckDB MVCC state through the active transaction.
-  in_transaction(impl_->ctx.conn_mutex, *impl_->ctx.conn, [&] {
-    interruptible_run interruptible(*impl_->ctx.gate);
+  in_transaction(impl_->conn_mutex, *impl_->conn, [&] {
+    interruptible_run interruptible(*impl_->ctx.gate, *impl_->conn);
     impl_->fragment->run();
   });
 }
