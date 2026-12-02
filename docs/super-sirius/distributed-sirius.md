@@ -135,7 +135,7 @@ the launchers in `scripts/` remove mirrors whose process is gone before they sta
 
 | Mode | Routes | Notes |
 |---|---|---|
-| `hash` | by a hash of the key columns | PARTITION's key casts; its own seed, so PARTITION's split of each rank's share stays even. With `null_keys_to_every_rank`, a row with a NULL in a key column goes to every rank |
+| `hash` | by a hash of the key columns | PARTITION's key casts, or with `normalize_key_casts` the hash types a host's fragments share; its own seed, so PARTITION's split of each rank's share stays even. With `null_keys_to_every_rank`, a row with a NULL in a key column goes to every rank |
 | `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each rank's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
 | `broadcast` | every row to every rank | |
 | `gather` | every row to one rank | |
@@ -177,8 +177,12 @@ plans each rank's part of a query itself, such as a StarRocks compute node runni
 frontend's fragments. The process still joins the world of `sirius_exchange_peers`, but the
 planner leaves its plans alone: a scan reads every file it is given instead of this rank's
 share, and `distribute_plan()`, with its plan-shape check, does not run. The host declares the
-exchanges. Through the FFI, `sirius::ffi::make_context_with_exchange(config, peers, rank)`
-creates such a context.
+exchanges.
+
+Each of the host's fragments names the exchange an input arrives through and the exchange its
+output goes to, and every fragment of a query carries the host's number for it, which numbers
+the streams. No fragment's end retires the query: the host ends it on each rank, or aborts it
+(see [Exchange edges](streaming-fragments.md#exchange-edges)).
 
 ### Collectives (`src/exchange/all_gather.*`)
 
@@ -420,6 +424,7 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across ranks; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a rank whose planning fails; a host-planned rank gets no rewrite |
+| `[exchange][fragment_edges]` | A host's fragments on several ranks: exchange inputs and outputs, a failed fragment, ending a query |
 | `[exchange][distributed_session]` | The session: query numbering, windows tied to queries, connecting, a window that fails to begin |
 | `[planner][one_rank_parity]` | One configured peer plans and runs like none |
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |
@@ -436,6 +441,7 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 | `src/exchange/fabric.*`, `nixl_fabric.*` | Rings; the NIXL fabric and its start-up |
 | `src/exchange/exchange_service.*`, `exchange_runtime.*`, `all_gather.*` | A process's exchange; collectives |
 | `src/exchange/distributed_session.*` | A process's distributed state: its exchange, query numbering, each window's query, abort and retire. `SiriusContext` creates it at the first distributed use; a process that runs none has none |
+| `src/exchange/fragment_edges.*` | A host-planned fragment's exchange inputs and output; ending and aborting its query |
 | `src/op/sirius_physical_exchange_{sink,source}.*` | The operators |
 | `src/op/cross_rank_sort_boundaries.hpp`, `src/op/distributed/sample_all_gather_boundaries.*` | `SORT_SAMPLE`'s boundary interface; boundaries from every rank's sample |
 | `src/planner/distributed_plan.*` | The plan rewrite and plan-shape check; each rank's share of a table's files, and the scans no rank can split |

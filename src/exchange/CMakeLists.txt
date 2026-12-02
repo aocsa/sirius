@@ -6,6 +6,7 @@ target_sources(
           exchange_runtime.cpp
           exchange_service.cpp
           fabric.cpp
+          fragment_edges.cpp
           messages.cpp
           nixl_fabric.cpp
           transport.cpp
