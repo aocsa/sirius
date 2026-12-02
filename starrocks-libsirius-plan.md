@@ -606,56 +606,61 @@ rows). Slurm jobs 28768 and 28827.
   were killed (`Killed`, most likely the kernel's out-of-memory killer). With that step fixed,
   job 28827 ran Q9, Q17 and Q18 again with no CN lost; their times above are from it.
 
-**With the dynamic filter and the FE's join order kept (final).** Slurm jobs 28943, 28984 and
-28986 on `presto-gb200-gcn-02`, on `b265facf2`: the 22 queries with the FE's own plans, then the
-9 hinted or rewritten forms, each twice. The 22 queries also ran once at SF100 on the node
-against DuckDB first, and all 22 passed.
+**Final run.** Slurm job 29062 on `presto-gb200-gcn-01`, on `9700c32a3` (the dynamic filter,
+the FE's join order kept, and an abort that stops running fragments): the 22 queries with the
+FE's own plans, then the 9 hinted or rewritten forms, each twice, in one job. The 22 queries
+also ran once at SF100 on the node against DuckDB first, and all 22 passed.
 
 | Query | FE's own plan run 1 (s) | run 2 (s) | Hinted or rewritten run 1 (s) | run 2 (s) | Form | d-sirius faster run (s) | Best here (s) | Ratio |
 |---|---:|---:|---:|---:|---|---:|---:|---:|
-| 1 | 20.2 | 13.4 |  |  |  | 11.7 | 13.4 | 1.1 |
-| 2 | out of memory | out of memory | 7.3 | 3.6 | rewritten | 1.2 | 3.6 | 3.0 |
-| 3 | 23.4 | 17.4 |  |  |  | 12.5 | 17.4 | 1.4 |
-| 4 | 9.3 | 9.4 |  |  |  | 5.3 | 9.3 | 1.7 |
-| 5 | timeout | timeout | 18.3 | 18.3 | join hints | 13.8 | 18.3 | 1.3 |
-| 6 | 12.0 | 11.8 |  |  |  | 10.4 | 11.8 | 1.1 |
-| 7 | 20.1 | 21.1 |  |  |  | 15.4 | 20.1 | 1.3 |
-| 8 | 171.4 | 150.9 | 20.5 | 21.4 | join hints | 18.1 | 20.5 | 1.1 |
-| 9 | timeout | timeout | 26.1 | 26.9 | join hints | 20.1 | 26.1 | 1.3 |
-| 10 | 23.3 | 20.1 | 15.8 | 13.7 | rewritten | 14.3 | 13.7 | 1.0 |
-| 11 | 22.9 | 23.2 |  |  |  | 3.9 | 22.9 | 5.9 |
-| 12 | 10.7 | 9.3 |  |  |  | 8.3 | 9.3 | 1.1 |
-| 13 | 9.2 | 9.0 |  |  |  | 7.1 | 9.0 | 1.3 |
-| 14 | 16.5 | 14.3 |  |  |  | 13.1 | 14.3 | 1.1 |
-| 15 | 0 rows | 0 rows | 13.4 | 13.8 | rewritten | 12.6 | 13.4 | 1.1 |
-| 16 | 3.0 | 2.8 |  |  |  | 1.2 | 2.8 | 2.3 |
-| 17 | 293.8 | 221.8 | 17.9 | 18.4 | rewritten | 11.5 | 17.9 | 1.5 |
-| 18 | 85.9 | 86.8 | 13.8 | 14.2 | rewritten | 7.0 | 13.8 | 2.0 |
-| 19 | 15.5 | 14.7 |  |  |  | 17.5 | 14.7 | 0.8 |
-| 20 | 15.4 | 14.8 |  |  |  | 12.6 | 14.8 | 1.2 |
-| 21 | timeout | timeout | 21.9 | 20.5 | rewritten | 16.7 | 20.5 | 1.2 |
-| 22 | 66.9 | 3.3 |  |  |  | 2.7 | 3.3 | 1.2 |
+| 1 | 15.7 | 13.0 |  |  |  | 11.7 | 13.0 | 1.1 |
+| 2 | out of memory | out of memory | 10.3 | 3.1 | rewritten | 1.2 | 3.1 | 2.6 |
+| 3 | 18.3 | 15.6 |  |  |  | 12.5 | 15.6 | 1.2 |
+| 4 | 8.7 | 8.8 |  |  |  | 5.3 | 8.7 | 1.6 |
+| 5 | 97.7 | 122.7 | 18.4 | 18.5 | join hints | 13.8 | 18.4 | 1.3 |
+| 6 | 11.7 | 10.5 |  |  |  | 10.4 | 10.5 | 1.0 |
+| 7 | 21.3 | 23.1 |  |  |  | 15.4 | 21.3 | 1.4 |
+| 8 | 186.7 | 211.8 | 21.6 | 21.0 | join hints | 18.1 | 21.0 | 1.2 |
+| 9 | timeout | timeout | 27.1 | 24.5 | join hints | 20.1 | 24.5 | 1.2 |
+| 10 | 17.8 | 16.9 | 13.1 | 15.3 | rewritten | 14.3 | 13.1 | 0.9 |
+| 11 | 22.8 | 22.8 |  |  |  | 3.9 | 22.8 | 5.9 |
+| 12 | 9.3 | 9.4 |  |  |  | 8.3 | 9.3 | 1.1 |
+| 13 | 9.3 | 9.0 |  |  |  | 7.1 | 9.0 | 1.3 |
+| 14 | 14.7 | 14.9 |  |  |  | 13.1 | 14.7 | 1.1 |
+| 15 | 26.8 | 0 rows | 13.8 | 13.8 | rewritten | 12.6 | 13.8 | 1.1 |
+| 16 | 2.9 | 2.8 |  |  |  | 1.2 | 2.8 | 2.3 |
+| 17 | 248.2 | 242.7 | 19.6 | 18.5 | rewritten | 11.5 | 18.5 | 1.6 |
+| 18 | 107.2 | 99.7 | 14.3 | 13.7 | rewritten | 7.0 | 13.7 | 2.0 |
+| 19 | 15.0 | 15.1 |  |  |  | 17.5 | 15.0 | 0.9 |
+| 20 | 15.2 | 15.4 |  |  |  | 12.6 | 15.2 | 1.2 |
+| 21 | timeout | timeout | 24.3 | 20.9 | rewritten | 16.7 | 20.9 | 1.3 |
+| 22 | 8.4 | 3.4 |  |  |  | 2.7 | 3.4 | 1.3 |
 
-- Taking for each query the faster of its forms, the 22 queries sum to 310.7 s against the
-  reference's 237.1 s, 1.31 times. (One commit earlier, without the join-order fix, the same
-  run gave 313.1 s.)
-- With the FE's own plans alone, 17 of 22 queries return the reference's rows (Q3 and Q18 up
-  to tied rows). Q2 runs out of memory, Q5, Q9 and Q21 reach the timeout and Q15 returns no
-  row; the hinted or rewritten forms of all five pass.
+- Taking for each query the faster of its forms, the 22 queries sum to 308.1 s against the
+  reference's 237.1 s, 1.30 times.
+- With the FE's own plans alone, 18 of 22 queries return the reference's rows in both runs
+  (Q3 and Q18 up to tied rows). Q2 runs out of memory, Q9 and Q21 reach the timeout, and Q15
+  returned the row in one run and no row in the other; the hinted or rewritten forms of all
+  four pass.
 - What is left above 1.5 times: Q11 (its time includes 9.4 million result rows fetched by the
-  MySQL client), Q2, Q16, Q18 and Q4.
-- Q5 with the FE's own plan failed because the engine changed the join order inside a
-  fragment. The FE's fragment joins `lineitem` with `orders`, then `customer`, `supplier`,
-  `nation` and `region`, each of which arrives through an exchange. An exchange input has no
-  row estimate (the optimizer plans it as 1 row), and at SF100 the engine's join-order pass
-  joined the five inputs with each other first and `lineitem` last. One of those joins had
-  only `c_nationkey = s_nationkey` between its sides and asked for 481 GB (`OOM at operator
-  HASH_JOIN`, retried 100 times). A context made by `make_context_with_exchange` now turns
-  that pass off, since the host chose the order. With it Q5 passes at SF100 (2.9 s on the x86
-  host). At SF10000 the FE's plan broadcasts a year of `orders`, 2.1 billion rows, to every CN
-  and reaches the timeout; the hinted form takes 18 s.
-- A query that fails or times out slows the ones after it: its exchange state is held until
-  the query's deadline on the CNs that did not report the failure. In job 28943, Q3 to Q7
-  failed with `out_of_memory` right after Q2 failed, and in job 28984 Q6 took 256 s right
-  after Q5 timed out. The times of Q3 to Q7 above are from runs without a failing query in
-  front of them (jobs 28984 and 28986).
+  MySQL client), Q2, Q16, Q18, Q17 and Q4.
+- **Join order.** Q5 with the FE's own plan failed because the engine changed the join order
+  inside a fragment. The FE's fragment joins `lineitem` with `orders`, then `customer`,
+  `supplier`, `nation` and `region`, each of which arrives through an exchange. An exchange
+  input has no row estimate (the optimizer plans it as 1 row), and at SF100 the engine's
+  join-order pass joined the five inputs with each other first and `lineitem` last. One of
+  those joins had only `c_nationkey = s_nationkey` between its sides and asked for 481 GB. A
+  context made by `make_context_with_exchange` now turns that pass off (`b265facf2`). Q5 with
+  the FE's own plan then passes at SF100, and at SF10000 it passes in 98 to 123 s on the final
+  commit (3 of 3 runs). On `b265facf2` alone it reached the timeout in 2 of 2 runs; why the
+  abort fix changes that was not established.
+- **A failed query and the ones after it.** A fragment learned that its query was aborted
+  only when it next read from or sent to the exchange. One with no exchange input, or whose
+  inputs had ended, went on scanning and joining and kept its GPU memory. On `b265facf2`, the
+  two Q6 runs right after Q2's out-of-memory failure failed at once with `not enough capacity
+  to allocate memory`, Q3 to Q7 failed the same way in the benchmark, and Q22 took 67 s right
+  after Q21's timeouts. The exchange service now tells a running fragment of the abort, and
+  the fragment fails its run (`9700c32a3`). With it the Q6 runs after Q2's failure take 12 s,
+  Q22 after Q21's timeouts takes 8 s, and the whole benchmark runs in sequence in one job.
+  On the x86 host the same sequence shows no gain: the cancelled fragments' scan reads
+  already in flight keep the local disk busy for about 5 s, and that disk is the host's limit.
