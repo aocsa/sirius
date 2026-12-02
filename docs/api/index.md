@@ -15,7 +15,8 @@ The public API therefore requires C++23 and standard-library support for
 - @ref sirius::Context "Engine context" owns an initialized engine. Only one active context per process is supported.
 - @ref sirius::ContextConfigBuilder "Configuration builder" assembles settings from defaults or YAML.
 - @ref sirius::ContextConfig "Context configuration" holds an immutable, validated configuration.
-- @ref sirius::Plan "Physical plans" describe typed scans and filters without creating a context.
+- @ref sirius::Plan "Physical plans" describe typed scans, filters, aggregates and the stages of a
+  distributed query without creating a context.
 - @ref sirius::Error "Errors" describe failures returned by the API.
 
 The API is under active development. These pages describe the headers on the
@@ -48,6 +49,48 @@ std::expected<sirius::Plan, sirius::Error> make_plan()
   return Plan::from_root(*filtered);
 }
 ```
+
+## Describe one stage of a distributed query {#cpp_plan_instance}
+
+A host that plans a query itself, such as a StarRocks compute node, gives each worker the
+stage it runs as an instance plan. A stage runs on a @ref sirius::WorkerSet "worker set" and
+ends in an exchange sink or an output; an exchange is named by a number its two ends share.
+This is the middle stage of a `GROUP BY` on 4, 2 and 1 workers:
+
+```cpp
+#include <sirius/plan/plan.hpp>
+
+std::expected<sirius::Plan, sirius::Error> merge_stage(const sirius::Schema& partial_state)
+{
+  using namespace sirius;
+  auto leaves = WorkerSet::create("frag2", 4);
+  auto merges = WorkerSet::create("frag1", 2);
+  auto root = WorkerSet::create("frag0", 1);
+  if (!leaves || !merges || !root) return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+  // Column 0 is the key and column 1 the count each leaf sends.
+  auto states = PlanNode::exchange_source(2, partial_state, *leaves, "S1");
+  if (!states) return std::unexpected(states.error());
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto merged = states->aggregate(AggregatePhase::final, keys, measures);
+  if (!merged) return std::unexpected(merged.error());
+  auto sink = merged->exchange_sink(4, Exchange::gather(*root), "S3");
+  if (!sink) return std::unexpected(sink.error());
+  return Plan::create_instance("S2", merges->at(0), *sink);
+}
+```
+
+`describe()` of that plan prints:
+
+```text
+Stage S2 on frag1[2]
+ExchangeSink x4 gather -> S3 [frag0#0]
+└─ Aggregate final keys=[RainToday] measures=[count(*)]
+   └─ ExchangeSource x2 <- S1 senders=[frag2#0..3]
+```
+
+Construction checks each plan on its own. Where the workers of a set run, and that the two
+ends of an exchange agree, belong to preparation, which has no public call yet.
 
 ## More documentation
 

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <variant>
 #include <vector>
@@ -70,9 +71,37 @@ struct aggregate {
   std::vector<size_t> keys;
   std::vector<measure> measures;
 };
+struct exchange_sink {
+  owner<sirius_plan_node> input;
+  uint32_t exchange_id;
+  sirius_exchange_mode mode;
+  std::vector<size_t> keys;
+  owner<sirius_worker_set> targets;
+  std::string stage;  // the stage that receives
+};
+struct exchange_source {
+  uint32_t exchange_id;
+  owner<sirius_worker_set> senders;
+  std::string stage;  // the stage that sends
+};
+struct output {
+  owner<sirius_plan_node> input;
+  std::string name;
+};
+struct instance {
+  std::string stage;
+  owner<sirius_worker_set> workers;
+  size_t worker;
+};
 inline constexpr size_t max_depth = 256;
 }  // namespace sirius::c_api::plan
 
+struct sirius_worker_set {
+  std::atomic<size_t> references{1};
+  const std::string name;
+  const size_t size;
+  sirius_worker_set(std::string name, size_t size) : name(std::move(name)), size(size) {}
+};
 struct sirius_schema {
   std::atomic<size_t> references{1};
   const std::vector<sirius::c_api::plan::field> fields;
@@ -102,7 +131,10 @@ struct sirius_plan_node {
   using value_type = std::variant<sirius::c_api::plan::parquet_scan,
                                   sirius::c_api::plan::filter,
                                   sirius::c_api::plan::parquet_split_scan,
-                                  sirius::c_api::plan::aggregate>;
+                                  sirius::c_api::plan::aggregate,
+                                  sirius::c_api::plan::exchange_sink,
+                                  sirius::c_api::plan::exchange_source,
+                                  sirius::c_api::plan::output>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;
@@ -115,9 +147,12 @@ struct sirius_plan_node {
 struct sirius_plan {
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_plan_node> root;
+  const std::optional<sirius::c_api::plan::instance> instance;
   const std::string description;
-  sirius_plan(sirius::c_api::plan::owner<sirius_plan_node> root, std::string description)
-    : root(std::move(root)), description(std::move(description))
+  sirius_plan(sirius::c_api::plan::owner<sirius_plan_node> root,
+              std::optional<sirius::c_api::plan::instance> instance,
+              std::string description)
+    : root(std::move(root)), instance(std::move(instance)), description(std::move(description))
   {
   }
 };
