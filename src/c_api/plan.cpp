@@ -108,6 +108,7 @@ std::string expression_text(const sirius_expression& expression,
 const sirius_plan_node* input_of(const sirius_plan_node& node)
 {
   if (auto value = std::get_if<filter>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<aggregate>(&node.value)) { return value->input.get(); }
   return nullptr;
 }
 /// The names of @p schema's fields, or of those at @p columns, as `a, b`.
@@ -141,9 +142,22 @@ std::string node_text(const sirius_plan_node& node,
   if (auto value = std::get_if<filter>(&node.value)) {
     return "Filter(" + expression_text(*value->predicate, expressions, definitions) + ")";
   }
-  const auto& scan = std::get<parquet_split_scan>(node.value);
-  return "Scan " + absl::CHexEscape(scan.table) + " [" + column_names(*node.schema) +
-         "]  shards=explicit_splits";
+  if (auto scan = std::get_if<parquet_split_scan>(&node.value)) {
+    return "Scan " + absl::CHexEscape(scan->table) + " [" + column_names(*node.schema) +
+           "]  shards=explicit_splits";
+  }
+  const auto& value = std::get<aggregate>(node.value);
+  const auto& input = *value.input->schema;
+  std::string measures;
+  for (const auto& measure : value.measures) {
+    if (!measures.empty()) { measures += ", "; }
+    measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
+                  ? "count(*)"
+                  : "sum(" + absl::CHexEscape(input.fields[measure.column].name) + ")";
+  }
+  return std::string("Aggregate ") +
+         (value.phase == SIRIUS_AGGREGATE_PARTIAL ? "partial" : "final") + " keys=[" +
+         column_names(input, &value.keys) + "] measures=[" + measures + "]";
 }
 const char* type_name(sirius_data_type type)
 {
@@ -360,6 +374,57 @@ sirius_status sirius_plan_filter(const sirius_plan_node* input,
       acquire(input->schema.get()), filter{acquire(input), acquire(predicate)}, input->depth + 1);
   });
 }
+sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
+                                    sirius_aggregate_phase phase,
+                                    const size_t* keys,
+                                    size_t key_count,
+                                    const sirius_measure* measures,
+                                    size_t measure_count,
+                                    sirius_plan_node** out_node,
+                                    sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Aggregate input is NULL");
+    require(phase == SIRIUS_AGGREGATE_PARTIAL || phase == SIRIUS_AGGREGATE_FINAL,
+            "Unknown aggregate phase");
+    require(key_count || measure_count, "Expected at least one key or measure");
+    require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    const auto& columns = input->schema->fields;
+    aggregate value{acquire(input), phase, {}, {}};
+    std::vector<field> output;
+    std::set<std::string> names;
+    for (size_t i = 0; i < key_count; ++i) {
+      require(keys[i] < columns.size(), "Key column is out of range");
+      require(std::find(value.keys.begin(), value.keys.end(), keys[i]) == value.keys.end(),
+              "Duplicate key column");
+      value.keys.push_back(keys[i]);
+      output.push_back(columns[keys[i]]);
+      names.insert(columns[keys[i]].name);
+    }
+    for (size_t i = 0; i < measure_count; ++i) {
+      const auto& measure = measures[i];
+      require(
+        measure.function == SIRIUS_AGGREGATE_COUNT_STAR || measure.function == SIRIUS_AGGREGATE_SUM,
+        "Unknown aggregate function");
+      // Only a partial count reads no column: every other measure adds up an Int64 one.
+      bool counts_rows =
+        measure.function == SIRIUS_AGGREGATE_COUNT_STAR && phase == SIRIUS_AGGREGATE_PARTIAL;
+      if (!counts_rows) {
+        require(measure.column < columns.size(), "Measure column is out of range");
+        require(columns[measure.column].type == SIRIUS_TYPE_INT64, "Measure column is not Int64");
+      }
+      auto name = bytes(measure.name, measure.name_size);
+      require(is_valid_utf8(name), "Measure name is not UTF-8");
+      require(names.insert(name).second, "Duplicate output column name");
+      value.measures.push_back({measure.function, counts_rows ? 0 : measure.column});
+      output.push_back(
+        {std::move(name), SIRIUS_TYPE_INT64, measure.function == SIRIUS_AGGREGATE_SUM});
+    }
+    owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
+  });
+}
 sirius_data_type sirius_expression_type(const sirius_expression* value) noexcept
 {
   return value ? value->type : 0;
@@ -371,8 +436,10 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 3> kinds{
-    SIRIUS_NODE_PARQUET_SCAN, SIRIUS_NODE_FILTER, SIRIUS_NODE_PARQUET_SPLIT_SCAN};
+  constexpr std::array<sirius_plan_node_kind, 4> kinds{SIRIUS_NODE_PARQUET_SCAN,
+                                                       SIRIUS_NODE_FILTER,
+                                                       SIRIUS_NODE_PARQUET_SPLIT_SCAN,
+                                                       SIRIUS_NODE_AGGREGATE};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
