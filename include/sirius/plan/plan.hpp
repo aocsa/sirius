@@ -6,6 +6,7 @@
 #include <sirius-c/plan/plan.h>
 #include <sirius/schema.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -33,7 +34,36 @@ enum class Comparison : sirius_comparison {
 enum class PlanNodeKind : sirius_plan_node_kind {
   parquet_scan       = SIRIUS_NODE_PARQUET_SCAN,
   filter             = SIRIUS_NODE_FILTER,
-  parquet_split_scan = SIRIUS_NODE_PARQUET_SPLIT_SCAN
+  parquet_split_scan = SIRIUS_NODE_PARQUET_SPLIT_SCAN,
+  aggregate          = SIRIUS_NODE_AGGREGATE
+};
+/// Aggregate function of a Measure. Values may be copied between threads.
+/// @code{.cpp}
+/// auto function = sirius::AggregateFunction::count_star;
+/// @endcode
+enum class AggregateFunction : sirius_aggregate_function {
+  count_star = SIRIUS_AGGREGATE_COUNT_STAR,
+  sum        = SIRIUS_AGGREGATE_SUM
+};
+/// The half of a two-phase aggregation that PlanNode::aggregate() computes: partial states per
+/// worker, or the final merge of every worker's states.
+/// @code{.cpp}
+/// auto phase = sirius::AggregatePhase::partial;
+/// @endcode
+enum class AggregatePhase : sirius_aggregate_phase {
+  partial = SIRIUS_AGGREGATE_PARTIAL,
+  final   = SIRIUS_AGGREGATE_FINAL
+};
+/// One aggregate output column. In the partial phase, count_star ignores the column and sum
+/// adds the Int64 input column. In the final phase, the column is the Int64 input column that
+/// holds the measure's partial state. The output column is Int64 in both phases.
+/// @code{.cpp}
+/// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
+/// @endcode
+struct Measure {
+  AggregateFunction function{AggregateFunction::count_star};  ///< What to compute.
+  std::size_t column{};                                       ///< Zero-based input column.
+  std::string name;                                           ///< Output column name.
 };
 /// One split of a scan: the byte range [offset, offset + length) of a local Parquet file.
 /// A split owns the row groups that start inside its range.
@@ -279,6 +309,49 @@ class PlanNode {
     return PlanNode(result);
   }
 
+  /// Compute one phase of a grouped aggregation over this node. The output is the key
+  /// columns in the given order followed by one Int64 column per measure, so a partial
+  /// aggregate's output is the state a final aggregate reads. A key or measure column out
+  /// of range, a repeated key, a measure column that is not Int64, a repeated output name,
+  /// or neither a key nor a measure returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// std::size_t keys[] = {0};
+  /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
+  /// auto partial = scan->aggregate(sirius::AggregatePhase::partial, keys, measures);
+  /// if (!partial) return std::unexpected(partial.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> aggregate(
+    AggregatePhase phase,
+    std::span<const std::size_t> keys,
+    std::span<const Measure> measures) const noexcept
+  {
+    try {
+      std::vector<sirius_measure> descriptors;
+      descriptors.reserve(measures.size());
+      for (const auto& measure : measures)
+        descriptors.push_back({static_cast<sirius_aggregate_function>(measure.function),
+                               measure.column,
+                               measure.name.data(),
+                               measure.name.size()});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_aggregate(handle_,
+                                                static_cast<sirius_aggregate_phase>(phase),
+                                                keys.data(),
+                                                keys.size(),
+                                                descriptors.data(),
+                                                descriptors.size(),
+                                                &result,
+                                                &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
   /// Return the operator kind.
   /// @code{.cpp}
   /// auto kind = scan->kind();
@@ -298,6 +371,7 @@ class PlanNode {
     return Schema(borrowed);
   }
   /// Share ownership of the input node, or return an empty optional for a scan.
+  /// A filter and an aggregate have one.
   /// @code{.cpp}
   /// auto input = filtered->input();
   /// @endcode

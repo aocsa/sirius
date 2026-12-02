@@ -73,3 +73,31 @@ TEST_CASE("A C++ split scan reads named string columns from byte ranges", "[cpp_
   CHECK(refused.error().code == ErrorCode::invalid_argument);
   CHECK_FALSE(PlanNode::scan_parquet_splits("FILES", {}, schema).has_value());
 }
+
+TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]       = {{"RainToday", DataType::string, true}};
+  auto schema          = Schema::create(fields).value();
+  ScanSplit splits[]   = {{"part-0.parquet", 0, 100}};
+  auto scan            = PlanNode::scan_parquet_splits("FILES", splits, schema).value();
+  std::size_t keys[]   = {0};
+  Measure count[]      = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto partial         = scan.aggregate(AggregatePhase::partial, keys, count).value();
+  Measure merged[]     = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto final_aggregate = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  CHECK(final_aggregate.kind() == PlanNodeKind::aggregate);
+  CHECK(final_aggregate.input().value().kind() == PlanNodeKind::aggregate);
+  CHECK(final_aggregate.schema().size() == 2);
+  CHECK(final_aggregate.schema().field(1).value().type == DataType::int64);
+  CHECK(Plan::from_root(final_aggregate).value().describe().value() ==
+        "Aggregate final keys=[RainToday] measures=[count(*)]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*)]\n"
+        "   └─ Scan FILES [RainToday]  shards=explicit_splits\n");
+
+  // The key column holds strings, so it is not a state a final count can merge.
+  Measure wrong[] = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto refused    = partial.aggregate(AggregatePhase::final, keys, wrong);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+}

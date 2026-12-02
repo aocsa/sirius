@@ -21,7 +21,8 @@ extern "C" {
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
  * The initial subset supports one local Parquet scan, of a file or of a list of byte-range
- * splits, followed by filters. Each node retains its input. Nodes are never fused or reordered.
+ * splits, followed by filters and aggregates. Each node retains its input. Nodes are never fused
+ * or reordered.
  * Operator-specific properties and additional operators can be introduced separately. Node chains
  * and expression trees are limited to 256 levels to bound traversal and destruction stack use.
  *
@@ -42,7 +43,12 @@ typedef struct sirius_expression sirius_expression;
 typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
-enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2, SIRIUS_NODE_PARQUET_SPLIT_SCAN = 3 };
+enum {
+  SIRIUS_NODE_PARQUET_SCAN       = 1,
+  SIRIUS_NODE_FILTER             = 2,
+  SIRIUS_NODE_PARQUET_SPLIT_SCAN = 3,
+  SIRIUS_NODE_AGGREGATE          = 4
+};
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
 enum {
@@ -158,6 +164,49 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width aggregate function selector. */
+typedef uint32_t sirius_aggregate_function;
+enum { SIRIUS_AGGREGATE_COUNT_STAR = 1, SIRIUS_AGGREGATE_SUM = 2 };
+/** Fixed-width selector of the half of a two-phase aggregation a node computes. */
+typedef uint32_t sirius_aggregate_phase;
+enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2 };
+/** Borrowed description of one aggregate output column. name follows the rules of a field
+ * name; factories copy it.
+ *
+ * In the partial phase, COUNT_STAR counts the rows of a group and ignores column, and SUM adds
+ * the Int64 input column at column. In the final phase, column is the Int64 input column that
+ * holds the measure's partial state, and the states of a group are merged. In both phases the
+ * output column is Int64; COUNT_STAR is not nullable and SUM is.
+ */
+typedef struct sirius_measure {
+  sirius_aggregate_function function;
+  size_t column;
+  const char* name;
+  size_t name_size;
+} sirius_measure;
+/** Create one phase of a grouped aggregation. keys are distinct zero-based input column
+ * positions. The output schema is the key columns in the given order, as the input declares
+ * them, followed by one column per measure, so the output of a partial aggregate is the state
+ * a final aggregate reads. A partial aggregate may run once per worker; a final aggregate
+ * needs every state of a group in its input. At least one key or measure is required, and
+ * output names must be unique. input and out_node must not be NULL; keys may be NULL when
+ * key_count is zero, and measures when measure_count is zero.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+ * sirius_plan_node *partial = NULL;
+ * sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_PARTIAL, &key, 1,
+ * &count, 1, &partial, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
+                                                  sirius_aggregate_phase phase,
+                                                  const size_t* keys,
+                                                  size_t key_count,
+                                                  const sirius_measure* measures,
+                                                  size_t measure_count,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
@@ -179,7 +228,7 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
+/** Borrow the input of a filter or aggregate; NULL for a scan or NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);

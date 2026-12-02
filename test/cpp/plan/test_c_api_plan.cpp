@@ -522,3 +522,82 @@ TEST_CASE("C split scans check their splits and print the scan line", "[public_p
   CHECK(sirius_plan_scan_parquet_splits("", 0, splits, 3, strings.get(), &unnamed, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
 }
+
+TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1},
+                                 {"MinTemp", 7, SIRIUS_TYPE_INT64, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle weather(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* raw_scan    = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            "FILES", 5, &split, 1, weather.get(), &raw_scan, nullptr) == SIRIUS_SUCCESS);
+  node_handle leaf(raw_scan, sirius_plan_node_release);
+  auto aggregate = [](const sirius_plan_node* input,
+                      sirius_aggregate_phase phase,
+                      std::vector<size_t> keys,
+                      std::vector<sirius_measure> measures) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_aggregate(
+      input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  const sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 99, "cnt", 3};
+  const sirius_measure total = {SIRIUS_AGGREGATE_SUM, 1, "total", 5};
+
+  auto [status, partial] = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {count, total});
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(partial.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(partial.get()) == leaf.get());
+  // The state a final aggregate reads: the key as declared, then one Int64 per measure.
+  auto* state = sirius_plan_node_schema(partial.get());
+  REQUIRE(sirius_schema_field_count(state) == 3);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(state, 0, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "RainToday");
+  CHECK(observed.type == SIRIUS_TYPE_STRING);
+  CHECK(observed.nullable == 1);
+  REQUIRE(sirius_schema_field(state, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "cnt");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  CHECK(observed.nullable == 0);
+  REQUIRE(sirius_schema_field(state, 2, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(observed.nullable == 1);
+
+  const sirius_measure merged_count = {SIRIUS_AGGREGATE_COUNT_STAR, 1, "cnt", 3};
+  const sirius_measure merged_total = {SIRIUS_AGGREGATE_SUM, 2, "total", 5};
+  auto [final_status, final] =
+    aggregate(partial.get(), SIRIUS_AGGREGATE_FINAL, {0}, {merged_count, merged_total});
+  REQUIRE(final_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
+        "Aggregate final keys=[RainToday] measures=[count(*), sum(total)]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*), sum(MinTemp)]\n"
+        "   └─ Scan FILES [RainToday, MinTemp]  shards=explicit_splits\n");
+
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {count}).first == SIRIUS_SUCCESS);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {1, 0}, {}).first == SIRIUS_SUCCESS);
+  CHECK(aggregate(nullptr, SIRIUS_AGGREGATE_PARTIAL, {0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), 0, {0}, {count}).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {}).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {2}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0, 0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  // A sum over the string column, a final count without an Int64 state, a repeated name, and
+  // a measure named like a key.
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}})
+          .first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(partial.get(), SIRIUS_AGGREGATE_FINAL, {0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {count, count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(
+    aggregate(
+      leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {{SIRIUS_AGGREGATE_COUNT_STAR, 0, "RainToday", 9}})
+      .first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {{7, 0, "x", 1}}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+}
