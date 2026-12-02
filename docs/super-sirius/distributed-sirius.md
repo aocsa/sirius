@@ -430,6 +430,7 @@ which every rank reads from the same shared storage, so 4 GPUs are no faster tha
 | `[pipeline][finalize_listener]` | The callbacks run when an operator's pipeline ends |
 | `[exchange][nixl]` | Two ranks in one process over NIXL |
 | `[nixl_multiprocess]` (hidden) | One rank per process and GPU: `pixi run scripts/distributed_test_nixl.sh 4` |
+| `[weather_stages_nixl]` (hidden) | A host's recorded fragments, one rank per process and GPU: `TEST='[weather_stages_nixl]' pixi run scripts/distributed_test_nixl.sh 4` |
 | `[dynamic_filter][probe]` | Merging two Blooms of one capacity |
 
 ## Files
