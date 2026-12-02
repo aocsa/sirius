@@ -67,11 +67,15 @@ cudf::data_type derive_key_cast_type(const sirius::logical_type& t)
     case sirius::type_id::VARCHAR:
     case sirius::type_id::DATE:
     case sirius::type_id::TIMESTAMP: return cudf::data_type{cudf::type_id::EMPTY};
+    case sirius::type_id::DOUBLE: return cudf::data_type{cudf::type_id::EMPTY};
+    // As FLOAT64, so a key that is DOUBLE in one fragment and FLOAT or DECIMAL in another hashes
+    // alike.
+    case sirius::type_id::FLOAT:
     case sirius::type_id::DECIMAL: return cudf::data_type{cudf::type_id::FLOAT64};
     default:
       throw sirius::invalid_input_exception(
         "streaming_fragment: unsupported partition key type — only integer, boolean, varchar, "
-        "decimal, date and timestamp columns may be used as hash partition keys");
+        "decimal, float, double, date and timestamp columns may be used as hash partition keys");
   }
 }
 

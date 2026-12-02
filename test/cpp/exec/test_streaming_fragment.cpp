@@ -1294,11 +1294,12 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 // ============================================================================
-// FRAG-9c: DATE and TIMESTAMP keys hash-partition, and senders agree on each key's destination
+// FRAG-9c: DATE, TIMESTAMP and floating-point keys hash-partition, and senders agree on each
+// key's destination
 // ============================================================================
 
 TEST_CASE_METHOD(fragment_fixture,
-                 "FRAG-9c: DATE and TIMESTAMP keys route each key to the same destination",
+                 "FRAG-9c: DATE, TIMESTAMP and floating-point keys route each key to the same destination",
                  "[integration][streaming_fragment]")
 {
   // TPC-H q18's partial fragment hash-partitions on o_orderdate. Each temporal key keeps its
@@ -1314,7 +1315,10 @@ TEST_CASE_METHOD(fragment_fixture,
     temporal_case{"TIMESTAMP",
                   "TIMESTAMP '1995-01-01 00:00:%02d'",
                   sirius::type_id::TIMESTAMP,
-                  cudf::type_id::INT64});
+                  cudf::type_id::INT64},
+    // TPC-H data with DOUBLE money columns: q10 and q18 group by one, q02 joins on one.
+    temporal_case{"DOUBLE", "%d.5::DOUBLE", sirius::type_id::DOUBLE, cudf::type_id::INT64},
+    temporal_case{"FLOAT", "%d.5::FLOAT", sirius::type_id::FLOAT, cudf::type_id::INT32});
   INFO(kase.name);
 
   auto values = [&](bool reversed) {
@@ -1395,6 +1399,51 @@ TEST_CASE_METHOD(fragment_fixture,
   streaming_fragment fragment(*con->context, std::move(spec));
   REQUIRE_THROWS_WITH(fragment.build(), ContainsSubstring("unsupported partition key type"));
   con->Rollback();
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-9f: equal keys of DOUBLE, FLOAT and DECIMAL type route to the same destination",
+                 "[integration][streaming_fragment]")
+{
+  // 0.0 and -0.0 are equal keys too.
+  con->BeginTransaction();
+  try {
+    auto rows_per_destination = [&](const char* keys) {
+      fragment_spec spec;
+      spec.plan_source  = sirius::test::sql_plan_source(keys);
+      spec.outputs      = {0, 1};
+      spec.partitioning = sirius::op::partition_spec{{0}};
+      streaming_fragment sender(*con->context, std::move(spec));
+      sender.build();
+      sender.run();
+      std::vector<cudf::size_type> rows;
+      for (stream_id_t destination : {0, 1}) {
+        cudf::size_type count = 0;
+        while (auto batch = sender.pull(destination)) {
+          count += sirius::get_cudf_table_view(**batch).num_rows();
+        }
+        rows.push_back(count);
+      }
+      return rows;
+    };
+    auto const series = [](const char* type, const char* zero) {
+      std::string query = "SELECT k::" + std::string(type) + " AS k FROM (VALUES (" + zero + ")";
+      for (int i = 1; i < 20; ++i) {
+        query += ", (" + std::to_string(i) + ".25e0)";
+      }
+      return query + ") t(k)";
+    };
+    auto const doubles = rows_per_destination(series("DOUBLE", "0e0").c_str());
+    REQUIRE(doubles[0] > 0);
+    REQUIRE(doubles[1] > 0);
+    REQUIRE(rows_per_destination(series("DOUBLE", "-0e0").c_str()) == doubles);
+    REQUIRE(rows_per_destination(series("FLOAT", "0e0").c_str()) == doubles);
+    REQUIRE(rows_per_destination(series("DECIMAL(10,2)", "0e0").c_str()) == doubles);
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
+  }
 }
 
 // ============================================================================
