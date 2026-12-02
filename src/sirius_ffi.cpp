@@ -993,6 +993,10 @@ std::unique_ptr<Context> make_context_with_exchange(const std::string& config_pa
                                     : sirius::parsed_sirius_config::from_file(config_path);
   auto impl   = std::make_unique<Context::Impl>();
   impl->bring_up(config);
+  // The host chose each fragment's join order. An exchange input has no row estimate, so the
+  // optimizer's own order joins such inputs with each other before the scan they filter.
+  duckdb::DBConfig::GetConfig(*impl->db->instance)
+    .options.disabled_optimizers.insert(duckdb::OptimizerType::JOIN_ORDER);
   // Assigned, not SET: the embedded database loads no Sirius extension, so it has none of the
   // sirius_exchange_* settings.
   auto options                  = duckdb::session_operator_params(*impl->conn->context);
