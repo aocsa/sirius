@@ -213,6 +213,8 @@ struct rewriter {
   cucascade::memory::memory_space* gpu;
   std::uint64_t query;
   exec::query_lifecycle_registry* lifecycle;
+  /// What a range-exchanged sort left at all input sees before its boundaries; 0 changes nothing.
+  std::uint64_t sort_sample_bytes;
   std::uint32_t next_stream{1};
   /// The plan's shape, compared across workers.
   std::string shape;
@@ -762,12 +764,13 @@ struct rewriter {
       }
 
       case T::MERGE_SORT: {
-        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY → input: rows range-exchanged
-        // after the sample, on boundaries every worker's sample agrees on.
+        // MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY → input: rows
+        // range-exchanged after the sample, on boundaries every worker's sample agrees on.
         auto& partition = expect(*node.children[0], T::SORT_PARTITION);
         auto& sample =
           expect(*partition.children[0], T::SORT_SAMPLE).Cast<op::sirius_physical_sort_sample>();
-        auto& order = expect(*sample.children[0], T::ORDER_BY);
+        auto& key_sample = expect(*sample.children[0], T::SORT_KEY_SAMPLE);
+        auto& order      = expect(*key_sample.children[0], T::ORDER_BY);
         if (visit(order.children[0]) == placement::worker0) { return done(placement::worker0); }
         exchange_spec spec;
         spec.routing = exchange_spec::mode::range;
@@ -784,7 +787,7 @@ struct rewriter {
         // Its own statement: the exchange takes its stream id before the all-gather takes one.
         auto& sink = insert(partition.children[0], std::move(spec), false);
         // The sample, now below the sink, takes its boundaries from every worker's sample.
-        install_sort_boundaries(sample, sink, service, stream(), *gpu);
+        install_sort_boundaries(sample, sink, service, stream(), *gpu, sort_sample_bytes);
         return done(placement::ranged);
       }
 
@@ -854,12 +857,14 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
+                     std::uint64_t sort_sample_bytes,
                      parquet_footer_reader footers,
                      deferred_scan_policy deferred)
 {
   rewriter r{service, &gpu, query, &lifecycle};
-  r.footers  = std::move(footers);
-  r.deferred = std::move(deferred);
+  r.sort_sample_bytes = sort_sample_bytes;
+  r.footers           = std::move(footers);
+  r.deferred          = std::move(deferred);
   try {
     auto const where = r.visit(plan);
     if (where != placement::worker0) {
@@ -1027,14 +1032,17 @@ void install_sort_boundaries(op::sirius_physical_sort_sample& sample,
                              op::sirius_physical_exchange_sink& sink,
                              std::shared_ptr<exchange::exchange_service> service,
                              exchange::stream_id stream,
-                             cucascade::memory::memory_space& gpu)
+                             cucascade::memory::memory_space& gpu,
+                             std::uint64_t sort_sample_bytes)
 {
-  sample.set_cross_worker_boundaries(std::make_shared<op::sample_all_gather_boundaries>(
-    std::move(service),
-    stream,
-    gpu,
-    sink.spec().column_order,
-    sink.spec().null_precedence,
-    [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }));
+  sample.set_cross_worker_boundaries(
+    std::make_shared<op::sample_all_gather_boundaries>(
+      std::move(service),
+      stream,
+      gpu,
+      sink.spec().column_order,
+      sink.spec().null_precedence,
+      [&sink](auto boundaries) { sink.set_range_boundaries(std::move(boundaries)); }),
+    sort_sample_bytes);
 }
 }  // namespace sirius::planner

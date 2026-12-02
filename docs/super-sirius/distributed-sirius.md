@@ -49,7 +49,7 @@ flowchart BT
     OP --> J
     LB -. "Bloom, ORed across workers" .-> OS
     J --> GX["EXCHANGE hash(l_shipmode)"]
-    GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY"]
+    GX --> M["PARTITION → MERGE_GROUP_BY → ORDER_BY → SORT_KEY_SAMPLE"]
     M --> SS["SORT_SAMPLE<br/>(samples gathered: same boundaries everywhere)"]
     SS --> RX["EXCHANGE range"]
     RX --> SP["SORT_PARTITION → MERGE_SORT"]
@@ -274,7 +274,10 @@ for has sent everything. It is used three ways:
 - **`SORT_SAMPLE` in distributed mode.** Each worker shares up to 1024 evenly spaced rows of its
   sorted sample, and every worker merges them all in worker order. From the same global sample each
   worker derives the same world − 1 range boundaries for the exchange after it, and its own
-  `SORT_PARTITION` boundaries from inside its range. A worker with no input still runs its boundary
+  `SORT_PARTITION` boundaries from inside its range. A worker's say is scaled by how much of
+  `sort_sample_bytes` its sample reached, so a range-exchanged sort left at the default (0, all
+  input) takes one scan batch instead; a sort that stays on worker 0 has no exchange and still
+  waits for all its input. A worker with no input still runs its boundary
   task (`runs_without_input()`), since the others wait for it. `distribute_plan()` sets a
   `sample_all_gather_boundaries` on the plan's `SORT_SAMPLE` (`set_cross_worker_boundaries()`),
   which the operator asks for its boundaries instead of cutting its own sample. It cannot be set
@@ -304,7 +307,7 @@ single-process plan already partitions:
 | the same, with `COUNT(DISTINCT)` | `hash` on the group keys, below `HASH_GROUP_BY`: partial distinct sets are LIST columns, which the wire does not carry |
 | `MERGE_AGGREGATE → UNGROUPED_AGGREGATE` | `gather` to worker 0, between them |
 | `MERGE_TOP_N → TOP_N` | `gather` to worker 0, between them; a row outside its worker's top N is outside the overall top N |
-| `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
+| `MERGE_SORT → SORT_PARTITION → SORT_SAMPLE → SORT_KEY_SAMPLE → ORDER_BY` | `range` between `SORT_PARTITION` and a distributed `SORT_SAMPLE` |
 | the result | `gather` to worker 0, ordered after a distributed sort |
 
 `GPU_SCAN`, `FILTER`, `PROJECTION` and `DYNAMIC_FILTER` keep their input's placement. A `CTE`
