@@ -382,7 +382,7 @@ TEST_CASE("an exchange sink sends a partial aggregate's output while its produce
 {
   using sirius::op::MemoryBarrierType;
   using sirius::op::SiriusPhysicalOperatorType;
-  ranks c(1);
+  workers c(1);
   sirius_physical_exchange_sink sink(
     key_value_types(), 0, c.all[0].service, 7, exchange_spec{.routing = mode::broadcast});
   sirius::op::test_physical_operator partial{
