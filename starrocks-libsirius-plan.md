@@ -371,7 +371,7 @@ Decisions on the plan page (`starrocks-libsirius-plan.html`):
 | 10, 11 | Done (`ed2360894`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
 | 12 | Done (`7a43a0605`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
 | 13 | Done. In exchange mode a CN logs each fragment instance it accepts as a stage (`stage_plan::describe_instance`), and a CN started with `SIRIUS_CN_DUMP_FRAGMENTS` also writes each instance in thrift binary. The translator's `stage_view` example joins what all CNs wrote into the plan of stages and fails if two ends of an exchange disagree. `weather-4cn-run.sh` compares the joined stages of its run with the recorded fixtures' stages, bindings left out; `tpch-4cn-run.sh` joins each query's instances and fails the query if they do not join | 13 stage-plan tests; a CN test of the binary dump; the weather run's stages equal the recorded ones; the 22 TPC-H queries each join into one plan at SF1 and SF10 |
-| 14 | Started. What each of the three rewrites does in d-sirius, what exchange mode does instead and the smallest change for each are under "Step 14: plan rewrites across fragments". One case was built and left out: with a fragment's stream input counted as an opaque build, the engine arms its own dynamic filter for a join whose build arrives from another fragment. It is correct and changes no time measured here | With the change, 197 more joins wired a filter in the 22 queries at SF10 and all 22 still returned DuckDB's result; the full C++ suite passed; the benchmark's queries at SF100 took 59.9 s without it and 59.2 s with it |
+| 14 | Partly done. What each of the three rewrites does in d-sirius, what exchange mode does instead and the smallest change for each are under "Step 14: plan rewrites across fragments". One runtime-filter case is in: a fragment's stream input counts as an opaque build, so the engine arms its own dynamic filter for a join whose build arrives from another fragment (`build_filter_evidence.cpp`). The aggregate split, filters that reach the scan of another fragment and sort boundaries are not built | On TPC-H SF10000 on a GB200 node, hinted Q8 goes from 160 s to 20 s, Q5 from 119 s to 19 s and Q9 from 257 s to 27 s; the 22 queries at SF100 and SF10000 return the expected rows; the C++ suite passes except one NIXL connect test that timed out in 3 runs on a shared host and passed in 2 earlier runs, one of them with this change |
 
 `pixi run make test` on this state: all 8 shards and the `context`, `cuda_fault`, `fault_mgpu`,
 `multi_gpu`, `late_mat` and `late_mat_fused` steps pass. An earlier run on the same exchange
@@ -455,23 +455,28 @@ What d-sirius plans across its ranks, and what a query gets in exchange mode ins
 | Runtime filters | Each rank's Bloom for a hash-exchanged join is ORed across all ranks before the probe side is sent (`bloom_all_gather_merge`) | None across fragments: the FE's runtime filters are off, and the engine's own filter discovery stops at an exchange operator. The CN's ring path has them (`runtime_filters.rs`), with exact keys or bounds sent from the build's fragment to the scans of other fragments | A filter built where the build side ends has to reach the scan of another fragment on other ranks. The engine has no call for that. Either the CN's share protocol moves into exchange mode, or `all_gather` takes a member list and the merged filter gets a way to a scan outside its plan. The larger of the three |
 | Sort boundaries | Samples are gathered from all ranks, rows are range-partitioned and the final gather keeps rank order | Every sender sorts, and the root sorts all rows again (`translate_exchange` wraps the stream read in a sort). There is no range routing and no ordered source through the edge calls | An `ordered` flag on an exchange input and a merge at the root, about 4 files. A range-partitioned sort also needs sampling over a member list, which the FE does not plan |
 
-**The case that was built and left out.** A join whose build side is a fragment's stream input
-got no dynamic filter, because the planner asks for evidence that the build is selective and a
-stream read gives none. With one more case in `build_relation_is_opaque` (a `sirius_stream_source`
-scan counts as a `CTE_REF` does), 197 more joins wired a filter in the 22 queries at SF10, the
-filters were published, and every result still matched. A filter built from the rows that
-reached a rank is valid for that rank's join whether those rows are the whole build or a hash
-share of it, because the filtered scan feeds only that join.
+**The case that is built.** A join whose build side is a fragment's stream input got no dynamic
+filter, because the planner asks for evidence that the build is selective and a stream read
+gives none. With one more case in `build_relation_is_opaque` (a `sirius_stream_source` scan
+counts as a `CTE_REF` does), the engine wires its filter into the probe scan of such a join. A
+filter built from the rows that reached a rank is valid for that rank's join whether those rows
+are the whole build or a hash share of it, because the filtered scan feeds only that join.
 
-It made no difference in time: the benchmark's 22 queries at SF100 (below) took 59.9 s without
-it and 59.2 s with it, within the spread of single queries. The filters apply after the costly
-part: most targets were a filter operator above an exchange source, so the rows had already
-crossed the exchange, and the rest were filter operators after a scan in its pipeline (whether
-those also prune inside the scan was not checked). On this host
-the scans are limited by the local disk, so a saving in GPU work would not show either. The
-change is 5 lines and is not in the branch. What the ring path gained from filters (`orders`
-rows sent for q12 at SF1000 fell from 1.5 billion to 29 million) came from filters that reach
-the scans of other fragments, which is the second row of the table.
+It was measured twice, with opposite results:
+
+- On the x86 host at SF100 it changed nothing (59.9 s without, 59.2 s with, for the 22
+  queries). The scans there are limited by the local disk, and it was first left out.
+- On a GB200 node at SF10000 it decides Q5, Q8 and Q9. Without it the stage that scans
+  `lineitem` and probes a broadcast build takes 100 to 250 s whatever happens after it: the
+  engine log of one CN shows 3,313 requests to move GPU memory to host during Q8 and `Not
+  wiring dynamic filter(s): build side carries no ... evidence` for its joins, so all 60 billion
+  `lineitem` rows are carried to the join. With it, hinted Q8 takes 20 s instead of 160 s, Q5
+  19 s instead of 119 s and Q9 27 s instead of 257 s.
+
+A form of Q5, Q8 and Q9 with no large shuffle at all (every reduced side broadcast) took the
+same time as the shuffled form, both without the filter (114 s, 182 s, timeout) and with it
+(16 s, 23 s, 27 s). So for these queries the shuffle was never the cost, and a filter that
+reaches the scan of another fragment (the second row of the table) is not what they lacked.
 
 ### The d-sirius SF10000 benchmark through exchange mode (2026-12-02)
 
@@ -594,10 +599,51 @@ rows). Slurm jobs 28768 and 28827.
 - For Q2, Q10, Q15, Q17, Q18 and Q21 the cause was the FE's plan: written so that the selective
   side is applied first, they run in 1.2 to 5 times the reference's time.
 - For Q5, Q8 and Q9 it is not the join order alone. With hints Q5 and Q9 complete, 9 and 13
-  times slower than the reference, and Q8 is no faster than with the FE's own plan. Each of
-  them still shuffles billions of `lineitem` and `orders` rows, which d-sirius cuts with a
-  Bloom filter merged across ranks; whether that is the whole difference was not measured.
+  times slower than the reference, and Q8 is no faster than with the FE's own plan. The cause
+  was found afterwards and is not the shuffle: see "With the dynamic filter" below.
 - In job 28768 a CN died during Q9 and Q17. The step that prepares the expected answers had
   failed there, so the check ran DuckDB over SF10000 on the node beside the CNs, and the CNs
   were killed (`Killed`, most likely the kernel's out-of-memory killer). With that step fixed,
   job 28827 ran Q9, Q17 and Q18 again with no CN lost; their times above are from it.
+
+**With the dynamic filter (final).** Slurm job 28880 on `presto-gb200-gcn-01`, on the commit
+that arms the engine's filter for a build that arrives from another fragment: the 22 queries
+with the FE's own plans, then the 9 hinted or rewritten forms, each twice. The 22 queries also
+ran once at SF100 on the node against DuckDB first: 21 passed, and Q5 with the FE's own plan
+failed as before.
+
+| Query | FE's own plan run 1 (s) | run 2 (s) | Hinted or rewritten run 1 (s) | run 2 (s) | Form | d-sirius faster run (s) | Best here (s) | Ratio |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| 1 | 17.7 | 13.2 |  |  |  | 11.7 | 13.2 | 1.1 |
+| 2 | out of memory | out of memory | 8.1 | 3.7 | rewritten | 1.2 | 3.7 | 3.1 |
+| 3 | 18.9 | 16.6 |  |  |  | 12.5 | 16.6 | 1.3 |
+| 4 | 9.1 | 7.8 |  |  |  | 5.3 | 7.8 | 1.5 |
+| 5 | out of memory | out of memory | 20.7 | 19.3 | join hints | 13.8 | 19.3 | 1.4 |
+| 6 | 22.2 | 10.6 |  |  |  | 10.4 | 10.6 | 1.0 |
+| 7 | 20.5 | 21.8 |  |  |  | 15.4 | 20.5 | 1.3 |
+| 8 | 152.0 | 156.5 | 22.1 | 20.2 | join hints | 18.1 | 20.2 | 1.1 |
+| 9 | timeout | timeout | 26.5 | 27.7 | join hints | 20.1 | 26.5 | 1.3 |
+| 10 | 18.6 | 17.6 | 14.3 | 14.6 | rewritten | 14.3 | 14.3 | 1.0 |
+| 11 | 22.5 | 22.3 |  |  |  | 3.9 | 22.3 | 5.8 |
+| 12 | 9.8 | 9.4 |  |  |  | 8.3 | 9.4 | 1.1 |
+| 13 | 9.8 | 9.0 |  |  |  | 7.1 | 9.0 | 1.3 |
+| 14 | 15.0 | 14.7 |  |  |  | 13.1 | 14.7 | 1.1 |
+| 15 | 0 rows | 0 rows | 16.4 | 13.9 | rewritten | 12.6 | 13.9 | 1.1 |
+| 16 | 2.8 | 2.9 |  |  |  | 1.2 | 2.8 | 2.3 |
+| 17 | 225.3 | 212.9 | 19.9 | 18.6 | rewritten | 11.5 | 18.6 | 1.6 |
+| 18 | 101.7 | 100.0 | 14.7 | 14.3 | rewritten | 7.0 | 14.3 | 2.1 |
+| 19 | 15.4 | 15.0 |  |  |  | 17.5 | 15.0 | 0.9 |
+| 20 | 15.3 | 15.2 |  |  |  | 12.6 | 15.2 | 1.2 |
+| 21 | timeout | timeout | 21.4 | 21.3 | rewritten | 16.7 | 21.3 | 1.3 |
+| 22 | 35.4 | 3.9 |  |  |  | 2.7 | 3.9 | 1.5 |
+
+- Taking for each query the faster of its forms, the 22 queries sum to 313.1 s against the
+  reference's 237.1 s, 1.32 times.
+- With the FE's own plans alone, 17 of 22 queries return the reference's rows (Q3 and Q18 up
+  to tied rows). Q2 and Q5 end with the hash-join error, Q9 and Q21 reach the timeout and Q15
+  returns no row; the hinted or rewritten forms of all five pass.
+- What is left above 1.5 times: Q11 (its time includes 9.4 million result rows fetched by the
+  MySQL client), Q2, Q16 and Q18.
+- Q5's error with the FE's own plan is not about memory: it also happens at SF100, in a
+  broadcast join with two equality conditions, and goes away when the second condition is
+  kept out of the join. It was not analysed further.
