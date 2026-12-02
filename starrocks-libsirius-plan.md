@@ -497,7 +497,7 @@ What differs from the reference:
 - Answers are compared as the TPC-H script does: rows paired on their non-fractional cells,
   numbers within 0.5%.
 
-It has not run at SF10000. On this host (x86_64, 4 GPUs of 98 GB):
+It could not run on the host of this work (x86_64, 4 GPUs of 98 GB):
 
 - Reads from `/scratch` stall. During a run at SF100 the CNs' io_uring workers sat in the kernel
   for minutes, with 0% GPU use, and the CNs could not exit until the reads returned. Direct and
@@ -505,8 +505,7 @@ It has not run at SF10000. On this host (x86_64, 4 GPUs of 98 GB):
   with no other reader of mine.
 - SF10000 is about 3 TB, and local disk has under 600 GB free.
 
-A comparable run needs a GB200 node: an allocation there and an aarch64 build of this branch,
-the CN and its tools.
+So it ran on a GB200 node under Slurm; the results are at the end of this section.
 
 **SF100 on local disk.** As a check of the harness, the 22 queries ran on TPC-H SF100 generated
 with tpchgen-rs (DECIMAL money columns), each twice, against DuckDB's answers:
@@ -517,3 +516,54 @@ with tpchgen-rs (DECIMAL money columns), each twice, against DuckDB's answers:
   repo has hinted forms of Q5, Q8 and Q9 for this reason (`tests/tpch-hinted`).
 - The times are those of the local disk, not of the engine: it reads 1.6 GB/s, with one reader
   or six, and Q6 took 2.06 s in both of its runs.
+
+**SF10000 on a GB200 node.** Slurm jobs 28697 (all 22 queries) and 28751 (Q2, Q10 and Q18 again,
+with DOUBLE hash keys allowed), each on one exclusive node (`presto-gb200-gcn-08` and `-04`):
+4 GPUs of 189 GB, one CN per GPU, the FE on the same node, the float dataset read from
+`/scratch`, the reference's config without the keys this engine does not have, a 300 s timeout.
+The job script is `~/starrocks-exchange-bench/job.sh`.
+
+| Query | Exchange mode run 1 (s) | run 2 (s) | d-sirius run 1 (s) | run 2 (s) | Ratio of the faster runs | Note |
+|---|---:|---:|---:|---:|---:|---|
+| 1 | 15.8 | 12.5 | 15.3 | 11.7 | 1.1 |  |
+| 2 | fail | fail | 2.1 | 1.2 |  | GPU out of memory in a hash join (after the DOUBLE-key fix) |
+| 3 | 17.4 | 17.0 | 12.9 | 12.5 | 1.4 | times from the FE audit log; rows equal the reference's up to tied rows |
+| 4 | 8.1 | 8.0 | 5.5 | 5.3 | 1.5 |  |
+| 5 | fail | fail | 14.0 | 13.8 |  | GPU out of memory in a hash join |
+| 6 | 20.4 | 10.2 | 10.4 | 11.0 | 1.0 |  |
+| 7 | 19.6 | 19.6 | 16.1 | 15.4 | 1.3 |  |
+| 8 | 140.8 | 152.8 | 18.5 | 18.1 | 7.8 |  |
+| 9 | fail | fail | 20.6 | 20.1 |  | timeout at 300 s |
+| 10 | fail | fail | 14.6 | 14.3 |  | out of memory (after the DOUBLE-key fix) |
+| 11 | 22.5 | 22.4 | 4.4 | 3.9 | 5.8 | 9.4 million result rows through the MySQL client |
+| 12 | 9.3 | 9.2 | 8.4 | 8.3 | 1.1 |  |
+| 13 | 9.3 | 9.0 | 7.2 | 7.1 | 1.3 |  |
+| 14 | 14.8 | 14.0 | 13.1 | 13.2 | 1.1 |  |
+| 15 | fail | fail | 12.6 | 13.0 |  | 0 rows, the reference has 1 |
+| 16 | 3.1 | 2.9 | 1.2 | 1.2 | 2.4 |  |
+| 17 | 218.7 | 220.4 | 11.7 | 11.5 | 18.9 |  |
+| 18 | 110.2 | 83.3 | 7.0 | 7.0 | 12.0 | after the DOUBLE-key fix; times from the FE audit log; tied rows differ |
+| 19 | 15.3 | 14.8 | 17.5 | 17.5 | 0.8 |  |
+| 20 | 15.0 | 14.7 | 12.6 | 12.7 | 1.2 |  |
+| 21 | fail | fail | 16.7 | 16.7 |  | timeout at 300 s |
+| 22 | 57.5 | 3.4 | 2.7 | 2.7 | 1.3 |  |
+
+- 16 of 22 queries returned the reference's rows in both runs (Q3 and Q18 up to rows tied at the
+  LIMIT). Their faster runs sum to 600.3 s, against 158.4 s for the same 16 queries in the
+  reference. There is no total to set against the reference's 237.1 s, because 6 queries failed;
+  those 6 take 78.7 s of it.
+- Twelve queries are within 0.8 to 2.4 times the reference and sum to 135.1 s against 118.0 s.
+  Q8, Q17 and Q18 are 8 to 19 times slower, and Q11's time includes 9.4 million result rows
+  fetched by the MySQL client.
+- The failures: Q5 and Q2 end with `OOM at operator HASH_JOIN` after 100 retries and Q10 with
+  `out_of_memory`; Q9 and Q21 reach the timeout; Q15 returns no row. In Q15 the FE plans the
+  revenue aggregate twice and the query compares the two DOUBLE sums for equality, which is the
+  likely reason (not checked further).
+- Q2, Q10 and Q18 first failed at planning, because the FE hash-partitions on a DOUBLE column
+  and a fragment refused such a key. With that allowed (`streaming_fragment.cpp`), all three pass
+  at SF100 against DuckDB, and Q18 passes at SF10000.
+- The slow and the failed queries were not analysed one by one. Two differences from d-sirius
+  apply to all of them: the FE plans without statistics for `FILES()` tables, so it picks join
+  orders and broadcast or shuffle joins blind, and no runtime filter crosses a fragment (step 14).
+- Before the full run, the 22 queries ran once at SF100 on the node against DuckDB: 18 passed,
+  Q2, Q10 and Q18 failed on the DOUBLE key and Q5 on the same hash-join error.
