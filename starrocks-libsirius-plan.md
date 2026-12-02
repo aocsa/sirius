@@ -360,14 +360,18 @@ Decisions on the plan page (`starrocks-libsirius-plan.html`):
 
 | Step | State | Evidence |
 |---|---|---|
-| 0 | Not done as written: no query has run end to end on 4 CNs | `experimental/starrocks/integration/weather-4cn.sh` starts its own FE (StarRocks 4.1.3) and 4 CNs in translate-only mode, which accept and dump every fragment and run none |
+| 0 | Done on the new path (`integration/weather-4cn-run.sh`): the query returns DuckDB's rows (`No 62392331`, `Yes 17607669`) on 4 engine-linked CNs in exchange mode. The old store-and-forward path was not run as a baseline | `experimental/starrocks/integration/weather-4cn.sh` starts its own FE (StarRocks 4.1.3) and 4 CNs in translate-only mode, which accept and dump every fragment and run none |
 | 1 | Done | `experimental/starrocks/crates/starrocks-plan-translator/tests/fixtures/weather-4cn/`: 4 leaf, 2 merge, 1 gather instance, with a README of the SQL, the scheduler text and which CN got which instance. The dump switch already existed (`SIRIUS_CN_DUMP_FRAGMENTS`) |
 | 2 | Done | `src/stage_plan.rs` in the translator crate; `cargo test -p starrocks-plan-translator --test stage_plan`: 12 passed, one of them the weather query on the 7 fixtures. Leaf bindings print `?` (the FE's thrift does not carry an instance's own address) and measures print without an alias |
 | 3 to 5 | Not started (upstream) | |
 | 6 | Done | `exchange_spec::targets`; `[exchange][operators]`: world of 4, targets {2, 1}, ranks 0 and 3 get neither rows nor an end |
 | 7 | Done except the connect of two or more peers through the FFI, which no test covers | `sirius_exchange_host_planned`, `operator_params::plans_exchanges()` at three planner sites, `sirius::ffi::make_context_with_exchange`, `SiriusContext::with_exchange` in `sirius-ffi`; tests in `[exchange][planner]`, `[planner][distributed]`, and an FFI test on a world of one |
 | 8 | Done (`a3a36831d`). A fragment declares exchange inputs and an exchange output; the lowering is in `src/exchange/fragment_edges.{hpp,cpp}`; the host ends or aborts the query (`Context::end_exchange_query`, `abort_exchange_query`). Not covered: two contexts or a real network; the Rust wrapper is compiled only | `[exchange][fragment_edges]` (7 cases over the loopback fabric), one FFI test in a world of one, full suite passes |
-| 9 to 14 | Not started | |
+| 9 | Done (`5e811425a`). Each `Fragment` has its own connection; `build()` plans under planning admission; stream views are temporary; `Context::interrupt()` cancels every run in flight. N fragments at once need `sirius.max_concurrent_queries >= N` | 7 new tests in `[sirius_ffi]` and `[fragment_edges]`; full suite passes |
+| 10, 11 | Done (`e63f829d9`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
+| 12 | Done (`e8ab0a352`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
+| 13 | Not started (each CN logs its edges; no test joins the logs) | |
+| 14 | Not started | |
 
 `pixi run make test` on this state: all 8 shards and the `context`, `cuda_fault`, `fault_mgpu`,
 `multi_gpu`, `late_mat` and `late_mat_fused` steps pass. An earlier run on the same exchange
@@ -385,3 +389,35 @@ Found while recording the fixtures:
 
 A second, C++-first track on top of PR #2663 is planned in
 [starrocks-libsirius-cpp-plan.md](starrocks-libsirius-cpp-plan.md).
+
+### First end-to-end runs (2026-12-02)
+
+`experimental/starrocks/integration/weather-4cn-run.sh` starts its own FE and 4 CNs in exchange
+mode, one GPU each, runs the weather query with `parallel_exchange_instance_num = 2`, and diffs
+the rows against DuckDB over the same files. It passed in 8 runs with the final script (7 by the
+helper, 1 by me); the query takes about 250 ms from a cold client, about 160 ms on the CNs. The
+FE placed the merges and the gather differently in each run, including one where one CN ran the
+gather, a merge and a leaf at once.
+
+What it took beyond the planned steps:
+
+- An engine fix: `make_context_with_exchange` used `SET sirius_exchange_*`, but the FFI's
+  embedded database loads no Sirius extension, so those settings do not exist there
+  (`src/sirius_ffi.cpp`, in `e8ab0a352`).
+- The engine config needs explicit memory limits when 4 engines share a host
+  (`memory.gpu.usage_limit_bytes`, `memory.host.capacity_bytes`); the defaults take 99% of a GPU
+  and 90% of a NUMA node per engine.
+- `UCX_TLS=cuda_copy,cuda_ipc,tcp,self`, as d-sirius's one-host launcher sets.
+
+Open after these runs:
+
+- One run without the `UCX_TLS` restriction crashed a CN inside UCX 1.21.0 on its first exchange
+  write (`ucp_worker_add_rkey_config`, a NULL lane-distance array after the endpoint was
+  reconfigured). Four later runs without the restriction and all runs with it passed, so the
+  restriction is not shown to prevent it.
+- Only this one aggregate has run. Joins, broadcast and ordered exchanges, failure and cancel
+  during GPU work, the loss of a peer, and a query without an FE timeout are untested on 4 CNs.
+- A query is ended on the gather CN when its result is delivered; the other CNs end it on an FE
+  cancel or at the query deadline.
+- That stream 2 reaches only the two merge CNs rests on the senders' declared targets and the
+  row totals; the engine logs nothing on the receiving side.
