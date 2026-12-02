@@ -674,3 +674,9 @@ also ran once at SF100 on the node against DuckDB first, and all 22 passed.
   Q22 after Q21's timeouts takes 8 s, and the whole benchmark runs in sequence in one job.
   On the x86 host the same sequence shows no gain: the cancelled fragments' scan reads
   already in flight keep the local disk busy for about 5 s, and that disk is the host's limit.
+
+**The run repeated.** Slurm job 29098 on `presto-gb200-gcn-01` ran the same benchmark once more
+on the same engine code: the 22 queries sum to 311.2 s (1.31 times the reference), against
+308.1 s in job 29062. No query's best time moved by more than 2.0 s, the same four queries
+fail with the FE's own plans (Q2, Q9, Q15, Q21), and Q5 with the FE's own plan took 105 s and
+91 s.
