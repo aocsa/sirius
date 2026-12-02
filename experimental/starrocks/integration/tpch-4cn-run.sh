@@ -26,6 +26,9 @@ RESULTS=$SCRATCH/results
 # DuckDB's answers, kept between runs, by query text (which names the data).
 ORACLE=$SCRATCH/oracle
 SESSION=("SET query_timeout = $QUERY_TIMEOUT_S" "SET pipeline_dop = 1" "SET parallel_fragment_exec_instance_num = 1")
+# One more session statement, for queries written with join hints:
+#   TPCH_SESSION="SET disable_join_reorder = true"
+[[ -n ${TPCH_SESSION:-} ]] && SESSION+=("$TPCH_SESSION")
 # A fragment holds an admission permit from its start to its end, also while it waits for its
 # senders, so a CN needs a permit for every fragment of a query it runs: with fewer, a receiver
 # waits forever for a sender that is never admitted. A CN runs at most one instance of a
