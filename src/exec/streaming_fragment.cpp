@@ -21,6 +21,7 @@
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "planner/substrait_scan_ranges.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "sirius_engine.hpp"
@@ -254,6 +255,12 @@ void streaming_fragment::build()
   // Only bind and create_plan read these ids. Erase them on every exit so no stale binding
   // reaches the next fragment on this connection.
   auto erase_declared = [&]() noexcept {
+    // Byte ranges a plan source registered for this plan's scans: claimed by create_plan, or
+    // left unclaimed by a failed build, they must not reach the next plan on this connection.
+    try {
+      _context.registered_state->Remove(planner::scan_byte_ranges_state::kStateKey);
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
     if (!catalog) { return; }
     for (const auto& [id, _] : _spec.inputs) {
       try {
