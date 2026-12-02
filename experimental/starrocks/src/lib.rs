@@ -49,6 +49,7 @@ mod compute_node_service;
 mod deadlines;
 #[cfg(feature = "sirius-engine")]
 mod engine;
+mod exchange_mode;
 mod fe_report;
 mod file_schema;
 mod fragment_executor;
@@ -77,7 +78,8 @@ mod runtime_filters;
 
 pub use brpc::BrpcServer;
 #[cfg(feature = "sirius-engine")]
-pub use engine::SiriusEngine;
+pub use engine::{EngineTransport, SiriusEngine};
+pub use exchange_mode::ExchangeWorld;
 pub use fragment_executor::{FragmentExecutor, FragmentResult, PendingFrees, StubExecutor};
 pub use nixl_chunk::NixlEndpoint;
 #[cfg(feature = "nixl-transport")]

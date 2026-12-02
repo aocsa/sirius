@@ -3,15 +3,15 @@ use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::{Result, anyhow};
 use backon::{ExponentialBuilder, Retryable};
 use clap::Parser;
-#[cfg(feature = "sirius-engine")]
-use sirius_starrocks_cn::SiriusEngine;
 #[cfg(not(feature = "sirius-engine"))]
 use sirius_starrocks_cn::StubExecutor;
 use sirius_starrocks_cn::{
-    BackendServer, BrpcServer, ComputeNodeConfig, FeConfig, FragmentExecutor, HeartbeatServer,
-    Host, NixlEndpoint, SharedHeartbeatState, register_node, report_to_frontend_once,
-    start_backend_server, start_heartbeat_server,
+    BackendServer, BrpcServer, ComputeNodeConfig, ExchangeWorld, FeConfig, FragmentExecutor,
+    HeartbeatServer, Host, NixlEndpoint, SharedHeartbeatState, register_node,
+    report_to_frontend_once, start_backend_server, start_heartbeat_server,
 };
+#[cfg(feature = "sirius-engine")]
+use sirius_starrocks_cn::{EngineTransport, SiriusEngine};
 #[cfg(feature = "nixl-transport")]
 use sirius_starrocks_cn::{ring_options_from_env, start_ring_transport};
 use tokio::task::{JoinError, JoinSet};
@@ -60,6 +60,17 @@ struct EngineConfig {
     /// Path to a Sirius YAML config file. When unset, built-in engine defaults are used.
     #[arg(long)]
     sirius_config: Option<PathBuf>,
+
+    /// Every CN's engine exchange listener as host:port, in worker order, the same list on every
+    /// CN. With --brpc-peers this starts the CN in exchange mode: fragments exchange through the
+    /// engine's exchange, and the CN waits at start-up until every CN's engine is connected.
+    #[arg(long, value_delimiter = ',')]
+    exchange_peers: Vec<String>,
+
+    /// Every CN's brpc address as host:port, in the order of --exchange-peers. This CN's worker is
+    /// where its own address (--advertise-host and --brpc-port) is in the list.
+    #[arg(long, value_delimiter = ',')]
+    brpc_peers: Vec<String>,
 }
 
 impl Args {
@@ -70,15 +81,30 @@ impl Args {
         // up the GPU engine on its dedicated thread (fail-fast: a bad config or GPU failure exits
         // before FE can route work here); otherwise it is a stub. The handle is held for the
         // process lifetime and torn down after the servers stop, below.
-        // Exchange batches go through two small rings of fixed frames that NIXL registers once.
-        #[cfg(feature = "nixl-transport")]
-        let ring = Some(ring_options_from_env().map_err(|err| anyhow!(err))?);
-        #[cfg(all(feature = "sirius-engine", not(feature = "nixl-transport")))]
-        let ring = None;
+        let exchange = ExchangeWorld::from_flags(
+            &self.engine.exchange_peers,
+            &self.engine.brpc_peers,
+            &self.compute_node,
+        )
+        .map_err(|err| anyhow!(err))?;
+        #[cfg(feature = "sirius-engine")]
+        let transport = match &exchange {
+            Some(world) => EngineTransport::Exchange {
+                peers: world.peers().to_vec(),
+                worker: world.worker(),
+            },
+            // Exchange batches go through two small rings of fixed frames that NIXL registers
+            // once.
+            #[cfg(feature = "nixl-transport")]
+            None => EngineTransport::Ring(ring_options_from_env().map_err(|err| anyhow!(err))?),
+            #[cfg(not(feature = "nixl-transport"))]
+            None => EngineTransport::None,
+        };
         #[cfg(feature = "sirius-engine")]
         #[cfg_attr(not(feature = "nixl-transport"), allow(unused_variables))]
-        let (engine, ring_exchange) = SiriusEngine::start(self.engine.sirius_config.clone(), ring)
-            .map_err(|err| anyhow!(err))?;
+        let (engine, ring_exchange) =
+            SiriusEngine::start(self.engine.sirius_config.clone(), transport)
+                .map_err(|err| anyhow!(err))?;
         #[cfg(feature = "nixl-transport")]
         let parts = ring_exchange.zip(engine.exchange_inbox());
         // Declared before `nixl`: locals drop in reverse order, so even an early return drops the
@@ -99,6 +125,8 @@ impl Args {
                 let name = format!("{}:{}", node.advertise_host, node.brpc_port);
                 Some(start_ring_transport(name, ring, exchange).map_err(|err| anyhow!(err))?)
             }
+            // Exchange mode ships through the engine's exchange instead.
+            None if exchange.is_some() => None,
             None => {
                 warn!(
                     "the engine has no ring exchange, so this CN runs without the NIXL transport \
@@ -127,6 +155,7 @@ impl Args {
             executor.clone(),
             nixl.clone(),
             Some(self.fe.host.clone()),
+            exchange,
         )?;
         self.registration
             .register_node_with_retries(&self.fe, &self.compute_node)
@@ -174,6 +203,12 @@ impl Args {
 fn warn_engine_disabled(engine: &EngineConfig) {
     if engine.sirius_config.is_some() {
         warn!("--sirius-config ignored: built without the `sirius-engine` feature");
+    }
+    if !engine.exchange_peers.is_empty() {
+        warn!(
+            "--exchange-peers without the `sirius-engine` feature: fragments are dispatched as \
+             in exchange mode, and the stub executor exchanges nothing"
+        );
     }
 }
 
@@ -312,9 +347,11 @@ impl BrpcRuntime {
         executor: Arc<dyn FragmentExecutor>,
         nixl: Option<Arc<dyn NixlEndpoint>>,
         frontend_host: Option<Host>,
+        exchange: Option<ExchangeWorld>,
     ) -> Result<Self> {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
-        let server = BrpcServer::with_executor(executor, compute_node, nixl, frontend_host);
+        let server =
+            BrpcServer::with_executor(executor, compute_node, nixl, frontend_host, exchange);
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
         let join = tokio::task::spawn_blocking(move || {

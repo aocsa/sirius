@@ -3634,7 +3634,7 @@ fn stream_input(node_id: i32, names: &[&str]) -> ExchangeInput {
     ExchangeInput {
         node_id,
         stream_view: format!("sirius_stream_{node_id}"),
-        names: names.iter().map(|name| name.to_string()).collect(),
+        names: Some(names.iter().map(|name| name.to_string()).collect()),
     }
 }
 
@@ -4014,7 +4014,7 @@ fn carried_common_slot_is_dropped_from_a_stream_sink_row() {
     let input = ExchangeInput {
         node_id: 7,
         stream_view: "sirius_stream_7".into(),
-        names: sender.output_names.clone(),
+        names: Some(sender.output_names.clone()),
     };
     PlanTranslator::new()
         .translate_fragment_with_exchange_inputs(

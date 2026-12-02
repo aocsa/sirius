@@ -140,6 +140,39 @@ impl FragmentResult {
     }
 }
 
+/// How an [`ExchangeOutput`] routes the fragment's rows to its target workers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExchangeRouting {
+    /// Every row to the one target.
+    Gather,
+    /// Every row to every target.
+    Broadcast,
+    /// Part `i` of a hash split on these output columns to target `i`.
+    Hash(Vec<usize>),
+}
+
+/// A fragment's output on the engine's exchange, in place of output streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangeOutput {
+    /// The receiving `EXCHANGE_NODE` id, which names the exchange within its query.
+    pub node_id: i32,
+    pub routing: ExchangeRouting,
+    /// The engine worker of each destination, in the FE's destination order.
+    pub target_workers: Vec<u32>,
+}
+
+/// The edges of a fragment that go through the engine's exchange rather than through streams of
+/// this process (exchange mode). Both ends of an edge name it by the query's number and the
+/// receiving `EXCHANGE_NODE` id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangeEdges {
+    /// The engine's number for the query: see `exchange_query_number`.
+    pub query: u64,
+    /// Each `EXCHANGE_NODE` the plan reads, with the number of workers that send to it.
+    pub inputs: Vec<(i32, u32)>,
+    pub output: Option<ExchangeOutput>,
+}
+
 /// One fragment to run: the plan, where its exchange inputs come from, and where its output goes.
 #[derive(Debug)]
 pub struct FragmentRun<'a> {
@@ -164,6 +197,18 @@ pub struct FragmentRun<'a> {
     pub fallback: Option<&'a TranslatedPlan>,
     /// The query the fragment belongs to, so a purge of it can stop the run.
     pub query: Option<FragmentInstanceId>,
+    /// Exchange mode: the fragment's edges on the engine's exchange. Its inputs then arrive
+    /// there and `inputs` and `remote_inputs` are empty; with an output there, `outputs` is
+    /// empty and the rows are sent by the time the run returns.
+    pub exchange: Option<ExchangeEdges>,
+}
+
+impl FragmentRun<'_> {
+    /// Whether the fragment returns its rows: it neither parks them nor sends them.
+    pub fn is_result(&self) -> bool {
+        let sends = |edges: &ExchangeEdges| edges.output.is_some();
+        self.outputs.is_empty() && !self.exchange.as_ref().is_some_and(sends)
+    }
 }
 
 /// Runs a translated fragment, either parking its output for a downstream fragment or returning
@@ -181,10 +226,11 @@ pub trait FragmentExecutor: std::fmt::Debug + Send + Sync {
     /// Executes `translated` as a result fragment (no exchange inputs, no output streams).
     fn execute(&self, translated: &TranslatedPlan) -> Result<FragmentResult, String>;
 
-    /// Runs one fragment. Returns rows only when `outputs` is empty (a result fragment). The
-    /// default ignores parked inputs and parks nothing, which is enough for the stub.
+    /// Runs one fragment. Returns rows only for a result fragment
+    /// ([`FragmentRun::is_result`]). The default ignores its inputs and parks or sends nothing,
+    /// which is enough for the stub.
     fn run_fragment(&self, run: FragmentRun<'_>) -> Result<Option<FragmentResult>, String> {
-        if !run.outputs.is_empty() {
+        if !run.is_result() {
             return Ok(None);
         }
         self.execute(run.plan).map(Some)
@@ -222,6 +268,14 @@ pub trait FragmentExecutor: std::fmt::Debug + Send + Sync {
     /// starting. Returns at once; never touches another query's run. The default runs nothing
     /// it could stop.
     fn interrupt(&self, _query: FragmentInstanceId) {}
+
+    /// Exchange mode: fails exchange query `query` on every worker with `reason`, so its fragments
+    /// elsewhere fail instead of waiting for rows. Returns at once. The default has no exchange.
+    fn abort_exchange_query(&self, _query: u64, _reason: &str) {}
+
+    /// Exchange mode: this CN is done with exchange query `query`, failed or not, and the engine
+    /// may drop what its exchange keeps for it. Returns at once. The default has no exchange.
+    fn end_exchange_query(&self, _query: u64) {}
 
     /// GPU memory a purge asked to free that is not free yet, when the executor defers frees.
     fn pending_frees(&self) -> Option<Arc<PendingFrees>> {

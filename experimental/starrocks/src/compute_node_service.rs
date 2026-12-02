@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::ComputeNodeConfig;
 use crate::deadlines::{self, Deadline, Deadlines};
+use crate::exchange_mode::{ExchangeMode, ExchangeQueries, ExchangeWorld, exchange_query_number};
 use crate::fe_report::ExecReports;
 use crate::recent_queries::{self, ENDED_NORMALLY, QueryEnds, RecentQueries, is_normal_end};
 /// Remote outputs ship while their fragment runs unless `SIRIUS_CN_STREAM_OUTPUT` is `0`, which
@@ -19,7 +20,8 @@ fn stream_output_enabled() -> bool {
 #[cfg(test)]
 use crate::fragment_executor::StubExecutor;
 use crate::fragment_executor::{
-    DrainHandoff, FilterKeys, FilterRun, FragmentExecutor, FragmentRun, KeySource, SenderSlot,
+    DrainHandoff, ExchangeEdges, ExchangeOutput, ExchangeRouting, FilterKeys, FilterRun,
+    FragmentExecutor, FragmentRun, KeySource, SenderSlot,
 };
 use crate::local_exchange::{
     ExchangeKey, LocalExchange, ReadyExchangeInput, ReadyFragment, RemoteBatch, SenderSource,
@@ -45,10 +47,11 @@ use starrocks_plan_translator::{
     ExchangeInput, PlanTranslator, StreamInputColumn, StreamInputSchema, TranslatedPlan,
 };
 use starrocks_thrift::{
-    data_sinks::{TDataSinkType, TPlanFragmentDestination, TResultSinkType},
+    data_sinks::{TDataSinkType, TDataStreamSink, TPlanFragmentDestination, TResultSinkType},
     descriptors::TDescriptorTable,
     internal_service::{
         TExecBatchPlanFragmentsParams, TExecPlanFragmentParams, TGetFileSchemaRequest,
+        TPlanFragmentExecParams,
     },
     partitions::TPartitionType,
     plan_nodes::{TFileFormatType, TPlanNodeType},
@@ -122,8 +125,12 @@ pub(crate) struct SiriusComputeNodeService {
     /// Runs a sender fragment inside its `exec_plan_fragment` call, as before senders ran on
     /// their own thread (`SIRIUS_CN_INLINE_SENDERS=1`).
     inline_senders: bool,
-    /// Sender fragments accepted and not yet finished running off their dispatch call.
+    /// Fragments accepted and not yet finished running off their dispatch call: senders, and in
+    /// exchange mode every fragment.
     senders_running: Arc<AtomicUsize>,
+    /// Exchange mode, when the CN was started with exchange peers: fragments exchange through
+    /// the engine's exchange, not through `exchanges` and `nixl`.
+    exchange: Option<Arc<ExchangeMode>>,
 }
 
 /// At most this many queries' descriptor tables are cached; past it the oldest is dropped.
@@ -268,9 +275,9 @@ impl SiriusComputeNodeService {
                 CACHED_DESCRIPTOR_TABLES,
             ))),
             exchanges: Arc::new(LocalExchange::new(Arc::clone(&ends))),
-            brpc_address: TNetworkAddress::new(
-                resolve_ip(compute_node.advertise_host.as_str()),
-                i32::from(compute_node.brpc_port),
+            brpc_address: brpc_address(
+                compute_node.advertise_host.as_str(),
+                compute_node.brpc_port,
             ),
             nixl,
             filters: Arc::new(RuntimeFilters::default()),
@@ -281,6 +288,7 @@ impl SiriusComputeNodeService {
             deadlines: Arc::default(),
             inline_senders: std::env::var("SIRIUS_CN_INLINE_SENDERS").is_ok_and(|v| v == "1"),
             senders_running: Arc::default(),
+            exchange: None,
         };
         if let Some(nixl) = &service.nixl {
             nixl.set_delivery(Arc::new(service.clone()));
@@ -291,6 +299,24 @@ impl SiriusComputeNodeService {
     /// Reports instances' ends only to coordinators on `frontend_host`, the configured FE.
     pub(crate) fn reporting_to(mut self, frontend_host: Option<crate::Host>) -> Self {
         self.reports = Arc::new(ExecReports::new(frontend_host, Arc::clone(&self.ends)));
+        self
+    }
+
+    /// Puts the CN in exchange mode as a worker of `world`, when it has one.
+    pub(crate) fn on_exchange(mut self, world: Option<ExchangeWorld>) -> Self {
+        self.exchange = world.map(|world| {
+            // Runtime filters ride the parked output and the ring, which exchange mode does
+            // not use.
+            info!(
+                worker = world.worker(),
+                peers = ?world.peers(),
+                "exchange mode: fragments exchange through the engine, and runtime filters are off"
+            );
+            Arc::new(ExchangeMode {
+                world,
+                queries: ExchangeQueries::default(),
+            })
+        });
         self
     }
 }
@@ -319,6 +345,12 @@ impl RingDelivery for SiriusComputeNodeService {
     }
 }
 
+/// The brpc endpoint of the CN advertising `host:port`, as the FE names it in a sink destination:
+/// with the host resolved to an IP.
+pub(crate) fn brpc_address(host: &str, port: u16) -> TNetworkAddress {
+    TNetworkAddress::new(resolve_ip(host), i32::from(port))
+}
+
 /// Resolves `host` the way the FE does (Java prefers IPv4), or returns it unchanged if it doesn't
 /// resolve; an IP literal comes back as is.
 fn resolve_ip(host: &str) -> String {
@@ -339,7 +371,8 @@ impl PInternalService for SiriusComputeNodeService {
     /// exchange returns OK once registered and runs when its senders have parked. A
     /// DATA_STREAM_SINK returns OK once accepted and runs on its own thread, parking its output
     /// for its receivers and reporting how it ended. A RESULT_SINK runs now and buffers its rows
-    /// for `fetch_data`.
+    /// for `fetch_data`. In exchange mode every fragment returns OK once accepted and runs on its
+    /// own thread, exchanging through the engine.
     #[instrument(skip_all)]
     async fn exec_plan_fragment(
         &self,
@@ -425,6 +458,8 @@ impl PInternalService for SiriusComputeNodeService {
             self.ends.delivered(id);
             self.deadlines.end(id);
             self.forget_descriptor_table(id);
+            // The last row left, so every fragment of the query has sent all of its own.
+            self.end_exchange_query(id, None);
         }
         match outcome.batch {
             Some(batch) => match batch.to_binary() {
@@ -654,6 +689,10 @@ impl SiriusComputeNodeService {
             }
             // Never run, so done as far as the FE is concerned.
             self.reports.finish(&params, Ok(()));
+            return Ok(Vec::new());
+        }
+        if let Some(exchange) = &self.exchange {
+            self.accept_on_exchange(exchange, params, dump_seq)?;
             return Ok(Vec::new());
         }
         if runtime_filters::enabled() {
@@ -1397,6 +1436,7 @@ impl SiriusComputeNodeService {
             fallback: None,
             // A purge of the query stops its share's run too.
             query: Some(share.site.key.fragment_instance_id),
+            exchange: None,
         };
         // The column names carry the header; the probers read the keys by position.
         self.run_and_ship(
@@ -1853,6 +1893,221 @@ impl SiriusComputeNodeService {
         }
     }
 
+    /// Exchange mode: translates `params`' fragment without waiting for its senders, and runs it
+    /// on its own thread with its exchange nodes and its stream sink as edges on the engine's
+    /// exchange. The dispatch reply carries what fails before the run; how the run ended reaches
+    /// the FE as the instance's report, and a RESULT_SINK's rows through `fetch_data`.
+    fn accept_on_exchange(
+        &self,
+        exchange: &ExchangeMode,
+        params: TExecPlanFragmentParams,
+        dump_seq: Option<u64>,
+    ) -> std::result::Result<(), String> {
+        let exec = params
+            .params
+            .as_ref()
+            .ok_or_else(|| "fragment is missing execution params".to_string())?;
+        let id = FragmentInstanceId::from(&exec.fragment_instance_id);
+        let query = FragmentInstanceId::from(&exec.query_id);
+        let receives = Self::receiver_exchanges(&params)?;
+        // Named by position: the senders, which have the names, may not have been translated
+        // anywhere yet.
+        let streams: Vec<ExchangeInput> = receives
+            .iter()
+            .map(|(node_id, _)| ExchangeInput {
+                node_id: *node_id,
+                stream_view: format!("sirius_stream_{node_id}"),
+                names: None,
+            })
+            .collect();
+        let translated = self.translate_fragment_logged(&params, &streams, dump_seq)?;
+        let returns_rows = Self::is_mysql_result_sink(&params)?;
+        let output = if returns_rows {
+            None
+        } else {
+            Some(Self::exchange_output(
+                &exchange.world,
+                &params,
+                &translated,
+            )?)
+        };
+        let inputs = receives
+            .into_iter()
+            .map(|(node_id, senders)| {
+                let senders = u32::try_from(senders).map_err(|_| {
+                    format!("EXCHANGE_NODE {node_id} has too many senders: {senders}")
+                })?;
+                Ok((node_id, senders))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        // A fragment with no edge runs as it does outside exchange mode, off the dispatch call.
+        let edges = (!inputs.is_empty() || output.is_some()).then(|| ExchangeEdges {
+            query: exchange_query_number(query),
+            inputs,
+            output,
+        });
+        if let Some(edges) = &edges {
+            exchange.queries.accept(query, edges)?;
+            // A purge since the check at dispatch already ended the query on the exchange, where
+            // this fragment would now wait for rows that never come.
+            if let Some(cause) = self.exchanges.failure(id) {
+                return Err(format!(
+                    "{cause} (fragment instance {id} came after its query ended)"
+                ));
+            }
+        }
+        if returns_rows {
+            self.results.reserve(id, query);
+        }
+        info!(instance = %id, ?edges, "accepted a fragment in exchange mode");
+
+        // Shared with the thread, so a failed spawn leaves the fragment here to run inline.
+        let pending = Arc::new(Mutex::new(Some((params, translated, edges))));
+        let (service, thread_pending) = (self.clone(), Arc::clone(&pending));
+        self.senders_running.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
+            .name("exchange-fragment".to_string())
+            .spawn(move || {
+                if let Some((params, translated, edges)) = take_pending(&thread_pending) {
+                    service.run_on_exchange(&params, &translated, edges);
+                }
+            });
+        if let Err(err) = spawned {
+            warn!(error = %err, "cannot spawn a fragment thread; running the fragment inline");
+            if let Some((params, translated, edges)) = take_pending(&pending) {
+                self.run_on_exchange(&params, &translated, edges);
+            }
+        }
+        Ok(())
+    }
+
+    /// Exchange mode: where sender fragment `params` sends its output, as an edge on the
+    /// engine's exchange. Destination `i` is worker `target_workers[i]`, so it takes partition `i`.
+    fn exchange_output(
+        world: &ExchangeWorld,
+        params: &TExecPlanFragmentParams,
+        translated: &TranslatedPlan,
+    ) -> std::result::Result<ExchangeOutput, String> {
+        let (stream_sink, _, destinations) = Self::stream_sink(params)?;
+        let (broadcast, hash_keys) = Self::sink_mode(
+            stream_sink.output_partition.type_,
+            destinations.len(),
+            translated.output_partition_columns.as_ref(),
+        )?;
+        let target_workers = destinations
+            .iter()
+            .map(|destination| {
+                let id = FragmentInstanceId::from(&destination.fragment_instance_id);
+                let address = destination.brpc_server.as_ref().ok_or_else(|| {
+                    format!(
+                        "DATA_STREAM_SINK destination for fragment instance {id} has no \
+                         brpc_server address"
+                    )
+                })?;
+                world.worker_of(address).ok_or_else(|| {
+                    format!(
+                        "DATA_STREAM_SINK destination {}:{} for fragment instance {id} is not in \
+                         --brpc-peers, so it has no worker on the exchange",
+                        address.hostname, address.port
+                    )
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        let routing = match (broadcast, hash_keys.is_empty()) {
+            (true, _) => ExchangeRouting::Broadcast,
+            (false, true) => ExchangeRouting::Gather,
+            (false, false) => ExchangeRouting::Hash(hash_keys),
+        };
+        Ok(ExchangeOutput {
+            node_id: stream_sink.dest_node_id,
+            routing,
+            target_workers,
+        })
+    }
+
+    /// Exchange mode: runs fragment `params` off the dispatch path. A failure is reported once
+    /// and fails the query here, which also fails it on every other worker.
+    fn run_on_exchange(
+        &self,
+        params: &TExecPlanFragmentParams,
+        translated: &TranslatedPlan,
+        edges: Option<ExchangeEdges>,
+    ) {
+        let query = Self::query_id(params);
+        let on_exchange = edges.is_some();
+        self.contain_panic(query, || {
+            let ran = self
+                .execute_on_exchange(params, translated, edges)
+                .map_err(|error| self.end_hops(params, error.into()));
+            self.reports
+                .finish(params, ran.as_ref().map(drop).map_err(String::as_str));
+            if let Err(err) = ran {
+                warn!(error = %err, "a fragment on the engine's exchange failed");
+                if let Some(query) = query {
+                    self.fail_and_purge(query, &err);
+                }
+            }
+        });
+        if let (Some(exchange), Some(query), true) = (&self.exchange, query, on_exchange) {
+            exchange.queries.finished(query);
+        }
+        self.senders_running.fetch_sub(1, Ordering::SeqCst);
+        self.log_leak_counters("exchange fragment");
+    }
+
+    /// Exchange mode: runs one fragment with `edges`. A RESULT_SINK buffers its rows for
+    /// `fetch_data`; a DATA_STREAM_SINK's rows are sent by the time the run returns.
+    fn execute_on_exchange(
+        &self,
+        params: &TExecPlanFragmentParams,
+        translated: &TranslatedPlan,
+        edges: Option<ExchangeEdges>,
+    ) -> std::result::Result<(), String> {
+        if Self::claim_injection("") {
+            return Err("injected fragment failure (SIRIUS_CN_FAIL_ONCE_FILE)".to_string());
+        }
+        let result = self.executor.run_fragment(FragmentRun {
+            plan: translated,
+            inputs: Vec::new(),
+            remote_inputs: Vec::new(),
+            outputs: Vec::new(),
+            broadcast: false,
+            hash_keys: Vec::new(),
+            drains: None,
+            filters: Vec::new(),
+            fallback: None,
+            query: Self::query_id(params),
+            exchange: edges,
+        })?;
+        if !Self::is_mysql_result_sink(params)? {
+            return Ok(());
+        }
+        let id = Self::fragment_instance_id(params)
+            .ok_or_else(|| "RESULT_SINK fragment is missing a fragment_instance_id".to_string())?;
+        let result = result.ok_or_else(|| "result fragment returned no rows".to_string())?;
+        let batch = result_encoder::MysqlResultEncoder::encode(&result.batches, 0)?;
+        self.results.insert(id, batch);
+        Ok(())
+    }
+
+    /// Exchange mode: `query` (any instance id of it) is over on this CN, so the engine drops
+    /// what its exchange keeps for it, after failing it on every worker when `failure` says why.
+    /// Once per query, and only for one with fragments on the exchange here.
+    fn end_exchange_query(&self, query: FragmentInstanceId, failure: Option<&str>) {
+        let Some(exchange) = &self.exchange else {
+            return;
+        };
+        if !exchange.queries.end(query) {
+            return;
+        }
+        let number = exchange_query_number(query);
+        info!(%query, number, failure, "ending a query on the engine's exchange");
+        if let Some(reason) = failure {
+            self.executor.abort_exchange_query(number, reason);
+        }
+        self.executor.end_exchange_query(number);
+    }
+
     /// Runs sender fragment `params` on its own thread, so its `exec_plan_fragment` call answers
     /// once the fragment is accepted: a sender can run longer than the FE waits for that answer
     /// (`query_delivery_timeout`). How the run ended reaches the FE as the instance's report.
@@ -2056,6 +2311,7 @@ impl SiriusComputeNodeService {
                     filters: filters.filters,
                     fallback: filters.fallback,
                     query: Self::query_id(params),
+                    exchange: None,
                 })?
                 .ok_or_else(|| "result fragment returned no rows".to_string())?;
             let batch = result_encoder::MysqlResultEncoder::encode(&result.batches, 0)?;
@@ -2099,6 +2355,7 @@ impl SiriusComputeNodeService {
             filters: filters.filters,
             fallback: filters.fallback,
             query: Self::query_id(params),
+            exchange: None,
         };
         self.run_and_ship(
             run,
@@ -2110,29 +2367,32 @@ impl SiriusComputeNodeService {
         )
     }
 
-    /// Where sender fragment `params` sends its output, checked before it runs: a sink this CN
-    /// cannot serve, or a destination it cannot resolve, fails the fragment with nothing parked.
-    fn sender_plan(
-        &self,
+    /// `params`' DATA_STREAM_SINK, with its execution params and its destinations, or why this
+    /// CN cannot serve the sink.
+    fn stream_sink(
         params: &TExecPlanFragmentParams,
-        translated: &TranslatedPlan,
-    ) -> std::result::Result<SenderPlan, FragmentFailure> {
-        // Fail closed: without a sink nothing parks for its receiver, which would wait forever.
+    ) -> std::result::Result<
+        (
+            &TDataStreamSink,
+            &TPlanFragmentExecParams,
+            &[TPlanFragmentDestination],
+        ),
+        String,
+    > {
+        // Fail closed: without a sink nothing reaches the receiver, which would wait forever.
         let sink = params
             .fragment
             .as_ref()
             .and_then(|fragment| fragment.output_sink.as_ref())
             .ok_or_else(|| "fragment carries no output sink".to_string())?;
         if sink.type_ != TDataSinkType::DATA_STREAM_SINK {
-            return Err(format!("output sink {:?} is not supported", sink.type_).into());
+            return Err(format!("output sink {:?} is not supported", sink.type_));
         }
         let stream_sink = sink.stream_sink.as_ref().ok_or_else(|| {
             "DATA_STREAM_SINK fragment carries no stream_sink payload".to_string()
         })?;
         if stream_sink.limit.is_some_and(|limit| limit >= 0) {
-            return Err("data stream sink limits are not supported"
-                .to_string()
-                .into());
+            return Err("data stream sink limits are not supported".to_string());
         }
         let exec = params
             .params
@@ -2143,6 +2403,17 @@ impl SiriusComputeNodeService {
             .as_deref()
             .filter(|destinations| !destinations.is_empty())
             .ok_or_else(|| "DATA_STREAM_SINK fragment has no destinations".to_string())?;
+        Ok((stream_sink, exec, destinations))
+    }
+
+    /// Where sender fragment `params` sends its output, checked before it runs: a sink this CN
+    /// cannot serve, or a destination it cannot resolve, fails the fragment with nothing parked.
+    fn sender_plan(
+        &self,
+        params: &TExecPlanFragmentParams,
+        translated: &TranslatedPlan,
+    ) -> std::result::Result<SenderPlan, FragmentFailure> {
+        let (stream_sink, exec, destinations) = Self::stream_sink(params)?;
         let (broadcast, hash_keys) = Self::sink_mode(
             stream_sink.output_partition.type_,
             destinations.len(),
@@ -2491,6 +2762,7 @@ impl SiriusComputeNodeService {
         if failed {
             self.executor.interrupt(query);
         }
+        self.end_exchange_query(query, failed.then_some(error));
         for params in deferred.iter().chain(&purged.receivers) {
             if failed {
                 self.fail_remote_hops(params, error);
@@ -2606,14 +2878,15 @@ impl SiriusComputeNodeService {
     /// its runs fail, and its reports and failure frames go out.
     fn deadline_passed(&self, deadline: Deadline) {
         let query = deadline.query;
-        if self.ends.cause(query).is_some() || self.ends.ended_by_fe(query) {
-            return;
-        }
+        let on_exchange = |exchange: &Arc<ExchangeMode>| exchange.queries.running(query);
         let holds = self.exchanges.holds(query)
             || self.filters.holds(query)
             || self.reports.owes(query)
-            || self.results.waits_for(query);
-        if !holds {
+            || self.results.waits_for(query)
+            || self.exchange.as_ref().is_some_and(on_exchange);
+        if self.ends.cause(query).is_some() || self.ends.ended_by_fe(query) || !holds {
+            // Nothing of it is left to run here, and after a successful query no cancel says so.
+            self.end_exchange_query(query, None);
             return;
         }
         let cause = format!(
@@ -2812,7 +3085,7 @@ impl SiriusComputeNodeService {
                 Ok(ExchangeInput {
                     node_id: input.node_id,
                     stream_view: format!("sirius_stream_{}", input.node_id),
-                    names,
+                    names: Some(names),
                 })
             })
             .collect()
@@ -7605,5 +7878,396 @@ mod tests {
             None,
             None,
         )
+    }
+
+    /// Runs fragments like the stub, recording what each run was handed and the queries the
+    /// service ended and aborted on the exchange.
+    #[derive(Debug, Default)]
+    struct ExchangeRecorder {
+        runs: Mutex<Vec<ExchangeRun>>,
+        aborted: Mutex<Vec<(u64, String)>>,
+        ended: Mutex<Vec<u64>>,
+        /// Holds a fragment that reads an exchange until the test lets go, as rows that have
+        /// not arrived would.
+        rows: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct ExchangeRun {
+        edges: Option<ExchangeEdges>,
+        /// Parked inputs, received inputs and output slots: what the ring and parking path
+        /// hands a run.
+        parked_or_received: usize,
+        /// The columns of each stream the plan reads, by exchange node id.
+        streams: Vec<(i32, Vec<String>)>,
+    }
+
+    impl FragmentExecutor for ExchangeRecorder {
+        fn execute(&self, translated: &TranslatedPlan) -> Result<FragmentResult, String> {
+            StubExecutor.execute(translated)
+        }
+
+        fn run_fragment(&self, run: FragmentRun<'_>) -> Result<Option<FragmentResult>, String> {
+            self.runs.lock().unwrap().push(ExchangeRun {
+                edges: run.exchange.clone(),
+                parked_or_received: run.inputs.len() + run.remote_inputs.len() + run.outputs.len(),
+                streams: run
+                    .plan
+                    .stream_inputs
+                    .iter()
+                    .map(|stream| {
+                        let names = stream.columns.iter().map(|column| column.name.clone());
+                        (stream.node_id, names.collect())
+                    })
+                    .collect(),
+            });
+            let reads = |edges: &ExchangeEdges| !edges.inputs.is_empty();
+            if let Some(rows) = self
+                .rows
+                .as_ref()
+                .filter(|_| run.exchange.as_ref().is_some_and(reads))
+            {
+                rows.lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|_| "the exchange query was aborted".to_string())?;
+            }
+            StubExecutor.run_fragment(run)
+        }
+
+        fn abort_exchange_query(&self, query: u64, reason: &str) {
+            self.aborted
+                .lock()
+                .unwrap()
+                .push((query, reason.to_string()));
+        }
+
+        fn end_exchange_query(&self, query: u64) {
+            self.ended.lock().unwrap().push(query);
+        }
+    }
+
+    /// The brpc addresses of the four CNs the weather-4cn fragments were recorded on, cn0 to
+    /// cn3: their workers in exchange mode.
+    const WEATHER_CNS: [&str; 4] = [
+        "127.0.0.1:8060",
+        "127.0.0.1:8160",
+        "127.0.0.1:8260",
+        "127.0.0.1:8360",
+    ];
+
+    /// The weather-4cn query's id, and its number on the exchange: the low 44 bits of the id's
+    /// `hi` half, xor its high 20.
+    const WEATHER_QUERY_HI: i64 = 0x01a2_33c9_b718_7221;
+    const WEATHER_QUERY_LO: i64 = 0x87e0_a4f6_4225_fd69_u64 as i64;
+    const WEATHER_QUERY: u64 = 0x3c9_b718_6802;
+
+    /// cn1 of the weather-4cn cluster in exchange mode, among the CNs at `brpc_peers`, running
+    /// fragments on `executor`.
+    fn weather_cn1(
+        brpc_peers: &[&str],
+        executor: ExchangeRecorder,
+    ) -> (SiriusComputeNodeService, Arc<ExchangeRecorder>) {
+        let node = ComputeNodeConfig {
+            brpc_port: 8160,
+            ..ComputeNodeConfig::default()
+        };
+        let brpc_peers: Vec<String> = brpc_peers.iter().map(|peer| peer.to_string()).collect();
+        let exchange_peers: Vec<String> = (0..brpc_peers.len())
+            .map(|worker| format!("127.0.0.1:{}", 7000 + worker))
+            .collect();
+        let world = ExchangeWorld::from_flags(&exchange_peers, &brpc_peers, &node).unwrap();
+        assert!(world.is_some());
+        let executor = Arc::new(executor);
+        let service = SiriusComputeNodeService::with_executor(executor.clone(), &node, None)
+            .on_exchange(world);
+        (service, executor)
+    }
+
+    /// The recorded weather-4cn instance `name` (the fixture's README says which CN got it),
+    /// reporting to `frontend`.
+    fn weather(
+        name: &str,
+        frontend: &crate::fe_report::fake_frontend::FakeFrontend,
+    ) -> TExecPlanFragmentParams {
+        let path = format!(
+            "{}/crates/starrocks-plan-translator/tests/fixtures/weather-4cn/{name}.bin",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let bytes = std::fs::read(&path).unwrap_or_else(|err| panic!("{path}: {err}"));
+        let mut params =
+            SiriusComputeNodeService::deserialize_binary::<TExecPlanFragmentParams>(&bytes)
+                .unwrap_or_else(|err| panic!("{path}: {err}"));
+        params.coord = Some(frontend.address.clone());
+        params
+    }
+
+    fn weather_edges(inputs: &[(i32, u32)], output: Option<ExchangeOutput>) -> ExchangeEdges {
+        ExchangeEdges {
+            query: WEATHER_QUERY,
+            inputs: inputs.to_vec(),
+            output,
+        }
+    }
+
+    fn positional(node_id: i32) -> Vec<(i32, Vec<String>)> {
+        vec![(node_id, vec!["c0".to_string(), "c1".to_string()])]
+    }
+
+    #[test]
+    fn the_fragments_of_one_cn_run_on_the_engines_exchange() {
+        let frontend = crate::fe_report::fake_frontend::FakeFrontend::start(TStatusCode::OK);
+        let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+        // What the FE sent cn1, receivers first: none waits for its senders.
+        for name in ["gather", "merge-1", "leaf-1"] {
+            exec_ok(&service, &weather(name, &frontend));
+        }
+        let runs = executor.runs.lock().unwrap().clone();
+        let [gather, merge, leaf] = runs.as_slice() else {
+            panic!("three fragments ran: {runs:?}");
+        };
+
+        // The leaf hashes on the group key, column 0, to the merge instances in the FE's order:
+        // merge-0 on cn2, then merge-1 on cn1.
+        assert_eq!(
+            leaf.edges,
+            Some(weather_edges(
+                &[],
+                Some(ExchangeOutput {
+                    node_id: 2,
+                    routing: ExchangeRouting::Hash(vec![0]),
+                    target_workers: vec![2, 1],
+                })
+            ))
+        );
+        assert!(leaf.streams.is_empty());
+        // The merge reads the four leaves and gathers on cn1.
+        assert_eq!(
+            merge.edges,
+            Some(weather_edges(
+                &[(2, 4)],
+                Some(ExchangeOutput {
+                    node_id: 4,
+                    routing: ExchangeRouting::Gather,
+                    target_workers: vec![1],
+                })
+            ))
+        );
+        assert_eq!(merge.streams, positional(2));
+        assert_eq!(gather.edges, Some(weather_edges(&[(4, 2)], None)));
+        assert_eq!(gather.streams, positional(4));
+
+        for run in &runs {
+            assert_eq!(run.parked_or_received, 0, "{run:?}");
+        }
+        assert_eq!(service.exchanges.counts(), ExchangeCounts::default());
+        assert_eq!(
+            report_ends(&frontend.wait_for(3)),
+            [
+                (0, TStatusCode::OK, String::new()),
+                (2, TStatusCode::OK, String::new()),
+                (4, TStatusCode::OK, String::new())
+            ]
+        );
+        assert!(
+            executor.ended.lock().unwrap().is_empty(),
+            "its fragments finishing does not end a query: another may still come"
+        );
+
+        // The gather's rows reach the FE, and its last row ends the query on the exchange.
+        let fetch = || {
+            route(
+                &service,
+                methods::FETCH_DATA,
+                fetch_request(WEATHER_QUERY_HI, WEATHER_QUERY_LO + 1),
+                Vec::new(),
+            )
+        };
+        let rows = fetch();
+        let reply = PFetchDataResult::decode(rows.body.as_slice()).unwrap();
+        assert_eq!(reply.status.status_code, TStatusCode::OK.0);
+        assert_eq!(reply.eos, Some(false));
+        let batch =
+            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&rows.attachment).unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        let reply = PFetchDataResult::decode(fetch().body.as_slice()).unwrap();
+        assert_eq!(reply.eos, Some(true));
+        assert_eq!(*executor.ended.lock().unwrap(), [WEATHER_QUERY]);
+        // The FE's cancel of the finished query finds it ended.
+        cancel_with(
+            &service,
+            WEATHER_QUERY_HI,
+            Some(crate::proto::starrocks::PPlanFragmentCancelReason::QueryFinished),
+            None,
+        );
+        senders_done(&service);
+        assert_eq!(*executor.ended.lock().unwrap(), [WEATHER_QUERY]);
+        assert!(executor.aborted.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_destination_outside_the_exchange_world_fails_the_fragment() {
+        let frontend = crate::fe_report::fake_frontend::FakeFrontend::start(TStatusCode::OK);
+        // cn2, where merge-0 runs, is not among the peers.
+        let (service, executor) = weather_cn1(
+            &[WEATHER_CNS[0], WEATHER_CNS[1], WEATHER_CNS[3]],
+            ExchangeRecorder::default(),
+        );
+        let status = exec(&service, &weather("leaf-1", &frontend));
+        assert_eq!(status.status_code, TStatusCode::INTERNAL_ERROR.0);
+        let error = status.error_msgs.join("; ");
+        assert!(
+            error.contains("destination 127.0.0.1:8260") && error.contains("not in --brpc-peers"),
+            "{error}"
+        );
+        assert_eq!(executor.runs.lock().unwrap().len(), 0);
+        assert!(
+            executor.ended.lock().unwrap().is_empty(),
+            "nothing reached the exchange"
+        );
+    }
+
+    #[test]
+    fn a_second_instance_of_a_fragment_on_one_cn_is_refused() {
+        let frontend = crate::fe_report::fake_frontend::FakeFrontend::start(TStatusCode::OK);
+        let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+        exec_ok(&service, &weather("leaf-1", &frontend));
+        // Another instance of the leaf fragment, which the FE sent to cn3.
+        let status = exec(&service, &weather("leaf-0", &frontend));
+        assert_eq!(status.status_code, TStatusCode::INTERNAL_ERROR.0);
+        let error = status.error_msgs.join("; ");
+        assert!(
+            error.contains("already runs an instance of the fragment that sends to exchange 2"),
+            "{error}"
+        );
+        assert_eq!(executor.runs.lock().unwrap().len(), 1);
+        // The query failed here, so it fails on every worker and ends here.
+        let aborted = executor.aborted.lock().unwrap().clone();
+        assert_eq!(aborted.len(), 1, "{aborted:?}");
+        assert_eq!(aborted[0].0, WEATHER_QUERY);
+        assert!(
+            aborted[0].1.contains("already runs an instance"),
+            "{aborted:?}"
+        );
+        assert_eq!(*executor.ended.lock().unwrap(), [WEATHER_QUERY]);
+    }
+
+    #[test]
+    fn a_sender_only_cn_ends_a_query_on_the_exchange_at_its_deadline() {
+        // After a successful query the FE sends such a CN no cancel.
+        let frontend = crate::fe_report::fake_frontend::FakeFrontend::start(TStatusCode::OK);
+        let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+        exec_ok(&service, &with_timeout(weather("leaf-1", &frontend), 1));
+        assert!(executor.ended.lock().unwrap().is_empty());
+        eventually("the query's deadline to end it on the exchange", || {
+            *executor.ended.lock().unwrap() == [WEATHER_QUERY]
+        });
+        assert!(executor.aborted.lock().unwrap().is_empty());
+        assert_eq!(
+            report_ends(&frontend.wait_for(1)),
+            [(4, TStatusCode::OK, String::new())]
+        );
+    }
+
+    #[test]
+    fn the_fes_cancel_ends_a_query_on_the_exchange_and_a_failure_aborts_it_first() {
+        use crate::proto::starrocks::PPlanFragmentCancelReason as Reason;
+        let frontend = crate::fe_report::fake_frontend::FakeFrontend::start(TStatusCode::OK);
+        let ended_after = |reason, message| {
+            let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+            exec_ok(&service, &weather("leaf-1", &frontend));
+            cancel_with(&service, WEATHER_QUERY_HI, Some(reason), message);
+            eventually("the cancel to end the query on the exchange", || {
+                *executor.ended.lock().unwrap() == [WEATHER_QUERY]
+            });
+            executor.aborted.lock().unwrap().clone()
+        };
+        assert!(ended_after(Reason::QueryFinished, None).is_empty());
+        assert_eq!(
+            ended_after(Reason::InternalError, Some("a scan failed on cn3")),
+            [(
+                WEATHER_QUERY,
+                "query cancelled: a scan failed on cn3".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_receiver_whose_rows_never_come_is_failed_and_aborted_at_its_deadline() {
+        let frontend = crate::fe_report::fake_frontend::FakeFrontend::start(TStatusCode::OK);
+        let (lost_sender, rows) = channel();
+        let (service, executor) = weather_cn1(
+            &WEATHER_CNS,
+            ExchangeRecorder {
+                rows: Some(Mutex::new(rows)),
+                ..ExchangeRecorder::default()
+            },
+        );
+        // The dispatch replies while the gather waits on the exchange.
+        let gather = with_timeout(weather("gather", &frontend), 1);
+        assert_eq!(dispatch(&service, &gather).status_code, TStatusCode::OK.0);
+        let timed_out = "query timed out after 1 s on this CN";
+        assert_eq!(
+            fetch_error(&service, WEATHER_QUERY_HI, WEATHER_QUERY_LO + 1),
+            timed_out
+        );
+        eventually("the deadline to end the query on the exchange", || {
+            *executor.ended.lock().unwrap() == [WEATHER_QUERY]
+        });
+        assert_eq!(
+            *executor.aborted.lock().unwrap(),
+            [(WEATHER_QUERY, timed_out.to_string())]
+        );
+        // The abort is what ends the run. Its report leads with the query's cause, and the
+        // query, already ended, is not ended again.
+        drop(lost_sender);
+        senders_done(&service);
+        assert_eq!(
+            report_ends(&frontend.wait_for(1)),
+            [(
+                0,
+                TStatusCode::INTERNAL_ERROR,
+                format!("{timed_out} (the exchange query was aborted)")
+            )]
+        );
+        assert_eq!(*executor.ended.lock().unwrap(), [WEATHER_QUERY]);
+        assert_eq!(executor.aborted.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_fragment_without_exchange_edges_runs_off_the_exchange_in_exchange_mode() {
+        let (service, executor) = weather_cn1(&WEATHER_CNS, ExchangeRecorder::default());
+        let mut params = supported_fragment();
+        params.fragment.as_mut().unwrap().output_sink = Some(result_sink());
+        params.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 7)));
+        exec_ok(&service, &params);
+        let runs = executor.runs.lock().unwrap().clone();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].edges, None);
+        let rows = route(
+            &service,
+            methods::FETCH_DATA,
+            fetch_request(0, 7),
+            Vec::new(),
+        );
+        assert_eq!(
+            PFetchDataResult::decode(rows.body.as_slice()).unwrap().eos,
+            Some(false)
+        );
+        assert!(!rows.attachment.is_empty());
+        let end = route(
+            &service,
+            methods::FETCH_DATA,
+            fetch_request(0, 7),
+            Vec::new(),
+        );
+        assert_eq!(
+            PFetchDataResult::decode(end.body.as_slice()).unwrap().eos,
+            Some(true)
+        );
+        assert!(
+            executor.ended.lock().unwrap().is_empty(),
+            "it was never on the exchange"
+        );
     }
 }

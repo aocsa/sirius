@@ -29,6 +29,9 @@ const TWO_PHASE_AVG: &str = "tpch-sf1000-two-phase-avg";
 /// "slot N (tuple T) is not part of the row layout". The BE finds a slot ref's column by slot id
 /// alone (`Chunk::get_column_by_slot_id`), so those plans are valid.
 const SLOT_LAYOUT: &str = "tpch-sf1000-slot-layout";
+/// `SELECT RainToday, count(*) FROM FILES(...) GROUP BY RainToday` on 4 CNs: 4 leaf, 2 merge
+/// (EXCHANGE 2) and 1 gather (EXCHANGE 4) instance.
+const WEATHER_4CN: &str = "weather-4cn";
 
 /// Reads a recorded fragment from a fixture directory.
 fn load(dir: &str, name: &str) -> TExecPlanFragmentParams {
@@ -44,25 +47,20 @@ fn load(dir: &str, name: &str) -> TExecPlanFragmentParams {
     params
 }
 
-/// Translates a recorded fragment with every exchange bound to a stream, the way the CN binds
-/// them. The sender's column names only have to match the exchange row's width.
+/// Translates a recorded fragment with every exchange bound to a stream whose columns are named
+/// by position, the way a CN in exchange mode binds them.
 fn translate(dir: &str, name: &str) -> Result<TranslatedPlan, TranslateError> {
     translate_after(dir, name, &[])
 }
 
 /// Like [`translate`], but binds each listed exchange to the output names of its translated
-/// sender fragment, as the CN does, instead of one name per descriptor slot.
+/// sender fragment, as the CN does when the sender ran first.
 fn translate_after(
     dir: &str,
     name: &str,
     senders: &[(i32, &TranslatedPlan)],
 ) -> Result<TranslatedPlan, TranslateError> {
     let params = load(dir, name);
-    let slots = params
-        .desc_tbl
-        .as_ref()
-        .and_then(|desc| desc.slot_descriptors.as_deref())
-        .unwrap_or_default();
     let inputs: Vec<ExchangeInput> = params
         .fragment
         .as_ref()
@@ -71,22 +69,13 @@ fn translate_after(
         .nodes
         .iter()
         .filter(|node| node.node_type == TPlanNodeType::EXCHANGE_NODE)
-        .map(|node| {
-            let tuples = &node.exchange_node.as_ref().unwrap().input_row_tuples;
-            let width = slots
+        .map(|node| ExchangeInput {
+            node_id: node.node_id,
+            stream_view: format!("sirius_stream_{}", node.node_id),
+            names: senders
                 .iter()
-                .filter(|slot| slot.is_materialized != Some(false))
-                .filter(|slot| slot.parent.is_some_and(|parent| tuples.contains(&parent)))
-                .count();
-            let names = match senders.iter().find(|(id, _)| *id == node.node_id) {
-                Some((_, sender)) => sender.output_names.clone(),
-                None => (0..width).map(|index| format!("c{index}")).collect(),
-            };
-            ExchangeInput {
-                node_id: node.node_id,
-                stream_view: format!("sirius_stream_{}", node.node_id),
-                names,
-            }
+                .find(|(id, _)| *id == node.node_id)
+                .map(|(_, sender)| sender.output_names.clone()),
         })
         .collect();
     PlanTranslator::new().translate_fragment_with_exchange_inputs(&params, &inputs)
@@ -161,6 +150,70 @@ fn stream_types(plan: &TranslatedPlan, node_id: i32) -> Vec<String> {
         .iter()
         .map(|column| column.ty.clone())
         .collect()
+}
+
+/// Returns the column names the plan declares for exchange `node_id`'s stream.
+fn stream_names(plan: &TranslatedPlan, node_id: i32) -> Vec<String> {
+    plan.stream_inputs
+        .iter()
+        .find(|input| input.node_id == node_id)
+        .unwrap_or_else(|| panic!("no stream declared for exchange {node_id}"))
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect()
+}
+
+/// `c0` to `c<width - 1>`.
+fn positional(width: usize) -> Vec<String> {
+    (0..width).map(|index| format!("c{index}")).collect()
+}
+
+/// Each weather-4cn merge instance translates without its four leaf senders: exchange 2 is a
+/// stream of the group key and the partial count, named by position, and the output is
+/// gathered, not partitioned.
+#[test]
+fn weather_merge_translates_alone_with_positional_exchange_columns() {
+    for name in ["merge-0", "merge-1"] {
+        let plan = translate(WEATHER_4CN, name).unwrap();
+        assert_eq!(plan.stream_inputs.len(), 1, "{name}");
+        assert_eq!(stream_names(&plan, 2), positional(2), "{name}");
+        assert_eq!(stream_types(&plan, 2), ["VARCHAR", "BIGINT"], "{name}");
+        assert!(function_names(&plan).contains(&"sum".to_string()), "{name}");
+        assert_eq!(plan.output_names.len(), 2, "{name}");
+        assert_eq!(plan.output_partition_columns, None, "{name}");
+    }
+}
+
+/// The weather-4cn gather translates without its two merge senders: exchange 4 is a stream of
+/// the merged row, named by position.
+#[test]
+fn weather_gather_translates_alone_with_positional_exchange_columns() {
+    let plan = translate(WEATHER_4CN, "gather").unwrap();
+    assert_eq!(plan.stream_inputs.len(), 1);
+    assert_eq!(stream_names(&plan, 4), positional(2));
+    assert_eq!(stream_types(&plan, 4), ["VARCHAR", "BIGINT"]);
+    assert_eq!(plan.output_names.len(), 2);
+    assert_eq!(plan.output_partition_columns, None);
+}
+
+/// A sender-supplied name list must still be as wide as the exchange row.
+#[test]
+fn weather_gather_refuses_sender_names_of_another_width() {
+    let params = load(WEATHER_4CN, "gather");
+    let input = ExchangeInput {
+        node_id: 4,
+        stream_view: "sirius_stream_4".to_string(),
+        names: Some(vec!["only".to_string()]),
+    };
+    let err = PlanTranslator::new()
+        .translate_fragment_with_exchange_inputs(&params, &[input])
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("has 2 fields but exchange input has 1 names"),
+        "{err}"
+    );
 }
 
 /// The leaf partially sums per region and hash-partitions its output on `region`.
@@ -680,6 +733,18 @@ fn q01_two_phase_avg_partial_and_merge_agree_on_the_exchange_row() {
     }
     assert!(!uses_fp64(&partial));
     assert!(!uses_fp64(&merge));
+}
+
+/// A receiver translated before its senders names each exchange column by position, as many as
+/// the senders ship: q01's merge reads 13 columns, the 10 descriptor slots plus the count of each
+/// of its three AVGs, with the types the partial step emits.
+#[test]
+fn q01_merge_translates_alone_with_the_row_its_partial_step_ships() {
+    let (_, after_sender) = translate_two_phase("q01-partial", "q01-merge", 3);
+    let alone = translate(TWO_PHASE_AVG, "q01-merge").unwrap();
+    assert_eq!(stream_names(&alone, 3), positional(13));
+    assert_eq!(stream_types(&alone, 3), stream_types(&after_sender, 3));
+    assert_eq!(alone.output_names, after_sender.output_names);
 }
 
 /// The scale argument of a `sirius_decimal_divide` call.

@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    ComputeNodeConfig, Host,
+    ComputeNodeConfig, ExchangeWorld, Host,
     compute_node_service::SiriusComputeNodeService,
     fragment_executor::{FragmentExecutor, StubExecutor},
     nixl_chunk::NixlEndpoint,
@@ -41,22 +41,27 @@ impl BrpcServer {
             &ComputeNodeConfig::default(),
             None,
             None,
+            None,
         )
     }
 
     /// Builds a BRPC server that dispatches fragments to `executor` (the GPU-backed
     /// `SiriusEngine`, or a stub) for the CN `compute_node` advertises, exchanging with remote
     /// CNs through `nixl` when it has one. Instances report their end only to an FE on
-    /// `frontend_host`, the configured one (`None` trusts any).
+    /// `frontend_host`, the configured one (`None` trusts any). With `exchange` the CN is in
+    /// exchange mode: fragments exchange through the engine `executor` runs them on, which must
+    /// be a worker of the same world.
     pub fn with_executor(
         executor: Arc<dyn FragmentExecutor>,
         compute_node: &ComputeNodeConfig,
         nixl: Option<Arc<dyn NixlEndpoint>>,
         frontend_host: Option<Host>,
+        exchange: Option<ExchangeWorld>,
     ) -> Self {
         let service = PInternalServiceRouter::new(
             SiriusComputeNodeService::with_executor(executor, compute_node, nixl)
-                .reporting_to(frontend_host),
+                .reporting_to(frontend_host)
+                .on_exchange(exchange),
         );
         Self {
             inner: BrpcServiceServer::with_service(service),

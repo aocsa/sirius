@@ -157,8 +157,10 @@ pub struct ExchangeInput {
     /// Name of the engine view this exchange's input stream is read through.
     pub stream_view: String,
     /// Sender output names, which become the stream's column names. Bound by position: one per
-    /// column of the exchange's `input_row_tuples`, in row order.
-    pub names: Vec<String>,
+    /// column of the exchange's `input_row_tuples`, in row order. `None` names the columns by
+    /// position (`c0`, `c1`, ...), as many as that row has, for a receiver translated before its
+    /// senders.
+    pub names: Option<Vec<String>>,
 }
 
 /// The schema one exchange's input stream must be declared with, as the plan reads it.

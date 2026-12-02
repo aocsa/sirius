@@ -740,7 +740,8 @@ fn collect_slot_ref_hits(node: &TPlanNode, candidates: &BTreeSet<i32>, hits: &mu
 /// An exchange is a fragment boundary: the receiver has nothing of its own to read, so the
 /// compute node binds one [`ExchangeInput`] per exchange node, naming the engine view
 /// (`sirius_stream_<node_id>`) the input stream is read through. The read's schema comes from
-/// the FE's `input_row_tuples`; its column names are the sender's, bound positionally.
+/// the FE's `input_row_tuples`; its column names are the sender's, bound positionally, or
+/// `c0`, `c1`, ... when the input brings none.
 ///
 /// A merging exchange (`sort_info` present) is a stream read wrapped in a sort.
 fn translate_exchange(
@@ -819,15 +820,18 @@ fn translate_exchange(
         layout = RowLayout::new(bindings);
     }
     let output_width = layout.len();
-    if input.names.len() != output_width {
-        return Err(TranslateError::descriptor(format!(
-            "row layout {:?} has {} fields but exchange input has {} names",
-            exchange.input_row_tuples,
-            output_width,
-            input.names.len()
-        )));
-    }
-    schema.names = input.names.clone();
+    schema.names = match &input.names {
+        Some(names) if names.len() != output_width => {
+            return Err(TranslateError::descriptor(format!(
+                "row layout {:?} has {} fields but exchange input has {} names",
+                exchange.input_row_tuples,
+                output_width,
+                names.len()
+            )));
+        }
+        Some(names) => names.clone(),
+        None => (0..output_width).map(|index| format!("c{index}")).collect(),
+    };
 
     let columns = schema
         .names
