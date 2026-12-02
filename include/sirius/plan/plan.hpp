@@ -8,8 +8,10 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace sirius {
 /// Predicate operator for Expression::compare(). Values may be copied between threads.
@@ -29,8 +31,19 @@ enum class Comparison : sirius_comparison {
 /// bool is_scan = scan->kind() == sirius::PlanNodeKind::parquet_scan;
 /// @endcode
 enum class PlanNodeKind : sirius_plan_node_kind {
-  parquet_scan = SIRIUS_NODE_PARQUET_SCAN,
-  filter       = SIRIUS_NODE_FILTER
+  parquet_scan       = SIRIUS_NODE_PARQUET_SCAN,
+  filter             = SIRIUS_NODE_FILTER,
+  parquet_split_scan = SIRIUS_NODE_PARQUET_SPLIT_SCAN
+};
+/// One split of a scan: the byte range [offset, offset + length) of a local Parquet file.
+/// A split owns the row groups that start inside its range.
+/// @code{.cpp}
+/// sirius::ScanSplit split{"data.parquet", 0, 4096};
+/// @endcode
+struct ScanSplit {
+  std::string path;        ///< Native path bytes, as for PlanNode::scan_parquet().
+  std::uint64_t offset{};  ///< First byte of the range.
+  std::uint64_t length{};  ///< Nonzero number of bytes.
 };
 
 /** @brief A typed expression retaining its input scope and children.
@@ -98,7 +111,8 @@ class Expression {
   }
 
   /// Compare two expressions of the same type. Int64 supports all comparisons.
-  /// Booleans support equality and inequality. A NULL operand gives a NULL result.
+  /// Booleans support equality and inequality. Strings support none. A NULL operand
+  /// gives a NULL result.
   /// Column references on both sides must come from the same input node. Literals
   /// can be used on either side. An incompatible type, operator, or input node, or
   /// an expression tree deeper than 256 levels, returns ErrorCode::invalid_argument.
@@ -193,6 +207,42 @@ class PlanNode {
       sirius_plan_scan_parquet(path.data(), path.size(), schema.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
+  }
+
+  /// Describe a scan of local Parquet files by an explicit list of splits. The table name
+  /// is a display name. The schema names the columns the scan reads, matched to file columns
+  /// by name. Construction copies the name and the splits and retains the schema. An empty
+  /// list, a zero-length or overflowing range, two overlapping splits of one path, or a path
+  /// that scan_parquet() rejects returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::ScanSplit splits[] = {{"data.parquet", 0, 4096}};
+  /// auto scan = sirius::PlanNode::scan_parquet_splits("weather", splits, *schema);
+  /// if (!scan) return std::unexpected(scan.error());
+  /// @endcode
+  [[nodiscard]] static std::expected<PlanNode, Error> scan_parquet_splits(
+    std::string_view table, std::span<const ScanSplit> splits, const Schema& schema) noexcept
+  {
+    try {
+      std::vector<sirius_scan_split> descriptors;
+      descriptors.reserve(splits.size());
+      for (const auto& split : splits)
+        descriptors.push_back({split.path.data(), split.path.size(), split.offset, split.length});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_scan_parquet_splits(table.data(),
+                                                          table.size(),
+                                                          descriptors.data(),
+                                                          descriptors.size(),
+                                                          schema.handle_,
+                                                          &result,
+                                                          &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
 
   /// Reference the column at a zero-based position in this node's output. The

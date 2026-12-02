@@ -20,10 +20,10 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * The initial subset supports one local Parquet scan followed by filters. Each node retains
- * its input. Nodes are never fused or reordered. Operator-specific properties and additional
- * operators can be introduced separately. Node chains and expression trees are limited to
- * 256 levels to bound traversal and destruction stack use.
+ * The initial subset supports one local Parquet scan, of a file or of a list of byte-range
+ * splits, followed by filters. Each node retains its input. Nodes are never fused or reordered.
+ * Operator-specific properties and additional operators can be introduced separately. Node chains
+ * and expression trees are limited to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -42,7 +42,7 @@ typedef struct sirius_expression sirius_expression;
 typedef struct sirius_plan sirius_plan;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
-enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2 };
+enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2, SIRIUS_NODE_PARQUET_SPLIT_SCAN = 3 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
 enum {
@@ -70,6 +70,37 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet(const char* path,
                                                      const sirius_schema* schema,
                                                      sirius_plan_node** out_node,
                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed description of one split: the byte range [offset, offset + length) of one local
+ * Parquet file. path follows the rules of sirius_plan_scan_parquet. length is nonzero and
+ * offset + length does not overflow. A split owns the row groups that start inside its range,
+ * so splits that cover a file without overlap read each of its rows once. Factories copy paths.
+ */
+typedef struct sirius_scan_split {
+  const char* path;
+  size_t path_size;
+  uint64_t offset;
+  uint64_t length;
+} sirius_scan_split;
+/** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
+ * nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
+ * order; they are matched to file columns by name, and other file columns are not read. Two
+ * splits of one path must not overlap. No file is opened; preparation must bind the files and
+ * check their schemas. splits, schema, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_scan_split split = {"data.parquet", 12, 0, 4096};
+ * sirius_plan_node *scan = NULL;
+ * sirius_status status =
+ *   sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &scan, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
+                                                            size_t table_size,
+                                                            const sirius_scan_split* splits,
+                                                            size_t split_count,
+                                                            const sirius_schema* schema,
+                                                            sirius_plan_node** out_node,
+                                                            sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Create a reference scoped to input at a zero-based column position. Its type and
  * nullability come from the schema. input and out_expression must not be NULL.
  * @code{.c}
@@ -100,7 +131,8 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_boolean(
   uint32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
- * Int64 supports all comparisons; Boolean supports equality and inequality. The result is
+ * Int64 supports all comparisons; Boolean supports equality and inequality; String supports
+ * none. The result is
  * Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  * left, right, and out_expression must not be NULL.
  * @code{.c}
@@ -181,8 +213,10 @@ SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
  */
 SIRIUS_EXPORT sirius_plan_node* sirius_plan_root(const sirius_plan* plan) SIRIUS_C_NOEXCEPT;
 /** Borrow a NUL-terminated, human-readable description until plan is released.
- * Returns an empty string for NULL. Names and paths are escaped. Formatting is diagnostic,
- * not a serialization format or stable machine-readable interface.
+ * Returns an empty string for NULL. Names and paths are escaped. A plan of one file scan and
+ * filters is printed as an indented chain followed by its output schema; any other plan is
+ * printed as a tree, one operator per line, root first. Formatting is diagnostic, not a
+ * serialization format or stable machine-readable interface.
  * @code{.c}
  * const char *description = sirius_plan_describe(plan);
  * @endcode

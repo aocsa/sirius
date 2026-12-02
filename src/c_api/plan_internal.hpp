@@ -47,6 +47,15 @@ struct comparison {
 struct parquet_scan {
   std::string path;
 };
+struct split {
+  std::string path;
+  uint64_t offset;
+  uint64_t length;
+};
+struct parquet_split_scan {
+  std::string table;
+  std::vector<split> splits;
+};
 struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
@@ -80,7 +89,9 @@ struct sirius_expression {
   }
 };
 struct sirius_plan_node {
-  using value_type = std::variant<sirius::c_api::plan::parquet_scan, sirius::c_api::plan::filter>;
+  using value_type = std::variant<sirius::c_api::plan::parquet_scan,
+                                  sirius::c_api::plan::filter,
+                                  sirius::c_api::plan::parquet_split_scan>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

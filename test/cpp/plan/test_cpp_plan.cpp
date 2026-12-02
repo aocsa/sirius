@@ -54,3 +54,22 @@ TEST_CASE("C++ plan construction propagates invalid argument diagnostics", "[cpp
   CHECK_FALSE(scan.schema().field(1).has_value());
   CHECK(scan.filter(Expression::literal_boolean(true).value()).has_value());
 }
+
+TEST_CASE("A C++ split scan reads named string columns from byte ranges", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"RainToday", DataType::string, true}};
+  auto schema        = Schema::create(fields).value();
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}, {"part-1.parquet", 4096, 100}};
+  auto scan          = PlanNode::scan_parquet_splits("FILES", splits, schema).value();
+  CHECK(scan.kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(scan.schema().field(0).value().type == DataType::string);
+  CHECK(Plan::from_root(scan).value().describe().value() ==
+        "Scan FILES [RainToday]  shards=explicit_splits\n");
+
+  ScanSplit overlapping[] = {{"part-0.parquet", 0, 100}, {"part-0.parquet", 50, 100}};
+  auto refused            = PlanNode::scan_parquet_splits("FILES", overlapping, schema);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(PlanNode::scan_parquet_splits("FILES", {}, schema).has_value());
+}

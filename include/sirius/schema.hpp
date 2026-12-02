@@ -19,7 +19,11 @@ namespace sirius {
 /// @code{.cpp}
 /// auto type = sirius::DataType::int64;
 /// @endcode
-enum class DataType : sirius_data_type { boolean = SIRIUS_TYPE_BOOLEAN, int64 = SIRIUS_TYPE_INT64 };
+enum class DataType : sirius_data_type {
+  boolean = SIRIUS_TYPE_BOOLEAN,
+  int64   = SIRIUS_TYPE_INT64,
+  string  = SIRIUS_TYPE_STRING  ///< Variable-length UTF-8.
+};
 
 /// One named column. Schema::create copies the descriptor, including its name.
 /// Concurrent readers are safe while its members are unmodified.

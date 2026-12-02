@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -470,4 +471,54 @@ TEST_CASE("C shared handles can lose their final references on worker threads", 
     start.count_down();
   }
   CHECK(failures == 0);
+}
+
+TEST_CASE("C split scans check their splits and print the scan line", "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 1, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle strings(raw_schema, sirius_schema_release);
+  char first[]               = "part-0.parquet";
+  sirius_scan_split splits[] = {{first, sizeof(first) - 1, 0, 100},
+                                {first, sizeof(first) - 1, 100, 50},
+                                {"part-1.parquet", 14, 4096, 1}};
+  auto split_scan            = [&](const sirius_scan_split* items, size_t count) {
+    sirius_plan_node* out = nullptr;
+    auto status =
+      sirius_plan_scan_parquet_splits("FILES", 5, items, count, strings.get(), &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  auto [status, node] = split_scan(splits, 3);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(node.get()) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  CHECK(sirius_plan_node_input(node.get()) == nullptr);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(sirius_plan_node_schema(node.get()), 0, &observed, nullptr) ==
+          SIRIUS_SUCCESS);
+  CHECK(observed.type == SIRIUS_TYPE_STRING);
+  CHECK(std::string(sirius_plan_describe(plan(node.get()).get())) ==
+        "Scan FILES [RainToday]  shards=explicit_splits\n");
+
+  // A string column has no comparison, so it cannot reach a filter.
+  auto reference         = column(node.get(), 0);
+  sirius_expression* out = nullptr;
+  CHECK(sirius_expression_compare(
+          reference.get(), SIRIUS_COMPARISON_EQUAL, reference.get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+
+  CHECK(split_scan(splits, 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(nullptr, 1).first == SIRIUS_INVALID_ARGUMENT);
+  sirius_scan_split empty[]       = {{"a.parquet", 9, 0, 0}};
+  sirius_scan_split overflowing[] = {{"a.parquet", 9, UINT64_MAX, 1}};
+  sirius_scan_split overlapping[] = {{"a.parquet", 9, 0, 10}, {"a.parquet", 9, 9, 10}};
+  sirius_scan_split remote[]      = {{"s3://bucket/a.parquet", 21, 0, 10}};
+  CHECK(split_scan(empty, 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(overflowing, 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(overlapping, 2).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(remote, 1).first == SIRIUS_INVALID_ARGUMENT);
+  sirius_plan_node* unnamed = nullptr;
+  CHECK(sirius_plan_scan_parquet_splits("", 0, splits, 3, strings.get(), &unnamed, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
 }
