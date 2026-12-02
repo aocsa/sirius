@@ -26,7 +26,9 @@
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
 #include "transparent/join_dimension_after_aggregate.hpp"
+#include "transparent/narrow_outer_join_counts.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
+#include "transparent/push_narrowing_expressions.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
@@ -559,6 +561,11 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
         copy            = copy_logical_plan(*captured, context);
         exists_rewrites = rewrite_subqueries(copy);
       }
+    }
+    narrow_outer_join_counts(*copy, input.optimizer.binder);
+    if (plan_optimization_enabled(context,
+                                  &sirius::operator_params::enable_narrowing_expression_pushdown)) {
+      push_narrowing_expressions(*copy, input.optimizer.binder);
     }
     if (plan_optimization_enabled(context, &sirius::operator_params::enable_late_dimension_join)) {
       // Lookup columns that fit in one GPU do not make a join spill. With the GPU memory

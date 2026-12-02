@@ -83,6 +83,8 @@ class sample_all_gather_boundaries final : public cross_worker_sort_boundaries {
   //! request.num_parts partitions.
   sort_boundaries make(request const& request, ::cuda::stream_ref stream) override;
 
+  [[nodiscard]] std::size_t processes() const override;
+
   //! Whether the gathered samples are still held: from the all-gather until make() has returned
   //! its boundaries.
   [[nodiscard]] bool holds_gathered_samples() const noexcept { return _gathered.has_value(); }

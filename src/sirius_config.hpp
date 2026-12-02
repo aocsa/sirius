@@ -402,6 +402,10 @@ struct operator_params {
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
   bool enable_delim_aggregate_reuse = config::DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE;
 
+  /// Size RIGHT hash joins from their build side so a build that fits runs BUILD_PROBE, streaming
+  /// the probe instead of folding each probe partition whole.
+  bool stream_right_joins = true;
+
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See
   /// `rewrite_correlated_inequality_exists`.
@@ -428,7 +432,11 @@ struct operator_params {
 
   /// Join a lookup table whose columns are only GROUP BY keys after the aggregation. See
   /// `join_dimensions_after_aggregate`.
-  bool enable_late_dimension_join = true;
+  bool enable_late_dimension_join = false;
+
+  /// Compute a projection's expression below the inner join under it when that narrows the rows.
+  /// See `push_narrowing_expressions`.
+  bool enable_narrowing_expression_pushdown = true;
 
   /// Engine-owned histogram budget; 0 = derive from GPU tier capacity. A key range that
   /// does not fit declines the fusion, leaving the ordinary join + aggregate.
