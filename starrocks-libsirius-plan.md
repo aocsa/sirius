@@ -366,7 +366,7 @@ Decisions on the plan page (`starrocks-libsirius-plan.html`):
 | 3 to 5 | Not started (upstream) | |
 | 6 | Done | `exchange_spec::targets`; `[exchange][operators]`: world of 4, targets {2, 1}, ranks 0 and 3 get neither rows nor an end |
 | 7 | Done except the connect of two or more peers through the FFI, which no test covers | `sirius_exchange_host_planned`, `operator_params::plans_exchanges()` at three planner sites, `sirius::ffi::make_context_with_exchange`, `SiriusContext::with_exchange` in `sirius-ffi`; tests in `[exchange][planner]`, `[planner][distributed]`, and an FFI test on a world of one |
-| 8 | Part: the exchange source takes a sender count (`with_sender_count`) | `[exchange][operators]` |
+| 8 | Done (`a3a36831d`). A fragment declares exchange inputs and an exchange output; the lowering is in `src/exchange/fragment_edges.{hpp,cpp}`; the host ends or aborts the query (`Context::end_exchange_query`, `abort_exchange_query`). Not covered: two contexts or a real network; the Rust wrapper is compiled only | `[exchange][fragment_edges]` (7 cases over the loopback fabric), one FFI test in a world of one, full suite passes |
 | 9 to 14 | Not started | |
 
 `pixi run make test` on this state: all 8 shards and the `context`, `cuda_fault`, `fault_mgpu`,
@@ -382,3 +382,6 @@ Found while recording the fixtures:
 - The FE cuts the 4 files into 31 byte-range splits and gives each leaf 7 or 8 of them, mixed
   across files, so a leaf does not read whole files.
 - The exchange node ids are 2 and 4, not 1 and 2 as in the hand-written target.
+
+A second, C++-first track on top of PR #2663 is planned in
+[starrocks-libsirius-cpp-plan.md](starrocks-libsirius-cpp-plan.md).
