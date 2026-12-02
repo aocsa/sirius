@@ -421,3 +421,27 @@ Open after these runs:
   cancel or at the query deadline.
 - That stream 2 reaches only the two merge CNs rests on the senders' declared targets and the
   row totals; the engine logs nothing on the receiving side.
+
+### TPC-H in exchange mode
+
+`experimental/starrocks/integration/tpch-4cn-run.sh` runs the 22 TPC-H queries of the test tools
+repo (`tests/tpch/qNN.sql`, `FILES()` over Parquet) on an FE and 4 CNs in exchange mode and
+compares each result with DuckDB through that repo's `tpch_files_compare.py`. All 22 return
+DuckDB's result on `tpch_sf1` and `tpch_sf10`, with no change to the CN or the engine.
+
+What a run needs:
+
+- The session settings of the tools' harness: `pipeline_dop = 1` and
+  `parallel_fragment_exec_instance_num = 1`. With them the FE puts at most one instance of a
+  fragment on a CN, which exchange mode requires.
+- `sirius.max_concurrent_queries: 16` in each engine's config. A fragment holds an admission
+  permit from its start to its end, also while it waits for its senders, so a CN needs a permit
+  for every fragment of a query it runs. The FE cuts these queries into up to 12 fragments.
+- Data on local disk. On this host a direct 4 MiB read from `/scratch/sirius/datasets` (GPFS)
+  takes either about 4 ms or about 5.5 s, so a query over it can stall for tens of seconds. The
+  script's default `TPCH_DATA` still points there.
+
+Limits of exchange mode that these queries do not reach: runtime filters are off; a second
+instance of a fragment on one CN is refused; after a CN dies the other ranks refuse queries
+until every rank restarts.
+

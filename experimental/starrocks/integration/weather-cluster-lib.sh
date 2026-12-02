@@ -1,9 +1,11 @@
-# Sourced by weather-4cn.sh (records the FE's fragments) and weather-4cn-run.sh (runs the query):
-# the paths and ports of a StarRocks FE with 4 Sirius CNs on 127.0.0.1, and the helpers both use.
+# Sourced by weather-4cn.sh (records the FE's fragments), weather-4cn-run.sh (runs the query) and
+# tpch-4cn-run.sh (runs TPC-H): the paths and ports of a StarRocks FE with 4 Sirius CNs on
+# 127.0.0.1, and the helpers they share.
 # Sourcing it installs a trap that stops every process added to `pids` on any exit.
 
 
 CN_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)   # experimental/starrocks
+REPO=$(cd "$CN_DIR/../.." && pwd)
 SR_RELEASE=${SR_RELEASE:-/tmp/aocsa-plans/sr/StarRocks-4.1.3-ubuntu-amd64}
 DATA_GLOB=${DATA_GLOB:-/tmp/aocsa-plans/big/part-*.parquet}
 SCRATCH=${SCRATCH:-/tmp/aocsa-integ-tools/weather-cluster}
@@ -18,6 +20,8 @@ FE_QUERY_PORT=9030   # conf/fe.conf's query_port
 CN_COUNT=4
 # CN i (0-based) listens on these plus 100 * i.
 HEARTBEAT_PORT=9050 THRIFT_PORT=9060 HTTP_PORT=8040 BRPC_PORT=8060 STARLET_PORT=9070
+# In exchange mode, CN i's engine exchange listens on this plus 100 * i.
+EXCHANGE_PORT=27000
 
 SETTING="SET parallel_exchange_instance_num = 2"
 QUERY="SELECT RainToday, count(*) FROM FILES(\"path\" = \"file://$DATA_GLOB\", \"format\" = \"parquet\") GROUP BY RainToday"
@@ -25,10 +29,9 @@ QUERY="SELECT RainToday, count(*) FROM FILES(\"path\" = \"file://$DATA_GLOB\", \
 [[ -f $TOOL_ENV ]] && source "$TOOL_ENV"
 export JAVA_HOME
 
-pids=()
-cleanup() {
-    status=$?
-    trap - EXIT INT TERM
+pids=() cn_pids=()
+# Stops the FE and the CNs and waits until they are gone, so their ports are free again.
+stop_cluster() {
     kill "${pids[@]}" 2>/dev/null || true
     # `kill -0` succeeds while any of them is still running.
     for _ in $(seq 30); do
@@ -36,6 +39,13 @@ cleanup() {
         sleep 1
     done
     kill -9 "${pids[@]}" 2>/dev/null || true
+    wait "${pids[@]}" 2>/dev/null || true
+    pids=() cn_pids=()
+}
+cleanup() {
+    status=$?
+    trap - EXIT INT TERM
+    stop_cluster
     exit "$status"
 }
 trap cleanup EXIT INT TERM
@@ -79,6 +89,11 @@ alive_cns() {
 
 # Starts the FE in a fresh home and waits for its query port.
 start_fe() {
+    # `sql` would reach an FE that is already there, and the CNs would register with it.
+    if (exec 3<>"/dev/tcp/127.0.0.1/$FE_QUERY_PORT") 2>/dev/null; then
+        echo "port $FE_QUERY_PORT is in use: another FE runs on this host" >&2
+        return 1
+    fi
     # A fresh FE home per run: the release's jars, its own conf, meta, log and pid file.
     rm -rf "${SCRATCH:?}/fe" "$SCRATCH/dumps" "$SCRATCH/cn-logs" "$SCRATCH/out"
     mkdir -p "$FE_HOME"/{bin,conf,meta,log} "$SCRATCH"/{cn-logs,out}
@@ -100,4 +115,57 @@ cn_ports() {
         --heartbeat-port $((HEARTBEAT_PORT + 100 * i)) --thrift-port $((THRIFT_PORT + 100 * i)) \
         --http-port $((HTTP_PORT + 100 * i)) --brpc-port $((BRPC_PORT + 100 * i)) \
         --starlet-port $((STARLET_PORT + 100 * i))
+}
+
+# Builds the CN against libsirius, which must be built already.
+build_engine_cn() {
+    [[ -f $REPO/build/release/libsirius.so ]] || { echo "no $REPO/build/release/libsirius.so" >&2; return 1; }
+    (cd "$CN_DIR" && THRIFT=$CN_DIR/.pixi/envs/cn/bin/thrift pixi run --manifest-path "$REPO/pixi.toml" --locked \
+        cargo build --release -p sirius-starrocks-cn --no-default-features --features sirius-engine)
+}
+
+# The indexes of the CNs in `cn_pids` that are no longer running.
+dead_cns() {
+    local i
+    for i in "${!cn_pids[@]}"; do
+        # Not `kill -0`: a CN that died is a zombie until the shell that started it reaps it.
+        [[ $(ps -o stat= -p "${cn_pids[i]}") == [!Z]* ]] || echo "$i"
+    done
+}
+
+# start_exchange_cns <engine config yaml>: starts the engine-linked CNs in exchange mode, CN i on
+# GPU i, and waits until the FE sees them all alive. Their pids are in `cn_pids`.
+start_exchange_cns() {
+    local engine_config=$1 exchange_peers= brpc_peers= i
+    for i in $(seq 0 $((CN_COUNT - 1))); do
+        exchange_peers+=${exchange_peers:+,}127.0.0.1:$((EXCHANGE_PORT + 100 * i))
+        brpc_peers+=${brpc_peers:+,}127.0.0.1:$((BRPC_PORT + 100 * i))
+    done
+
+    # Every CN is on this host. Left to itself, UCX also picks the host's InfiniBand ports, and a
+    # CN can then crash in its first write to a peer (ucp_worker_add_rkey_config, under
+    # ucp_put_nbx).
+    export UCX_TLS=${UCX_TLS:-cuda_copy,cuda_ipc,tcp,self}
+
+    # The CNs connect to each other before they register with the FE, so they start together.
+    cn_pids=()
+    for i in $(seq 0 $((CN_COUNT - 1))); do
+        echo "$engine_config" >"$SCRATCH/cn$i.yaml"
+        # The engine logs only when asked to: SIRIUS_LOG_LEVEL=debug writes cn-logs/engine<i>/.
+        env ${SIRIUS_LOG_LEVEL:+SIRIUS_LOG_DIR="$SCRATCH/cn-logs/engine$i"} \
+            CUDA_VISIBLE_DEVICES=$i NO_COLOR=1 \
+            LD_LIBRARY_PATH=$REPO/build/release:$REPO/.pixi/envs/default/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} \
+            "$CN_BIN" $(cn_ports "$i") --sirius-config "$SCRATCH/cn$i.yaml" \
+            --exchange-peers "$exchange_peers" --brpc-peers "$brpc_peers" \
+            >"$SCRATCH/cn-logs/cn$i.log" 2>&1 &
+        pids+=($!) cn_pids+=($!)
+    done
+    # A CN whose engine cannot start exits, and its peers follow at their connect timeout.
+    cns_alive_or_one_exited() { alive_cns || [[ -n $(dead_cns) ]]; }
+    wait_for 300 "$CN_COUNT alive compute nodes" cns_alive_or_one_exited || return 1
+    if ! alive_cns >/dev/null; then
+        echo "a CN exited before all $CN_COUNT were alive:" >&2
+        tail -n 1 "$SCRATCH"/cn-logs/cn*.log >&2
+        return 1
+    fi
 }
