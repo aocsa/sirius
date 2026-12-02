@@ -230,6 +230,16 @@ class operator_data {
   }
 
   /**
+   * @brief Whether a task on this data stays out of the pipeline's memory history.
+   *
+   * The history predicts a task's peak memory from the size of its input. A task whose peak is
+   * set by something else says true: its operators size it with
+   * no_history_peak_memory_estimate() each time it runs, and its peak is not recorded for the
+   * tasks that follow. Its output still counts toward the pipeline's totals.
+   */
+  [[nodiscard]] virtual bool exclude_from_memory_history() const noexcept { return false; }
+
+  /**
    * @brief Record the GPU this data should be processed on.
    *
    * Set upstream of task creation when the producer of this data has already
@@ -291,6 +301,15 @@ class pipelineable_operator_data : public operator_data {
    * reuse this object. `dynamic_filter_publication_session` uses them to deduplicate contributions.
    */
   [[nodiscard]] std::vector<std::uint64_t> original_batch_ids() const;
+
+  /**
+   * @brief Whether every row of each Parquet row group behind these batches is in one batch.
+   *
+   * Set by a Parquet scan, whose batches hold whole row groups, and kept by operators that drop
+   * rows or columns but never move a row to another batch. A row-preserving replacement keeps it.
+   */
+  [[nodiscard]] bool whole_row_groups() const noexcept { return _whole_row_groups; }
+  void set_whole_row_groups(bool whole) noexcept { _whole_row_groups = whole; }
 
   /**
    * @brief Returns a new task input of the same type that holds @p batches in place of this one's
@@ -366,14 +385,26 @@ class pipelineable_operator_data : public operator_data {
 
   [[nodiscard]] std::size_t get_estimated_size_in_bytes() const override
   {
-    std::size_t total = 0;
-    auto ro_batches   = get_read_only_batches();
-    for (auto const& ro : ro_batches) {
-      if (!ro.get_data()) { continue; }
-      total = memory::saturating_add(total, ro.get_data()->get_uncompressed_data_size_in_bytes());
-    }
-    return total;
+    return estimate_input_sizes(nullptr).uncompressed_bytes;
   }
+
+  /// Sizes of the batches as a reservation estimate needs them.
+  struct input_size_estimate {
+    std::size_t uncompressed_bytes   = 0;  ///< Decoded size of every batch
+    std::size_t bytes_to_materialize = 0;  ///< Peak device bytes to bring the batches to the GPU
+  };
+
+  /**
+   * @brief Size the batches without waiting for one that another thread holds exclusively.
+   *
+   * A batch counts toward `bytes_to_materialize` when it is off the GPU or, with a
+   * @p target_space, in another memory space. A batch that is being converted (a spill holds its
+   * exclusive lock for the whole write) is sized from the sizes the batch last published and
+   * counted as if it had to be materialized, so the result can exceed the true need but never
+   * falls below it.
+   */
+  [[nodiscard]] input_size_estimate estimate_input_sizes(
+    const ::cucascade::memory::memory_space* target_space) const;
 
   [[nodiscard]] std::string get_origin_tiers() const override
   {
@@ -416,6 +447,7 @@ class pipelineable_operator_data : public operator_data {
   /// with another ID; usually empty.
   std::vector<std::pair<std::size_t, std::uint64_t>> _replaced_batch_ids;
   std::optional<std::vector<::cucascade::read_only_data_batch>> _read_only_data_batches;
+  bool _whole_row_groups{false};
 };
 
 /// Output of a row router. Each batch has its own destination; omitted empty slices retain IDs.
@@ -707,7 +739,10 @@ class sirius_physical_operator {
   [[nodiscard]] virtual std::string_view input_port_for(
     sirius_physical_operator const& producer) const;
 
-  /** @brief Return the input barrier; the default is FULL except for ORDER_BY producers. */
+  /**
+   * @brief Return the input barrier; the default is FULL except for ORDER_BY and SORT_KEY_SAMPLE
+   * producers.
+   */
   [[nodiscard]] virtual MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const;
 
@@ -786,8 +821,8 @@ class sirius_physical_operator {
   //! An operator is a pipeline sink iff its tree parent is a PARTITION, BUILD_FILTER, or
   //! DENSE_COUNT_JOIN — computed from `_parent_op` from the final tree. Those parents consume a
   //! child's output through a repository, so the child terminates its own pipeline. Unconditional
-  //! sinks (e.g. HGB, ORDER_BY, MERGE ops, CONCAT, PARTITION, DENSE_COUNT_JOIN) override to
-  //! `true`; SORT_SAMPLE overrides to `false`.
+  //! sinks (e.g. HGB, SORT_KEY_SAMPLE, MERGE ops, CONCAT, PARTITION, DENSE_COUNT_JOIN) override
+  //! to `true`; SORT_SAMPLE and an ORDER_BY under a SORT_KEY_SAMPLE override to `false`.
   virtual bool is_sink() const
   {
     return _parent_op != nullptr &&
@@ -947,7 +982,7 @@ class sirius_physical_operator {
   [[nodiscard]] virtual bool all_ports_empty();
 
   //! Whether the task creator may hand this operator a task with no input batches. A distributed
-  //! collective needs one on a rank whose input is empty, since the other ranks wait for it.
+  //! collective needs one on a worker whose input is empty, since the other workers wait for it.
   [[nodiscard]] virtual bool runs_without_input() const { return false; }
   //! Check if the pipeline is finished
   bool check_pipeline_finished();

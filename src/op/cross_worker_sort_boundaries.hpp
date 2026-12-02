@@ -42,15 +42,16 @@ struct sort_boundaries {
  * With one set, the operator's boundary task runs even with no input, since the other processes
  * wait for this one's part.
  */
-class cross_rank_sort_boundaries {
+class cross_worker_sort_boundaries {
  public:
-  virtual ~cross_rank_sort_boundaries() = default;
+  virtual ~cross_worker_sort_boundaries() = default;
 
   struct request {
-    //! This process's sample, sorted, key columns only; no columns when it had no input.
+    //! Evenly spaced key rows of this process's sorted sample; no columns with no input.
     cudf::table_view sample_keys;
     std::size_t sample_bytes = 0;
-    //! The bytes the operator samples before it asks; a smaller sample_bytes is a short input.
+    //! The bytes the operator samples before it asks, 0 for all its input; a smaller sample_bytes
+    //! is a short input.
     std::size_t target_sample_bytes = 0;
     //! Partitions this process keeps, at most.
     std::size_t num_parts = 1;
@@ -64,6 +65,10 @@ class cross_rank_sort_boundaries {
    * (an OOM): a retry must not take part a second time.
    */
   virtual sort_boundaries make(request const& request, ::cuda::stream_ref stream) = 0;
+
+  //! The processes that run the sort. The plan's row estimate counts the rows of all of them;
+  //! each sorts its share.
+  [[nodiscard]] virtual std::size_t processes() const { return 1; }
 };
 
 }  // namespace sirius::op

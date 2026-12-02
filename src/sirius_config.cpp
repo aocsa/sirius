@@ -107,7 +107,6 @@ constexpr batch_setting batch_settings[] = {
   {"hash_partition_bytes", &operator_params::hash_partition_bytes, 1},
   {"concat_batch_bytes", &operator_params::concat_batch_bytes, 1},
   {"cross_join_task_bytes", &operator_params::cross_join_task_bytes, 1},
-  {"sort_sample_bytes", &operator_params::sort_sample_bytes, 1},
   {"max_build_hash_table_bytes", &operator_params::max_build_hash_table_bytes, 8},
   {"max_build_probe_resident_bytes", &operator_params::max_build_probe_resident_bytes, 8}};
 
@@ -119,7 +118,6 @@ auto& batch_option(Options& op, const batch_setting& setting)
                            &op.hash_partition_bytes,
                            &op.concat_batch_bytes,
                            &op.cross_join_task_bytes,
-                           &op.sort_sample_bytes,
                            &op.max_build_hash_table_bytes,
                            &op.max_build_probe_resident_bytes};
   static_assert(std::tuple_size_v<decltype(options)> == std::size(batch_settings));
@@ -194,7 +192,8 @@ static std::optional<std::string> rest_fan_out_error(scan_manager::scan_manager_
 namespace {
 
 struct topology {
-  /// 0 = auto: use every GPU visible to topology discovery (CUDA_VISIBLE_DEVICES-aware).
+  /// 0 (`num_gpus: all`, the default): every GPU visible to topology discovery
+  /// (CUDA_VISIBLE_DEVICES-aware).
   std::variant<size_t, std::vector<int>> num_gpus_or_gpu_ids{size_t{0}};
   /// 0 = all active GPUs per query (default). Positive value limits each query to the first
   /// N entries of the sorted active-GPU list, reserving the rest for future concurrent queries.
@@ -558,6 +557,14 @@ try {
   uring.slices_per_pass    = sm.uring.slices_per_pass.get();
   uring.range_batch_slices = sm.uring.range_batch_slices.get();
 
+  auto& gds                = sm_cfg.gds;
+  gds.num_threads          = sm.gds.num_threads.get();
+  gds.task_size            = sm.gds.task_size.get().count();
+  gds.require              = sm.gds.require.get();
+  gds.read_timeout         = sm.gds.read_timeout.get();
+  gds.slow_read_ms_per_mib = sm.gds.slow_read_ms_per_mib.get();
+  gds.max_gb_per_s         = sm.gds.max_gb_per_s.get();
+
   auto const& r = sm.rest;
   auto& rest    = sm_cfg.rest;
   if (auto const* scans = r.n_max_concurrent_scans.get_if()) {
@@ -676,11 +683,13 @@ try {
   ops.fused_scan.max_membership_sources        = op.fused_scan_max_membership_sources.get();
   ops.max_sort_partition_bytes                 = op.max_sort_partition_bytes.get().count();
   ops.max_sort_partition_memory_fraction       = op.max_sort_partition_memory_fraction.get();
+  ops.sort_sample_bytes                        = op.sort_sample_bytes.get().count();
   ops.max_broadcast_join_size                  = op.max_broadcast_join_size.get().count();
   ops.mark_join_build_switch_ratio             = op.mark_join_build_switch_ratio.get();
   ops.enable_dynamic_filter                    = op.enable_dynamic_filter.get();
   ops.enable_dynamic_filter_multi_partition    = op.enable_dynamic_filter_multi_partition.get();
   ops.enable_dynamic_zone_map_filter           = op.enable_dynamic_zone_map_filter.get();
+  ops.enable_dynamic_filter_row_group_pruning  = op.enable_dynamic_filter_row_group_pruning.get();
   ops.dynamic_filter_domain_coverage_threshold = op.dynamic_filter_domain_coverage_threshold.get();
   ops.dynamic_filter_inlist_max_l2_fraction    = op.dynamic_filter_inlist_max_l2_fraction.get();
   ops.dynamic_filter_keep_threshold            = op.dynamic_filter_keep_threshold.get();
@@ -701,6 +710,10 @@ try {
   ops.enable_partial_aggregate_below_join   = op.enable_partial_aggregate_below_join.get();
   ops.enable_subquery_key_carry             = op.enable_subquery_key_carry.get();
   ops.enable_exists_from_aggregate          = op.enable_exists_from_aggregate.get();
+  ops.enable_complete_group_having          = op.enable_complete_group_having.get();
+  ops.enable_late_dimension_join            = op.enable_late_dimension_join.get();
+  ops.enable_narrowing_expression_pushdown  = op.enable_narrowing_expression_pushdown.get();
+  ops.stream_right_joins                    = op.stream_right_joins.get();
   ops.parquet_footer_statistics_max_remote_reads =
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =
@@ -1238,13 +1251,14 @@ void sirius_config::reserve_rest_reactor_cpus()
   if (_scan_manager_config.startup_cpus.empty())
     _scan_manager_config.startup_cpus = cucascade::memory::discover_cpu_constraints().allowed_cpus;
   auto const& allowed = _scan_manager_config.startup_cpus;
-  // Explicit pool affinity may narrow the rank boundary, never expand it.
+  // Explicit pool affinity may narrow the process boundary, never expand it.
   for (auto* pool : pools) {
     auto cpus = pool->cpu_affinity_list.empty()
                   ? allowed
                   : cucascade::memory::intersect_cpu_affinity(pool->cpu_affinity_list, allowed);
     if (cpus.empty())
-      throw configuration_input_error("thread pool affinity has no CPUs within the rank boundary");
+      throw configuration_input_error(
+        "thread pool affinity has no CPUs within the process boundary");
     pool->cpu_affinity_list = std::move(cpus);
   }
   if (!_scan_manager_config.reserve_rest_reactor_cpus) {
@@ -1320,6 +1334,13 @@ void sirius_config::enforce_native_backend_for_multi_gpu()
   size_t num_gpus = std::ranges::count_if(_memory_space_configs, [](auto const& space) {
     return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(space);
   });
+  // Rewriting gds to native would read through io_uring without saying so.
+  if (num_gpus > 1 && _scan_manager_config.backend == scan_manager::io_backend::gds) {
+    throw std::runtime_error(
+      "sirius_config: scan_manager.backend 'gds' supports one GPU per "
+      "process, but " +
+      std::to_string(num_gpus) + " GPUs are configured");
+  }
   if (num_gpus > 1 && _scan_manager_config.backend != scan_manager::io_backend::native) {
     SIRIUS_LOG_WARN(
       "sirius_config: backend was not 'native' but {} GPUs are configured; "
@@ -1334,6 +1355,18 @@ const std::vector<cucascade::memory::memory_space_config>& sirius_config::get_me
   const noexcept
 {
   return _memory_space_configs;
+}
+
+std::uint64_t sirius_config::smallest_gpu_downgrade_threshold() const
+{
+  std::uint64_t smallest = 0;
+  for (auto const& space : _memory_space_configs) {
+    auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+    if (gpu == nullptr || gpu->memory_capacity == 0) { continue; }
+    std::uint64_t const threshold = gpu->downgrade_trigger_threshold();
+    smallest                      = smallest == 0 ? threshold : std::min(smallest, threshold);
+  }
+  return smallest;
 }
 
 const exec::thread_pool_config& sirius_config::get_gpu_pipeline_executor_config() const noexcept

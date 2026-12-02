@@ -19,6 +19,7 @@
 #include "duckdb/common/open_file_info.hpp"
 #include "duckdb/main/database.hpp"
 #include "exchange/exchange_runtime.hpp"
+#include "exchange/worker_control.hpp"
 #include "expression_evaluator/expression_evaluator_strategy.hpp"
 #include "telemetry/nvtx.hpp"
 
@@ -2641,6 +2642,9 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   CreateTableFunctionInfo set_session_label_info(set_session_label);
   catalog.CreateTableFunction(transaction, set_session_label_info);
 
+  // Lets a distributed gateway restart this worker to join a new set of peers.
+  sirius::exchange::register_worker_control_functions(instance);
+
   // Profiler control functions for nsys --capture-range=cudaProfilerApi
   TableFunction profiler_start(
     "profiler_start", {}, ProfilerStartFunction, ProfilerBind, ProfilerInit);
@@ -2859,30 +2863,103 @@ static void SetExchangePeers(ClientContext& context, SetScope scope, Value& para
   get_operator_params(context, scope)->exchange_peers = std::move(peers);
 }
 
+/// StringValue::Get of a NULL is an INTERNAL error, which invalidates the database, and
+/// UBigIntValue::Get of one reads a number that was never set.
+static void refuse_null(char const* name, Value const& parameter)
+{
+  if (parameter.IsNull()) { throw InvalidInputException("%s cannot be NULL: RESET it", name); }
+}
+
 static void SetExchangeHostStaging(ClientContext& context, SetScope scope, Value& parameter)
 {
+  refuse_null("sirius_exchange_host_staging", parameter);
   get_operator_params(context, scope)->exchange_host_staging =
     sirius::exchange::parse_host_staging(StringValue::Get(parameter));
 }
 
-static void SetExchangeRank(ClientContext& context, SetScope scope, Value& parameter)
+static void SetExchangeMnnvl(ClientContext& context, SetScope scope, Value& parameter)
 {
-  auto const rank = UBigIntValue::Get(parameter);
-  if (rank > std::numeric_limits<uint32_t>::max()) {
-    throw InvalidInputException("sirius_exchange_rank %llu does not fit 32 bits", rank);
+  refuse_null("sirius_exchange_mnnvl", parameter);
+  get_operator_params(context, scope)->exchange_mnnvl =
+    sirius::exchange::parse_mnnvl(StringValue::Get(parameter));
+}
+
+static void SetExchangeFrameBytes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_exchange_frame_bytes", parameter);
+  auto const bytes = UBigIntValue::Get(parameter);
+  if (bytes == 0 || bytes % 256 != 0 || bytes > sirius::exchange::max_frame_bytes) {
+    throw InvalidInputException(
+      "sirius_exchange_frame_bytes must be a positive multiple of 256 up to %llu, not %llu",
+      static_cast<unsigned long long>(sirius::exchange::max_frame_bytes),
+      bytes);
   }
-  auto* params       = get_operator_params(context, scope);
-  auto next          = *params;
-  next.exchange_rank = static_cast<uint32_t>(rank);
+  get_operator_params(context, scope)->exchange_frame_bytes = bytes;
+}
+
+/// Parses a frame count setting @p name: 1 to max_ring_frames.
+static uint32_t ring_frames(char const* name, Value& parameter)
+{
+  refuse_null(name, parameter);
+  auto const frames = UBigIntValue::Get(parameter);
+  if (frames == 0 || frames > sirius::exchange::max_ring_frames) {
+    throw InvalidInputException(
+      "%s must be 1 to %u, not %llu", name, sirius::exchange::max_ring_frames, frames);
+  }
+  return static_cast<uint32_t>(frames);
+}
+
+static void SetExchangeSendFrames(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->exchange_send_frames =
+    ring_frames("sirius_exchange_send_frames", parameter);
+}
+
+static void SetExchangeTcpLanes(ClientContext& context, SetScope scope, Value& parameter)
+{
+  refuse_null("sirius_exchange_tcp_lanes", parameter);
+  auto const lanes = UBigIntValue::Get(parameter);
+  if (lanes > sirius::exchange::max_tcp_lanes) {
+    throw InvalidInputException("sirius_exchange_tcp_lanes must be 0 (automatic) to %u, not %llu",
+                                sirius::exchange::max_tcp_lanes,
+                                lanes);
+  }
+  get_operator_params(context, scope)->exchange_tcp_lanes = static_cast<uint32_t>(lanes);
+}
+
+static void SetExchangeRecvFramesPerPeer(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->exchange_recv_frames_per_peer =
+    ring_frames("sirius_exchange_recv_frames_per_peer", parameter);
+}
+
+static void SetExchangeWorker(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto const worker = UBigIntValue::Get(parameter);
+  if (worker > std::numeric_limits<uint32_t>::max()) {
+    throw InvalidInputException("sirius_exchange_worker %llu does not fit 32 bits", worker);
+  }
+  auto* params         = get_operator_params(context, scope);
+  auto next            = *params;
+  next.exchange_worker = static_cast<uint32_t>(worker);
   // Peers set first: connect now, during session setup, rather than inside the first
-  // distributed query, which would otherwise wait for every peer's process to reach it. The rank
+  // distributed query, which would otherwise wait for every peer's process to reach it. The worker
   // is kept only once that succeeds.
   if (next.distributed()) {
     if (auto sirius_ctx = context.registered_state->Get<duckdb::SiriusContext>("sirius_state")) {
       static_cast<void>(sirius_ctx->get_exchange_service(next));
     }
+  } else if (next.exchange_peers.size() == 1) {
+    // A gateway's only worker connects to no peer, but it has served that gateway: it restarts
+    // before it serves another set of workers, so that their DDL log replays into an empty catalog.
+    sirius::exchange::note_exchange_joined();
   }
-  params->exchange_rank = next.exchange_rank;
+  params->exchange_worker = next.exchange_worker;
+}
+
+static void SetDistributedQueryId(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->distributed_query_id = UBigIntValue::Get(parameter);
 }
 
 static void SetHashPartitionBytes(ClientContext& context, SetScope scope, Value& parameter)
@@ -3244,6 +3321,39 @@ static void SetEnableExistsFromAggregate(ClientContext& context, SetScope scope,
                    params->enable_exists_from_aggregate);
 }
 
+static void SetEnableCompleteGroupHaving(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                         = get_operator_params(context, scope);
+  params->enable_complete_group_having = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_COMPLETE_GROUP_HAVING to {}",
+                   params->enable_complete_group_having);
+}
+
+static void SetEnableLateDimensionJoin(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                       = get_operator_params(context, scope);
+  params->enable_late_dimension_join = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_LATE_DIMENSION_JOIN to {}",
+                   params->enable_late_dimension_join);
+}
+
+static void SetEnableNarrowingExpressionPushdown(ClientContext& context,
+                                                 SetScope scope,
+                                                 Value& parameter)
+{
+  auto* params                                 = get_operator_params(context, scope);
+  params->enable_narrowing_expression_pushdown = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_NARROWING_EXPRESSION_PUSHDOWN to {}",
+                   params->enable_narrowing_expression_pushdown);
+}
+
+static void SetStreamRightJoins(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params               = get_operator_params(context, scope);
+  params->stream_right_joins = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config STREAM_RIGHT_JOINS to {}", params->stream_right_joins);
+}
+
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   // 0 is meaningful: it restores the derived budget (a share of GPU tier capacity).
@@ -3282,6 +3392,16 @@ static void SetEnableDynamicZoneMapFilter(ClientContext& context, SetScope scope
   params->enable_dynamic_zone_map_filter = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_ZONE_MAP_FILTER to {}",
                    params->enable_dynamic_zone_map_filter);
+}
+
+static void SetEnableDynamicFilterRowGroupPruning(ClientContext& context,
+                                                  SetScope scope,
+                                                  Value& parameter)
+{
+  auto* params                                    = get_operator_params(context, scope);
+  params->enable_dynamic_filter_row_group_pruning = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_DYNAMIC_FILTER_ROW_GROUP_PRUNING to {}",
+                   params->enable_dynamic_filter_row_group_pruning);
 }
 
 static void SetEnableDynamicFilterMultiPartition(ClientContext& context,
@@ -3828,6 +3948,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetEnableDynamicZoneMapFilter);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_dynamic_filter_row_group_pruning",
+                    "skip Parquet row groups outside a dynamic filter's key range; false turns "
+                    "the skip off",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_dynamic_filter_row_group_pruning),
+                    SetEnableDynamicFilterRowGroupPruning);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "scan_task_batch_size",
                     "override the internally derived scan batch target",
                     LogicalType::UBIGINT,
@@ -3915,6 +4043,34 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     SetEnableExistsFromAggregate);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_complete_group_having",
+                    "distributed: drop partial groups proven whole that fail the HAVING",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_complete_group_having),
+                    SetEnableCompleteGroupHaving);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_late_dimension_join",
+                    "runtime override for joining lookup tables after the aggregation",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_late_dimension_join),
+                    SetEnableLateDimensionJoin);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_narrowing_expression_pushdown",
+                    "runtime override for computing narrowing expressions below inner joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_narrowing_expression_pushdown),
+                    SetEnableNarrowingExpressionPushdown);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "stream_right_joins",
+                    "runtime override for streaming the probe of RIGHT hash joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.stream_right_joins),
+                    SetStreamRightJoins);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "dense_count_join_max_bytes",
                     "internal test hook for the dense count-join histogram budget",
                     LogicalType::UBIGINT,
@@ -3962,8 +4118,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "parquet_footer_statistics",
-    "Whether a scan of several Parquet files gives DuckDB's optimizer the merged statistics of "
-    "all their footers, which DuckDB itself reads only with union_by_name",
+    "Whether the footer-statistics pass gives DuckDB's optimizer merged statistics for eligible "
+    "multi-file Parquet scans within their read limits",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(true));
 
@@ -4007,24 +4163,75 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             SetLogFlushSeconds);
 
   config.AddExtensionOption("sirius_exchange_peers",
-                            "Distributed execution: host:port of every rank's exchange listener, "
-                            "comma-separated in rank order; empty runs in one process",
+                            "Distributed execution: host:port of every worker's exchange listener, "
+                            "comma-separated in worker order; empty runs in one process",
                             LogicalType::VARCHAR,
                             Value(""),
                             SetExchangePeers);
-  config.AddExtensionOption("sirius_exchange_rank",
-                            "Distributed execution: this process's rank in sirius_exchange_peers",
-                            LogicalType::UBIGINT,
-                            Value::UBIGINT(0),
-                            SetExchangeRank);
+  config.AddExtensionOption(
+    "sirius_exchange_worker",
+    "Distributed execution: this process's position in sirius_exchange_peers",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(0),
+    SetExchangeWorker);
   config.AddExtensionOption(
     "sirius_exchange_host_staging",
-    "Distributed execution: auto, always or never send the exchange's writes to a peer through "
-    "its pinned host mirror instead of NIXL; auto does so where GPUs lack peer access. Set "
-    "before sirius_exchange_rank, which connects",
+    "Distributed execution: how the exchange's writes reach a peer; auto and never take the "
+    "NVLink fabric first where it reaches (sirius_exchange_mnnvl). auto: over TCP lanes to "
+    "workers on other hosts, and through a pinned shared-memory mirror to same-host GPUs without "
+    "peer access, or, from a GPU without NVLink on a host of more than two workers, to same-host "
+    "peers that keep a mirror; always: the mirror for every same-host peer; never: NIXL to "
+    "every peer; remote: TCP lanes to every peer. Same on every worker; set before "
+    "sirius_exchange_worker, which connects",
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
+  config.AddExtensionOption(
+    "sirius_exchange_mnnvl",
+    "Distributed execution: auto, require or off put the exchange's rings in fabric memory, so "
+    "that GPUs on other nodes of the NVLink domain write them over NVLink. auto falls back to "
+    "cudaMalloc with a warning; require fails instead. Same on every worker; set before "
+    "sirius_exchange_worker",
+    LogicalType::VARCHAR,
+    Value("auto"),
+    SetExchangeMnnvl);
+  config.AddExtensionOption(
+    "sirius_exchange_frame_bytes",
+    "Distributed execution: the exchange's frame size in bytes; one write covers up to half of "
+    "the smaller of a peer's receive frames and the send frames (one frame over TCP lanes). Same "
+    "on every worker; set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(8ull << 20),
+    SetExchangeFrameBytes);
+  config.AddExtensionOption(
+    "sirius_exchange_send_frames",
+    "Distributed execution: send frames, shared by all peers; they bound the bytes in flight. "
+    "Same on every worker; set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(16),
+    SetExchangeSendFrames);
+  config.AddExtensionOption(
+    "sirius_exchange_tcp_lanes",
+    "Distributed execution: TCP lanes (connections, each with its own thread) per worker to "
+    "workers "
+    "on other hosts; 0 shares 16 among the workers on this host. Set before sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(0),
+    SetExchangeTcpLanes);
+  config.AddExtensionOption(
+    "sirius_exchange_recv_frames_per_peer",
+    "Distributed execution: receive frames (credits) each peer may fill; GPU memory grows with "
+    "it times the peers, and a TCP lane carries one. Same on every worker; set before "
+    "sirius_exchange_worker",
+    LogicalType::UBIGINT,
+    Value::UBIGINT(8),
+    SetExchangeRecvFramesPerPeer);
+  config.AddExtensionOption("sirius_distributed_query_id",
+                            "Distributed execution: number of the next distributed query, set by "
+                            "a gateway; must increase. 0 numbers queries per process",
+                            LogicalType::UBIGINT,
+                            Value::UBIGINT(0),
+                            SetDistributedQueryId);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",
@@ -4033,7 +4240,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             SetHashPartitionBytes);
 
   config.AddExtensionOption("sort_sample_bytes",
-                            "Target bytes to sample before computing sort partition boundaries",
+                            "Bytes of sorted input to see before choosing sort range boundaries "
+                            "(0 = all input; one scan batch for a sort whose rows are exchanged "
+                            "between ranks)",
                             LogicalType::UBIGINT,
                             Value::UBIGINT(operator_defaults.sort_sample_bytes),
                             SetSortSampleBytes);
@@ -4224,15 +4433,16 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
 
   config.AddExtensionOption(
     "enable_dictionary_carrier",
-    "Keep VARCHAR columns whose Simpatico pin is dictionary-encoded as DICTIONARY32 carriers past "
-    "the scan, so grouped aggregates group on the codes (off by default)",
+    "Keep dictionary-encoded VARCHAR columns (Simpatico pins, DuckDB-native storage) as "
+    "DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes (off by "
+    "default)",
     LogicalType::BOOLEAN,
     Value::BOOLEAN(operator_defaults.enable_dictionary_carrier),
     SetEnableDictionaryCarrier);
 
   config.AddExtensionOption(
     "admission_bytes_per_gpu",
-    "Target projected scan-output bytes per GPU at admission; 0 disables the estimate and "
+    "Target projected scan bytes per GPU at admission; 0 disables the estimate and "
     "leaves the allocation to topology.gpus_per_query",
     LogicalType::UBIGINT,
     Value::UBIGINT(operator_defaults.admission_bytes_per_gpu),

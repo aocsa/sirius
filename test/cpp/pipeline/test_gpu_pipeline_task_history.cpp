@@ -56,10 +56,12 @@
 #include <scan_manager/sirius_scan_manager.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -134,6 +136,22 @@ class sized_input : public sirius::op::operator_data {
 
  private:
   std::size_t bytes_;
+};
+
+/// A sized input that keeps its task out of the pipeline's memory history.
+class excluded_sized_input : public sized_input {
+ public:
+  using sized_input::sized_input;
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
+};
+
+/// Batches that keep their task out of the pipeline's memory history.
+class excluded_batches_input : public sirius::op::pipelineable_operator_data {
+ public:
+  using pipelineable_operator_data::pipelineable_operator_data;
+
+  [[nodiscard]] bool exclude_from_memory_history() const noexcept override { return true; }
 };
 
 class prepare_oom_input : public sirius::op::operator_data {
@@ -481,11 +499,17 @@ std::unique_ptr<sirius::pipeline::gpu_pipeline_task> create_pipeline_task(
   std::shared_ptr<sirius::pipeline::sirius_pipeline_task_global_state> global_state,
   std::shared_ptr<cucascade::data_batch> batch,
   std::size_t reservation_size,
-  int task_id)
+  int task_id,
+  bool exclude_from_history = false)
 {
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
   batches.push_back(std::move(batch));
-  auto op_data = std::make_unique<sirius::op::pipelineable_operator_data>(std::move(batches));
+  std::unique_ptr<sirius::op::pipelineable_operator_data> op_data;
+  if (exclude_from_history) {
+    op_data = std::make_unique<excluded_batches_input>(std::move(batches));
+  } else {
+    op_data = std::make_unique<sirius::op::pipelineable_operator_data>(std::move(batches));
+  }
 
   auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
     task_id,
@@ -646,6 +670,39 @@ TEST_CASE("materialization peak classifies Simpatico compression by representati
         std::numeric_limits<std::size_t>::max());
   CHECK(sirius::peak_materialization_bytes(&ordinary_smaller) == 400);
   CHECK(sirius::peak_materialization_bytes(&ordinary_expanded) == 400);
+}
+
+TEST_CASE("input size estimate does not wait for a batch that is being converted",
+          "[gpu_pipeline_task][estimation]")
+{
+  pipeline_task_history_fixture fixture;
+  if (!fixture.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+
+  auto batch = fixture.create_compressed_host_data_batch(100, 400);
+  sirius::op::pipelineable_operator_data input(
+    std::vector<std::shared_ptr<cucascade::data_batch>>{batch});
+
+  auto const idle = input.estimate_input_sizes(fixture.gpu_space);
+  CHECK(idle.uncompressed_bytes == 400);
+  CHECK(idle.bytes_to_materialize == 500);
+
+  // The estimate runs on another thread, as the executor's manager thread does while a downgrade
+  // thread holds the batch.
+  std::optional<cucascade::mutable_data_batch> converting;
+  converting.emplace(batch->to_mutable());
+  auto busy =
+    std::async(std::launch::async, [&] { return input.estimate_input_sizes(fixture.gpu_space); });
+
+  auto const status = busy.wait_for(std::chrono::seconds(5));
+  converting.reset();
+  REQUIRE(status == std::future_status::ready);
+
+  auto const estimate = busy.get();
+  CHECK(estimate.uncompressed_bytes == 400);
+  CHECK(estimate.bytes_to_materialize == 500);
 }
 
 TEST_CASE("pipeline memory history clamps extrapolated estimates",
@@ -1844,6 +1901,106 @@ TEST_CASE("gpu_pipeline_task execute successfully records to pipeline memory his
   REQUIRE(estimate3.has_value());
   REQUIRE(*estimate3 < middle_consumption * 1.15);
   REQUIRE(*estimate3 > middle_consumption * 0.85);
+}
+
+// ---------------------------------------------------------------------------
+// Test: an input that excludes its task from the pipeline memory history
+// (operator_data::exclude_from_memory_history). No estimate is read from the
+// history for it, and neither its peak nor a failed attempt is written.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("gpu pipeline reservation leaves the history unread for an excluded input",
+          "[gpu_pipeline_task][history][estimation]")
+{
+  auto ctx          = create_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+  // A record that gives a task ten times its input.
+  global_state->get_memory_history().record({100, 1000, 100});
+
+  SECTION("an ordinary input is sized from the history")
+  {
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+        std::make_unique<sized_input>(200)),
+      global_state);
+
+    auto const estimate = task->get_estimated_reservation_size_info(nullptr);
+    CHECK(estimate.had_history);
+    CHECK_FALSE(estimate.exclude_from_history);
+    CHECK(estimate.peak_memory_estimate == 2000);
+  }
+
+  SECTION("an excluded input is sized by the operators")
+  {
+    auto task = std::make_unique<sirius::pipeline::gpu_pipeline_task>(
+      1,
+      std::vector<cucascade::shared_data_repository*>{},
+      std::make_unique<sirius::pipeline::gpu_pipeline_task_local_state>(
+        std::make_unique<excluded_sized_input>(200)),
+      global_state);
+
+    auto const estimate = task->get_estimated_reservation_size_info(nullptr);
+    CHECK_FALSE(estimate.had_history);
+    CHECK(estimate.exclude_from_history);
+    // The operators' default: twice the input.
+    CHECK(estimate.peak_memory_estimate == 400);
+  }
+}
+
+TEST_CASE("gpu_pipeline_task keeps an excluded input out of the pipeline memory history",
+          "[gpu_pipeline_task][history]")
+{
+  pipeline_task_history_fixture f;
+  if (!f.setup()) {
+    WARN("Skipping test — no GPU available");
+    return;
+  }
+
+  rmm::cuda_stream stream, stream_data_init;
+
+  auto ctx          = create_pipeline_context();
+  auto global_state = std::make_shared<sirius::pipeline::sirius_pipeline_task_global_state>(
+    ctx.pipeline, sirius::test::make_test_telemetry_context());
+
+  SECTION("a task that succeeds")
+  {
+    constexpr std::size_t kInputDataSize = 20ULL * 1024 * 1024;  // 20 MB
+    auto input_batch = f.create_host_data_batch(kInputDataSize / sizeof(int64_t), stream_data_init);
+    ctx.stub_op->on_execute = make_allocating_execute_fn(f.gpu_space, kInputDataSize);
+
+    auto task = create_pipeline_task(f,
+                                     global_state,
+                                     std::move(input_batch),
+                                     kInputDataSize,
+                                     /*task_id=*/1,
+                                     /*exclude_from_history=*/true);
+    task->execute(stream);
+
+    CHECK(global_state->get_memory_history().size() == 0);
+    // Its output still counts toward the pipeline's totals.
+    CHECK(global_state->get_memory_history().totals().output_records == 1);
+  }
+
+  SECTION("a task that runs out of memory")
+  {
+    constexpr std::size_t kReservationSize = 200ULL * 1024 * 1024;  // 200 MB
+    constexpr std::size_t kInputDataSize   = 300ULL * 1024 * 1024;  // 300 MB
+    auto input_batch = f.create_host_data_batch(kInputDataSize / sizeof(int64_t), stream_data_init);
+    ctx.stub_op->on_execute = make_allocating_execute_fn(f.gpu_space, kInputDataSize);
+
+    auto task = create_pipeline_task(f,
+                                     global_state,
+                                     std::move(input_batch),
+                                     kReservationSize,
+                                     /*task_id=*/1,
+                                     /*exclude_from_history=*/true);
+    REQUIRE_THROWS_AS(task->execute(stream), sirius::pipeline::oom_reschedule_exception);
+
+    CHECK(global_state->get_memory_history().size() == 0);
+  }
 }
 
 // ---------------------------------------------------------------------------

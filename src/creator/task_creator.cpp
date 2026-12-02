@@ -35,8 +35,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -195,7 +197,7 @@ void task_creator::prepare_for_query(const sirius::planner::query& query,
   // Last: an exchange or streaming source schedules from another thread once its pipeline has a
   // creator, and a worker that finds no global state for the source drops the batch it took. An
   // exchange source notified earlier schedules nothing; it is scheduled again when its stream
-  // ends, which waits on this rank's own producer and so comes after the query starts.
+  // ends, which waits on this process's own producer and so comes after the query starts.
   for (const auto& pipeline : pipelines) {
     pipeline->set_task_creator(this);
   }
@@ -215,6 +217,9 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   //   - Within a branch, source ranks the head (closest to the scan) lowest; sink reverses it.
   //   - A pipeline shared by several branches (a join/merge endpoint) takes the MIN priority of
   //     the branches that reach it, so it runs as soon as its earliest-needed branch wants it.
+  //   - SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1 reverses the final ranking: pipelines closer to the
+  //     query's result run first, so data already produced is consumed (and its memory freed)
+  //     before more is scanned. A shared endpoint then takes the MAX instead of the MIN.
   std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority> priorities;
 
   auto options  = planner::build_index_options{.branch_order = planner::barrier_order{}};
@@ -232,6 +237,12 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   }
   const exec::queue_priority stride = static_cast<exec::queue_priority>(max_branch_len) + 1;
 
+  // Downstream-first reverses the final ranking, so a shared endpoint must then rank after every
+  // branch that feeds it (the max), or it would land behind its own probe-side scan.
+  static const bool downstream_first = [] {
+    auto const* env = std::getenv("SIRIUS_PRIORITY_DOWNSTREAM_FIRST");
+    return env != nullptr && std::string_view{env} == "1";
+  }();
   const std::size_t num_branches = branches.size();
   for (std::size_t b = 0; b < num_branches; ++b) {
     const auto& chain               = branches[b];
@@ -245,7 +256,10 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
                                               : static_cast<exec::queue_priority>(pos);
       const exec::queue_priority priority = base + within;
       auto [it, inserted]                 = priorities.try_emplace(chain[pos], priority);
-      if (!inserted) { it->second = std::min(it->second, priority); }
+      if (!inserted) {
+        it->second =
+          downstream_first ? std::max(it->second, priority) : std::min(it->second, priority);
+      }
     }
   }
 
@@ -267,8 +281,9 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   // range-checking contract that keeps the packed value non-negative.
   const exec::queue_priority query_bits = sirius::query_priority_bits(query.query_id());
   for (auto& [pipeline, priority] : priorities) {
-    const auto rank = std::lower_bound(sorted.begin(), sorted.end(), priority) - sorted.begin();
-    priority        = query_bits | static_cast<exec::queue_priority>(rank);
+    auto rank = std::lower_bound(sorted.begin(), sorted.end(), priority) - sorted.begin();
+    if (downstream_first) { rank = static_cast<decltype(rank)>(sorted.size()) - 1 - rank; }
+    priority = query_bits | static_cast<exec::queue_priority>(rank);
   }
   return priorities;
 }
@@ -765,13 +780,9 @@ void task_creator::manager_loop()
                     }
                   }
                   if (!gpu_bytes.empty()) {
-                    // Data-locality: route to GPU with most data by bytes
-                    preferred_device_id = std::max_element(gpu_bytes.begin(),
-                                                           gpu_bytes.end(),
-                                                           [](const auto& a, const auto& b) {
-                                                             return a.second < b.second;
-                                                           })
-                                            ->first;
+                    // Data-locality: route to the admitted GPU with the most data by bytes
+                    preferred_device_id =
+                      _resident_placement.gpu_for_bytes(gpu_bytes, query_state->active_gpu_ids);
                   } else if (!host_bytes.empty() && _topology_index) {
                     // NUMA-affinity: no GPU data, route to a GPU on the same
                     // NUMA as the host data. When that NUMA hosts multiple
@@ -813,7 +824,10 @@ void task_creator::manager_loop()
                       auto* space = ro.get_memory_space();
                       if (space) {
                         if (space->get_tier() == cucascade::memory::Tier::GPU) {
-                          preferred_device_id = space->get_device_id();
+                          // The chunk's own GPU, or the next admitted GPU in rotation
+                          // when the query was not admitted to it.
+                          preferred_device_id = _resident_placement.gpu_for_home(
+                            space->get_device_id(), query_state->active_gpu_ids);
                         } else if (space->get_tier() == cucascade::memory::Tier::HOST &&
                                    _topology_index) {
                           // tier='host' pinned chunks carry a NUMA-local host
@@ -839,29 +853,14 @@ void task_creator::manager_loop()
                     }
                   }
                 }
-                // Confine the task to the admitted subset. Scan and partition preferences come
-                // from the subset, but locality preferences come from data residency, and the
-                // scheduler treats a preference as binding — so an excluded id would be honoured.
-                // Clamping a residency-derived one costs the locality it encoded, but honouring
-                // it would put the query on a GPU it was not admitted to. An unpreferred task
+                // Confine the task to the admitted subset. The picks above already choose among
+                // the admitted GPUs, so this is a backstop for a preference that still names an
+                // excluded one; the scheduler treats a preference as binding. An unpreferred task
                 // escapes too: the scheduler gives those to whichever executor asks first. Pin
                 // those as well, but only on a real subset, since a pin costs the scheduler's
                 // freedom to place them wherever frees up first.
-                if (!query_state->active_gpu_ids.empty()) {
-                  bool const names_excluded_device =
-                    preferred_device_id.has_value() &&
-                    std::find(query_state->active_gpu_ids.begin(),
-                              query_state->active_gpu_ids.end(),
-                              *preferred_device_id) == query_state->active_gpu_ids.end();
-                  bool const unpinned_on_a_subset =
-                    !preferred_device_id.has_value() &&
-                    query_state->active_gpu_ids.size() < query_state->full_gpu_count;
-                  if (names_excluded_device || unpinned_on_a_subset) {
-                    auto const idx =
-                      _admission_rr.fetch_add(1) % query_state->active_gpu_ids.size();
-                    preferred_device_id = query_state->active_gpu_ids[idx];
-                  }
-                }
+                preferred_device_id = _admission_clamp.confine(
+                  preferred_device_id, query_state->active_gpu_ids, query_state->full_gpu_count);
                 if (preferred_device_id.has_value()) {
                   local_state->set_preferred_device_id(preferred_device_id.value());
                 }

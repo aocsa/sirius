@@ -1428,13 +1428,14 @@ sirius_scan_manager::sirius_scan_manager(
                           ? resolved.startup_cpus
                           : cucascade::memory::intersect_cpu_affinity(pool_cpus, resolved.startup_cpus);
       if (pool_cpus.empty())
-        throw std::invalid_argument("scan workers have no CPUs within the rank boundary");
+        throw std::invalid_argument("scan workers have no CPUs within the process boundary");
       resolved.worker_startup_cpus = resolved.worker_startup_cpus.empty()
                                        ? resolved.startup_cpus
                                        : cucascade::memory::intersect_cpu_affinity(
                                            resolved.worker_startup_cpus, resolved.startup_cpus);
       if (resolved.worker_startup_cpus.empty())
-        throw std::invalid_argument("scan control workers have no CPUs within the rank boundary");
+        throw std::invalid_argument(
+          "scan control workers have no CPUs within the process boundary");
       return resolved;
     }()),
     _reservation_manager(reservation_manager),
@@ -1498,6 +1499,16 @@ sirius_scan_manager::sirius_scan_manager(
         _config.uring_n_reactors,
         _config.uring.slices_per_pass,
         _config.uring.range_batch_slices);
+      break;
+    case scan_manager::io_backend::gds:
+      if (_topology_index->gpu_ids().size() > 1) {
+        throw std::runtime_error(
+          "[sirius_scan_manager] backend=gds supports one GPU per process; "
+          "topology reports " +
+          std::to_string(_topology_index->gpu_ids().size()) + " GPUs");
+      }
+      _gds_ctx = std::make_shared<sirius::io::gds::gds_ioctx>(_config.gds);
+      _io_ctx  = _gds_ctx;
       break;
   }
 
@@ -1590,6 +1601,23 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
   return result;
 }
 
+std::shared_ptr<cudf::io::parquet::FileMetaData const> sirius_scan_manager::parquet_footer(
+  std::string const& uri)
+{
+  auto const io_ctx        = ioctx_for_path(uri);
+  bool const footer_cached = io_ctx && io_ctx->metadata_store().has_path(normalize_path(uri));
+  auto datasource =
+    create_datasource(uri,
+                      footer_cached ? cucascade::io::open_hint::generic
+                                    : cucascade::io::open_hint::parquet_footer_probe);
+  if (!datasource) { return nullptr; }
+  auto const reader_options = cudf::io::parquet_reader_options::builder().build();
+  auto const resolution =
+    op::scan::resolve_parquet_metadata_with_identity(*datasource, 0, uri, reader_options);
+  if (resolution.identity != datasource->get_io_object().identity_cache_key()) { return nullptr; }
+  return resolution.artifact->file_metadata();
+}
+
 void sirius_scan_manager::prepare_for_query(
   const sirius::planner::query& query,
   bool enable_pinned_zone_map_pruning,
@@ -1599,6 +1627,10 @@ void sirius_scan_manager::prepare_for_query(
 {
   auto const query_id = query.query_id();
   _execution_completion.store(completion);
+  if (_gds_ctx) {
+    std::lock_guard lk{_gds_query_mutex};
+    _gds_query_start[query_id] = gds_snapshot::take(*_gds_ctx);
+  }
 
   // No global reset here. It used to be how the previous query's state was dropped; with
   // concurrent queries that would tear down whatever is still running. Each query's state is
@@ -2835,12 +2867,63 @@ void sirius_scan_manager::finish_preparation(sirius::query_id_t query_id) noexce
 void sirius_scan_manager::reset(sirius::query_id_t query_id)
 {
   drain_query(query_id);
+  log_gds_proof(query_id);
   release_checkpoint_keys(query_id);
   // The scans of a query hold their REST contexts together, so none of them was idle while
   // the others were built. With the query's state gone they are: give the excess back now,
   // rather than when the next context is built. After the keys, because tearing a context
   // down joins its reactors.
   release_idle_rest_contexts();
+}
+
+sirius_scan_manager::gds_snapshot sirius_scan_manager::gds_snapshot::take(
+  sirius::io::gds::gds_ioctx const& ctx)
+{
+  return {ctx.counters(),
+          ctx.cufile(),
+          sirius::io::gds::read_nvidia_fs_mmap_count(),
+          std::chrono::steady_clock::now()};
+}
+
+void sirius_scan_manager::log_gds_proof(sirius::query_id_t query_id)
+{
+  if (!_gds_ctx) { return; }
+  gds_snapshot start;
+  {
+    std::lock_guard lk{_gds_query_mutex};
+    auto it = _gds_query_start.find(query_id);
+    if (it == _gds_query_start.end()) { return; }
+    start = it->second;
+    _gds_query_start.erase(it);
+  }
+  auto const end        = gds_snapshot::take(*_gds_ctx);
+  auto const bytes      = end.io.device_bytes - start.io.device_bytes;
+  auto const seconds    = std::chrono::duration<double>(end.at - start.at).count();
+  auto const has_cufile = start.cufile && end.cufile;
+  auto const delta = has_cufile ? *end.cufile - *start.cufile : sirius::io::gds::cufile_counters{};
+  auto const reads = static_cast<double>(end.io.device_reads - start.io.device_reads);
+  // The counters are per process (cuFile) and per node (nvidia-fs), so with
+  // queries running at once each line also holds the others' reads.
+  SIRIUS_LOG_INFO(
+    "[gds] query={} device_bytes={} device_reads={:.0f} cufile_reads={} nvfs_reads={} "
+    "posix_reads={} node_mmap_delta={} GB/s={:.2f} read_ms_avg={:.2f} wait_ms_avg={:.2f} "
+    "read_thread_s={:.1f} held_reads={} verdict={}",
+    query_id,
+    bytes,
+    reads,
+    has_cufile ? std::to_string(delta.total_reads) : "n/a",
+    has_cufile ? std::to_string(delta.nvfs_reads) : "n/a",
+    has_cufile ? std::to_string(delta.posix_reads) : "n/a",
+    start.node_mmaps && end.node_mmaps ? std::to_string(*end.node_mmaps - *start.node_mmaps)
+                                       : "n/a",
+    seconds > 0 ? static_cast<double>(bytes) / 1e9 / seconds : 0.0,
+    reads > 0 ? static_cast<double>(end.io.device_read_ns - start.io.device_read_ns) / 1e6 / reads
+              : 0.0,
+    reads > 0 ? static_cast<double>(end.io.device_wait_ns - start.io.device_wait_ns) / 1e6 / reads
+              : 0.0,
+    static_cast<double>(end.io.device_read_ns - start.io.device_read_ns) / 1e9,
+    end.io.held_reads - start.io.held_reads,
+    has_cufile ? sirius::io::gds::to_string(sirius::io::gds::classify(delta)) : "unknown");
 }
 
 void sirius_scan_manager::drain_query(sirius::query_id_t query_id)
@@ -3139,7 +3222,7 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
     if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
-    return column_projection_for(p->column_ids);
+    return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
     if (!matches_duckdb_table(d->catalog_name, d->schema_name, d->table_name, d->table_identity)) {
@@ -3212,6 +3295,23 @@ std::vector<std::size_t> cache_entry_info::column_projection_for(
     }
   }
   return column_superset_projection(column_ids, requested_ids);
+}
+
+std::vector<std::size_t> cache_entry_info::column_projection_for(
+  duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+  duckdb::vector<std::string> const& scan_names) const
+{
+  auto projection = column_projection_for(requested_ids);
+  // An empty projection is already a miss, and may hold an id that has no position to name.
+  if (projection.empty() || !table_name.empty()) { return projection; }
+  // A column without a recorded name, on either side, has the empty name.
+  auto const requested_names = aligned_column_names(scan_names, requested_ids);
+  for (std::size_t i = 0; i < projection.size(); ++i) {
+    auto const pinned =
+      projection[i] < names.size() ? std::string_view{names[projection[i]]} : std::string_view{};
+    if (pinned != requested_names[i]) { return {}; }
+  }
+  return projection;
 }
 
 namespace {
@@ -4378,9 +4478,10 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
       }
       // Serve-time defense: a malformed entry would end the cached batch stream
       // early (nullptr mid-stream reads as end-of-stream) and silently truncate
-      // the scan; validate up front so it throws here and the catch below falls
-      // back to the disk read instead.
+      // the scan; validate up front so it throws here and the catch below moves
+      // on to the next entry instead.
       validate_pinned_entry_for_serving(entry, cols);
+      if (_serve_probe) { _serve_probe(pinned_name); }
       // Zone-map survivor plan
       auto const filter_view =
         state.pruning_enabled ? extract_scan_filters(table_info) : scan_filter_view{};
@@ -4520,19 +4621,19 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
                                    "' matched operator '" + std::to_string(op->get_operator_id()) +
                                    "' but cannot serve from the cache: ");
       }
+      // Another pinned entry may still serve the scan. The planner counted on one doing so when
+      // it used a fact proven at pin time, so the scan reads disk only when none can.
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}': {}",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next: {}",
+        pinned_name,
         op->get_operator_id(),
         e.what());
-      return std::nullopt;
     } catch (...) {
       if (mvcc_strict) { throw; }
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}'",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next",
+        pinned_name,
         op->get_operator_id());
-      return std::nullopt;
     }
   }
   return std::nullopt;

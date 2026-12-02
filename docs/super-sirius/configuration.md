@@ -92,6 +92,24 @@ connections to one DatabaseInstance. It bounds initialization through retirement
 queries wait in a cancellable FIFO queue. See [Concurrent queries](concurrent-queries.md) for
 the maintenance, error and multi-GPU contracts.
 
+### Distributed launch section (`sirius.distributed`)
+
+Sirius accepts a `sirius.distributed` section and ignores it. The distributed launch scripts
+(`pixi run sirius-gateway`, `sirius-node`, `sirius-client`) read it, through
+`scripts/sirius_distributed_config.py`, from the same file Sirius loads: the gateway's name,
+ports, networks, the GPUs per node, and UCX transports. Each key sets an environment variable;
+one you export wins over the file. Any error in the section, such as an unknown key, stops the
+scripts with nothing applied. See the
+[distributed quick start](distributed-quickstart.md#configure) for every key.
+
+```yaml
+sirius:
+  distributed:
+    cluster: tpch
+    gateway: { min_workers: 8, networks: 10.87.140.0/24 }
+    node: { gpus: all }
+```
+
 ### `SIRIUS_DISABLE`
 
 Set `SIRIUS_DISABLE` to any value other than `0` (for example `SIRIUS_DISABLE=1`) to prevent Super Sirius from initializing: it reads no config file and claims no GPU or pinned host memory, but still registers its functions and settings. Useful for CPU-only benchmarks, since Super Sirius claims most GPU and pinned host memory on startup.
@@ -177,7 +195,7 @@ auto resolved = sirius::create_sirius_config(user, topology);
 ```yaml
 sirius:
   max_concurrent_queries: 1
-  topology: { num_gpus: 1 }
+  topology: { num_gpus: all }
   memory:
     gpu:
       usage_limit_fraction: 0.95
@@ -204,6 +222,7 @@ sirius:
     enable_dynamic_filter: true    # scan and join-edge runtime filters
     enable_dynamic_filter_multi_partition: true   # Bloom accumulation for multi-partition builds
     enable_dynamic_zone_map_filter: false  # optional parquet-read/native-post-decode min/max
+    enable_dynamic_filter_row_group_pruning: true  # skip Parquet row groups outside a filter's keys
     dynamic_filter_domain_coverage_threshold: 0.9  # skip all filters for keys meeting known-domain coverage
     dynamic_filter_inlist_max_l2_fraction: 0.125  # hash-IN-list fraction of known probe-GPU L2 (0 = Bloom for non-small keys; 1.0 = full L2)
     dynamic_filter_keep_threshold: 0.9  # disable a scan's filtering when a split keeps > this fraction
@@ -224,7 +243,7 @@ Sirius uses cuCascade for tiered memory management across GPU, Host (pinned), an
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `num_gpus` | int | all visible GPUs | Non-negative number of GPUs to use. Defaults to every GPU visible to topology discovery (honors `CUDA_VISIBLE_DEVICES`); `0` also means auto. Mutually exclusive with `gpu_ids`. |
+| `num_gpus` | `all` or int | `all` | `all` uses every GPU visible to topology discovery (honors `CUDA_VISIBLE_DEVICES`). A positive count uses that many, and `0` means `all`. A negative count or any other value is an error. Mutually exclusive with `gpu_ids`. |
 | `gpu_ids` | list of int | — | Non-empty list of unique, non-negative GPU device IDs. Mutually exclusive with `num_gpus`. |
 | `gpus_per_query` | int | `0` (all) | How many GPUs each query is allocated at admission time. `0` uses all active GPUs. Values exceeding the active GPU count are clamped to the full set. |
 
@@ -414,7 +433,11 @@ See [Thread Pool Configuration](#thread-pool-configuration) for rounding, limits
 
 Thread pool (fixed default `num_threads: 4`). Task creation
 policy and within-branch priority are internal: Sirius currently creates tasks
-on demand and prioritizes source-side pipelines first. The former
+on demand and prioritizes source-side pipelines first. Setting the environment
+variable `SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1` reverses that ranking, so pipelines
+closer to the result run first and consume what the scans produced before more
+is read; at 16 ranks it keeps a large shuffle join from piling up its probe
+input (TPC-H SF100000 Q3). The former
 `sirius.executor.task_creator.strategy` and
 `sirius.executor.task_creator.priority_order` keys have been removed;
 configurations that still contain either key must delete it.
@@ -463,10 +486,10 @@ The `sirius.executor.scan_manager` block configures the scan-metadata thread poo
 |-----|------|---------|-------------|
 | `num_threads` | int (**> 0**) | max(18, eligible NUMA domains) | Shared metadata and Parquet-coalescing worker count. Explicit values must cover all eligible domains. |
 | `cpu_affinity` | list of int | — | Cores to pin scan-manager threads to. |
-| `backend` | enum: `native` | `native` | IO backend for reads. `native` uses cuCascade's native IO stack: io_uring for local paths and native REST (HTTP/1.1 over io_uring, with kTLS or user-space TLS) for `s3://`, including S3 listing and globs. `sirius` remains a deprecated alias of `native`. `backend: kvikio` and any `scan_manager.kvikio` block are rejected with an error to use `native`; they are not accepted as aliases. Values are lowercase. |
+| `backend` | enum: `native`, `gds` | `native` | IO backend for reads. `native` uses cuCascade's native IO stack: io_uring for local paths and native REST (HTTP/1.1 over io_uring, with kTLS or user-space TLS) for `s3://`, including S3 listing and globs. `gds` reads local files into GPU memory with cuFile (GPUDirect Storage), see [`scan_manager.gds`](#scan_managergds--gpudirect-storage-backend-srciogds); `s3://` reads still go through native REST. `gds` is single-GPU only: a multi-GPU configuration with `gds` is rejected. `sirius` remains a deprecated alias of `native`. `backend: kvikio` and any `scan_manager.kvikio` block are rejected with an error to use `native`; they are not accepted as aliases. Values are lowercase. |
 | `uring_n_reactors` | int (**> 0**) | 2 if T < 32, otherwise 4 | Number of uring reactors for local-disk reads. Each reactor is one worker thread with its own io_uring ring and request queue, and allocates its own pinned staging from the host memory space when the IO context starts: 64 MiB of whole host blocks (at most 64 slots, at least one block). |
 | `rest_n_reactors` | int (**>= 0**) | kTLS loaded: one per steered NIC IRQ CPU when there are fewer than 16, else clamp(floor(T/6), 4, 16); no kTLS: clamp(floor(T/6), 8, 16) | Number of REST reactors for object-store (`s3://`) reads, each one worker thread with its own io_uring ring and HTTP/1.1 connection pool. The count is per routed REST context and shared by all GPUs, not a process total: each distinct resolved object-store configuration (a different endpoint or credentials) builds its own context, so two resident configurations with `rest_n_reactors: 2` and `rest.max_connections: 64` hold 4 reactors and 256 connection slots. `0` sizes each pool from the egress NIC (`rest.interface`, else the default route's interface): when the NIC's queue IRQs are steered to a strict subset of its NUMA node's cores, one reactor per distinct IRQ CPU, each pinned to that CPU (`rest.pin_to_irq_cpus`); otherwise 2 unpinned reactors. A pinned reactor keeps its inherited scheduling priority unless `rest.raise_reactor_priority` is set. Pinning never widens the process's inherited CPU affinity. Unnamed, the count depends on whether cuCascade's topology reports kernel TLS loaded (`system_topology_info::kernel_tls.loaded`: the kernel `tls` module loaded or built in). With kTLS, when the egress NIC's queue IRQs are also steered to a strict subset of its NUMA node's cores on fewer than 16 CPUs, the count is the number of IRQ CPUs, at least 4 (the reactors are pinned round-robin onto those CPUs); otherwise it is clamp(floor(T/6), 4, 16). Without kTLS it is clamp(floor(T/6), 8, 16): user-space TLS costs the reactor threads CPU per byte. A named count, `0` included, is used as written. |
-| `reserve_rest_reactor_cpus` | bool | true | Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator, downgrade) off the CPUs the REST reactors pin to, so those CPUs carry only the NIC's interrupts and the reactors. The CPUs come from cuCascade's `planned_reactor_cpus` at startup; no effect when the reactors run unpinned. A pool whose configured `cpu_affinity` lies entirely on reactor CPUs keeps it, and a GPU pipeline executor whose GPU has no local core left in the pool keeps the pool's CPUs. A REST context first used from a restricted pool thread (e.g. a deferred Puffin read on a metadata worker) is built under the saved rank startup mask, so it pins the same way while preserving the caller's CUDA and thread-local context. |
+| `reserve_rest_reactor_cpus` | bool | true | Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator, downgrade) off the CPUs the REST reactors pin to, so those CPUs carry only the NIC's interrupts and the reactors. The CPUs come from cuCascade's `planned_reactor_cpus` at startup; no effect when the reactors run unpinned. A pool whose configured `cpu_affinity` lies entirely on reactor CPUs keeps it, and a GPU pipeline executor whose GPU has no local core left in the pool keeps the pool's CPUs. A REST context first used from a restricted pool thread (e.g. a deferred Puffin read on a metadata worker) is built under the saved process startup mask, so it pins the same way while preserving the caller's CUDA and thread-local context. |
 | `httpfs_external_file_cache` | bool | false | Whether DuckDB's external file cache (EFC) may keep what DuckDB reads through Sirius's S3 file system: bind-time footer reads, the footer-statistics pass with `sirius_analyze_parquet` and `pin_table`, and the CPU Parquet delete reader. With `false`, DuckDB requests the needed ranges and retains no EFC byte blocks; the probe stash and metadata caches remain separate. With `true`, DuckDB may fetch an object no larger than its remote cache block (`external_file_cache_remote_max_block_size`, 2 MiB by default) whole, which after a footer probe requires another data GET when the whole-file range is not already in the stash, and it can serve a later read of the unchanged object from the cache; without it, a planning that reads an Iceberg Parquet position-delete file through the CPU reader can fetch the same bytes again. ETag and size checks are unaffected, and so is DuckDB's `enable_external_file_cache` for other file systems. Taken when a file is opened: set it in the configuration the database starts with. GPU Parquet column-data reads use cuCascade directly and are not affected. |
 | `max_readahead_scans` | int | — (unset) | Scans the readahead may keep in flight, and the switch that runs it at all. See below. |
 | `readahead_strategy` | enum: `eager`, `opportunistic` | — (unset) | When the readahead issues. Unset takes the serving backend's own preference: `eager` for object-store (REST) reads, `opportunistic` for local (uring) ones. Values are lowercase. |
@@ -703,6 +726,26 @@ sirius:
           recv_placement: automatic
 ```
 
+### `scan_manager.gds` — GPUDirect Storage backend (`src/io/gds/`)
+
+Used when `backend: gds`. Local files are read into GPU memory with cuFile, with no copy through
+host memory. This backend runs without the prefetching cache and the readahead.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `num_threads` | int (**1–64**) | 32 | Threads that issue cuFile reads: the bound on reads in flight per process. On GPFS 32 and 64 were fastest, 128 slower, and at 256 a read stopped returning, so more than 64 is rejected. |
+| `task_size` | bytes (**> 0**) | 16Mi | Bytes per cuFile read. A larger read is cut into pieces of this size. |
+| `require` | bool | true | Refuse to start unless cuFile reports GDS available with its POSIX fallback off, and fail reads once cuFile serves most reads through POSIX (after the first GiB; cuFile reads a few KiB at a time through POSIX even under GDS). With `false` these are logged only. |
+| `max_gb_per_s` | number (**>= 0**) | 0 | Most bytes per second a process starts reading through cuFile, in GB/s; 0 is no cap. With more `num_threads`, data GPFS serves fast (read lately) would otherwise run a storage NIC at the rate that stalled rails; the cap holds that while reads of other data, which GPFS serves at about 1.2 GB/s per thread, gain from the threads. The cap is per process; a NIC carries the sum of the processes that share it. |
+| `slow_read_ms_per_mib` | number (**>= 0**) | 5 | Reads fail with "GDS reads slowed down" once they stay slower than this many milliseconds per MiB for two seconds; 0 turns the check off. Measured on GPFS: 0.8–1.2 ms per MiB when healthy, 10–62 on a path that was going bad. |
+| `read_timeout_s` | int (**> 0**) | 10 | A cuFile read in flight longer than this ends the process with status 70. cuFile reads cannot be cancelled, and failing the query instead would free buffers a stuck read still writes to. `scripts/sirius_worker.sh` does not restart a worker that exits with 70. |
+
+cuFile falls back to POSIX reads without an error while its own configuration has
+`allow_compat_mode: true`, so `require: true` needs a cuFile configuration with that turned off.
+`scripts/gds/cufile_json.sh <dir>` writes such a copy of the node's file; `scripts/sirius_worker.sh`
+does it for each worker when `SIRIUS_GDS=1` is set. See [Scan](scan.md#gpudirect-storage-backend) for
+the start-up line, the per-query proof line and the first test to run on a new machine.
+
 ### `scan_manager.cache` — read-path caching (`io/cache/config.hpp`)
 
 Everything about read-path caching lives in this one block — rather than a mode on the
@@ -840,8 +883,8 @@ S3 credentials are not YAML-loadable. Use `CREATE SECRET (TYPE SIRIUS_S3, ...)` 
 
 **File:** `src/sirius_config.hpp` — `operator_params` struct
 
-The five batch/partition sizes (`scan_task_batch_size`, `hash_partition_bytes`,
-`concat_batch_bytes`, `cross_join_task_bytes`, `sort_sample_bytes`) share one built-in default. Without an
+The four batch/partition sizes (`scan_task_batch_size`, `hash_partition_bytes`,
+`concat_batch_bytes`, `cross_join_task_bytes`) share one built-in default. Without an
 explicit GPU capacity in YAML, it is computed at startup as
 `clamp(smallest visible physical GPU memory / 40, 512 MiB, 5 GiB)` (800 MiB when no
 GPU is visible). When the active YAML memory path explicitly caps GPU capacity, the
@@ -864,12 +907,12 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 |-----------|---------|-------------|
 | `scan_task_batch_size` | Shared physical/effective GPU batch default described above | Target batch size for DuckDB scan tasks; must be greater than zero |
 | `enable_compressed_materialization` | true | Store eligible integer and fixed-point DECIMAL values in value-preserving narrower carriers when exact pin-time bounds permit it; restore native carriers at type-sensitive boundaries. |
-| `enable_dictionary_carrier` | false | Keep VARCHAR columns whose Simpatico pin stores them as a dictionary as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
+| `enable_dictionary_carrier` | false | Keep VARCHAR columns the source stores as a dictionary (a Simpatico pin, a low-cardinality DuckDB table column) as DICTIONARY32 carriers past the scan, so grouped aggregates group on the codes. Independent of `enable_compressed_materialization`. |
 | `max_sort_partition_bytes` | 0 (auto) | Max bytes per sort partition. Auto = 33% of GPU memory. |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default described above | Target partition size for hash joins and group-bys; must be greater than zero |
-| `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition |
+| `concat_batch_bytes` | Shared physical/effective GPU batch default described above | Target output batch size for CONCAT and REPLICATE (`EXCEPT ALL` / `INTERSECT ALL`). REPLICATE may exceed the byte target by one row. A small value splits REPLICATE output into many small batches and slows those queries. 0 disables ordinary CONCAT coalescing and REPLICATE's byte target; CONCAT's `concat_all` mode still combines the whole partition. It is also how much input a hash PARTITION takes per task: its waiting input batches up to this size are hashed in one task and leave one batch per partition. 0 keeps one input batch per task |
 | `cross_join_task_bytes` | Shared physical/effective GPU batch default described above | Target output size of each cross product task; a larger pair of input batches is split into tasks over row ranges of the left batch |
-| `sort_sample_bytes` | Shared physical/effective GPU batch default described above | Bytes sampled before computing sort partition boundaries |
+| `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort partition boundaries. 0 waits for all the input. In a distributed plan, a sort whose rows are exchanged between ranks and that is left at 0 takes one `scan_task_batch_size`; a sort that stays on rank 0 still waits for all its input |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows x 16 B; unavailable row counts decline admission). 0 disables BUILD_PROBE. |
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build-side payload a BUILD_PROBE join may keep GPU-resident (un-spillable) for the whole probe stream. 0 disables BUILD_PROBE. |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join. A build below this size is replicated to every GPU (instead of hash-partitioned) when it is tiny, or when the DuckDB-estimated probe-to-build row ratio is at least `num_gpus * 1.25`. |
@@ -877,6 +920,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `mark_join_build_switch_ratio` | 8.0 | For STANDARD MARK joins, build on the smaller (left) side when `right_rows >= ratio * left_rows` (0 disables) |
 | `enable_dynamic_filter` | true | Enable runtime filters for eligible hash joins. Plan-time wiring admits keys by join type (not join mode); at delivery, any join whose build side arrives as one whole batch publishes — a single-partition or broadcast `BUILD_PROBE` build, and a single-partition `STANDARD`/`MIXED_JOIN` build on the same terms. Targets may be probe scans or join-edge endpoints. An eligible build selects a raw exact IN-list for 1–12 supported build rows, otherwise a hash IN-list within the L2 budget or a Bloom. |
 | `enable_dynamic_zone_map_filter` | false | Publish build-key min/max filters in addition to membership filters. Parquet scans use them for row-group pruning; duckdb-native scans apply them post-decode. Requires `enable_dynamic_filter`; intended for clustered-keyset workloads. |
+| `enable_dynamic_filter_row_group_pruning` | true | Give a whole-build membership filter on a signed integer or `DATE` key its smallest and largest key when a plain Parquet scan consumes it. The scan skips the row groups whose footer statistics lie outside that range before reading them; no row filter is added to the reader. Does not affect zone-map pruning. Requires `enable_dynamic_filter`. |
 | `dynamic_filter_domain_coverage_threshold` | 0.9 | Positive finite threshold. Before constructing filters or accumulated partials, skip an eligible key when the complete build covers at least this fraction of its unfiltered row domain. Native scans use catalog bounds and genuine uniqueness proofs; matching materialized Parquet pins may supply exact row counts and per-column `unique_cols` usefulness hints. Unknown/zero domains and builds exceeding the domain disable the gate. Values above 1.0 disable it; exactly 1.0 fires only at full coverage. `0.45` is an explicit measurement profile, not the production default. |
 | `dynamic_filter_inlist_max_l2_fraction` | 0.125 | Finite threshold in [0, 1]: maximum estimated cuco-set size for the exact hash IN-list, as a fraction of the smallest probe-GPU L2. Larger sets use Bloom when supported. For keys not handled by the raw IN-list, 0 selects Bloom when supported, while 1.0 reproduces the legacy L2-fit rule only when L2 size is known. If L2 size is unknown, the hash IN-list is ineligible and selection falls back to Bloom or no membership filter. The 0.125 default comes from a GB300 residency sweep: hash-set probe cost is flat below ~0.28 of L2 and degrades beyond it, while Bloom was at least 2.2x faster at every swept set size. |
 | `enable_runtime_distinct_build_probe` | false | Internal: not accepted in YAML, and settable with `SET` only when `SIRIUS_ENABLE_TEST_OPTIONS=1`; see the note below. For `BUILD_PROBE` INNER/LEFT equality joins whose build-key uniqueness the planner could not prove, test distinctness at runtime (one `cudf::distinct_count` pass over the cached build, dimension-scale builds only) and take the single-pass `cudf::distinct_hash_join` instead of the general two-pass join when the keys are distinct. |
@@ -887,7 +931,8 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `enable_subquery_key_carry` | true | Restrict every table a correlated subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins (TPC-Havoc Q05 shape). See [Subquery Keys Carried Across an Equality](optimizations.md#subquery-keys-carried-across-an-equality). |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group. See [EXISTS Answered from an Aggregate Subquery](optimizations.md#exists-answered-from-an-aggregate-subquery). |
 | `dense_count_join_max_bytes` | 0 (auto) | Internal: not accepted in YAML, and settable with `SET` only when `SIRIUS_ENABLE_TEST_OPTIONS=1`. Cap on `DENSE_COUNT_JOIN`'s combined direct-address histogram footprint; a key domain too wide for the budget takes the operator's exact sparse (eager-aggregation) strategy. Auto = 10% of the smallest GPU memory space, or 2 GiB when that capacity is unknown. |
-| `pin_table_prove_unique_keys` | true | Prove pinned parquet columns distinct at pin time (every integer column is observed) and let a join whose build key was proven distinct take the single-pass distinct hash join, as for a PRIMARY KEY. `false` makes the planner ignore pin-time facts and disables the probe, so late materialization also gets no group-by-rowid ride or rider. |
+| `stream_right_joins` | true | Size a RIGHT hash join from its build side, so a build that fits in memory runs BUILD_PROBE and streams the probe instead of folding each probe partition whole. A COUNT directly above such a join that groups on the build key alone is then computed inside the join (TPC-H Q13). |
+| `pin_table_prove_unique_keys` | true | Prove pinned parquet columns distinct at pin time (every integer and string column is observed, and every column of a table under one million rows) and let a join whose build key was proven distinct take the single-pass distinct hash join, as for a PRIMARY KEY. `false` makes the planner ignore pin-time facts and disables the probe, so late materialization also gets no group-by-rowid ride or rider. |
 | `pin_table_unique_exact_max_bytes` | 0 (auto) | Cap on the values a pin retains, across all columns together, for the pin-time exact uniqueness check, which sorts a whole column when its chunks overlap in range. Each retained chunk holds a GPU reservation, and integer columns, then earlier columns, take priority when the cap, free GPU memory or a reservation is short; the check's peak GPU use is about three times the cap. A column that no longer fits stays unproven. `0` uses 10% of the capacity of the GPU memory space the pin runs on. |
 | `parquet_footer_statistics_max_remote_reads` | 1024 | The most footers of remote files (`s3://`) the footer-statistics pass reads for one Parquet scan while planning. A scan that needs more is planned without footer statistics and without a footer row count; none of its footers is read. Only files whose statistics are not cached for their current version count. `-1`: no limit. `0`: cached statistics only. The SQL setting of the same name overrides it for a connection. |
 | `parquet_footer_statistics_max_local_reads` | 16384 | The same limit for local files. |
@@ -896,8 +941,8 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `iceberg_equality_key_bound_max_length` | 64 | Longest key bound, in bytes, a plan keeps and compares; a longer one counts as not recorded. `0` turns the pruning off. |
 | `dynamic_filter_keep_threshold` | 0.9 | Finite threshold in [0, 1] for disabling post-decode filtering once a measured split keeps more than this fraction of its rows; 1.0 keeps filtering always on. |
 | `enable_pinned_zone_map_pruning` | true | Capture per-chunk min/max statistics while pinning and use them to skip cached chunks that cannot match a scan filter. |
-| `admission_bytes_per_gpu` | 0 (off) | Target projected scan-output bytes per GPU. At admission the engine estimates a query's total scan output and takes the smallest GPU subset that keeps each GPU under this figure, bounded by `topology.gpus_per_query`. `0` disables the estimate, leaving the allocation to `topology.gpus_per_query` alone. |
-| `avg_variable_column_bytes` | 32 | Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT, ARRAY) when estimating scan output. Fixed-width columns use their real carrier width. Only consulted when `admission_bytes_per_gpu` is non-zero. |
+| `admission_bytes_per_gpu` | 0 (off) | Target projected scan bytes per GPU. At admission the engine estimates the bytes a query's scans decode (their output columns, plus the columns read only to evaluate pushed-down filters) and takes the smallest GPU subset that keeps each GPU under this figure, bounded by `topology.gpus_per_query`. `0` disables the estimate, leaving the allocation to `topology.gpus_per_query` alone. The row count per scan is the larger of the planner's filtered estimate and the scan's unfiltered row count, because the planner's filter selectivity under-counts range and `LIKE` filters by several times and under-counting admits too few GPUs. The unfiltered count is the table's row count for a DuckDB table and the sum of the files' footer row counts for a Parquet scan the footer-statistics pass covered: `parquet_footer_statistics` on (its default), no more uncached footers than `parquet_footer_statistics_max_remote_reads` / `parquet_footer_statistics_max_local_reads` allow, and a file list DuckDB did not replace while optimizing. Any other Parquet scan takes DuckDB's own estimate of its unfiltered rows. The per-scan facts are collected at plan time only when the setting is non-zero and the query has more than one candidate GPU (or DEBUG logging is on), and not for a plan already left to DuckDB (`gpu_execution` off, or a CPU fallback), so a query planned with the setting at `0` costs nothing extra. On a single GPU the estimate decides nothing and is logged at DEBUG. |
+| `avg_variable_column_bytes` | 32 | Per-row width assumed for variable-width columns (VARCHAR, LIST, STRUCT, ARRAY) when estimating scan bytes and no source states a width. A top-level `VARCHAR` column of a Parquet scan that has a footer row count (see `admission_bytes_per_gpu`) uses the footers' unencoded byte-array sizes plus a 4-byte offset for the rows of the row groups that state them, and this width for the rows of the files and row groups that state none; encoded sizes are not used. A DuckDB table's string column takes the statistics' maximum string length plus the 4-byte offset. Fixed-width columns use their real carrier width. Only consulted when `admission_bytes_per_gpu` is non-zero. |
 | `enable_runtime_size_estimation` | false | Size grouped-aggregation partitions from projected input, allowing a partial ingress barrier. |
 | `enable_decimal_sum_stats_bound` | true | Decide at plan time, from base-table statistics, whether a DECIMAL32/DECIMAL64 SUM or AVG input, or the BIGINT input of a SUM or AVG that DuckDB accumulates in HUGEINT, must be widened before aggregation, or whether a DECIMAL128 SUM input can be summed as DECIMAL64. An input whose magnitude bound the planner can prove skips the per-batch min/max scan and its stream synchronization; unproven inputs are still measured per batch. |
 
@@ -1080,7 +1125,7 @@ statement kind and withholds the text.
 The statement is classified with DuckDB's tokenizer.
 
 Messages from the embedded cuCascade library (GPU peer-access setup, topology discovery, CUDA
-error reports, and its I/O layer where enabled) go to the same sink, prefixed `[cucascade]`.
+error reports, and its I/O layer) go to the same sink, prefixed `[cucascade]`.
 cuCascade's own gate mirrors what the active sink accepts: `sirius_log_level` under `spdlog`,
 nothing under `noop`, and under `duckdb` every record is handed to DuckDB, which applies its own
 level exactly as it does to Sirius's records.
@@ -1120,7 +1165,7 @@ Evaluators retain their own policy values rather than reading mutable global def
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `enable_compressed_materialization` | true | Keep eligible integer and fixed-point DECIMAL values in narrower physical carriers until a native semantic boundary. |
-| `enable_dictionary_carrier` | false | Keep VARCHAR columns of a dictionary-encoded Simpatico pin as DICTIONARY32 (keys plus codes) until a grouped aggregate or another native boundary. A batch whose dictionary keys exceed 512 KiB carries strings instead. |
+| `enable_dictionary_carrier` | false | Keep dictionary-stored VARCHAR columns (Simpatico pins, DuckDB tables) as DICTIONARY32 (keys plus codes) until a grouped aggregate or another native boundary. A batch whose dictionary keys exceed 512 KiB carries strings instead. |
 | `parquet_footer_statistics` | true | Give DuckDB's optimizer the merged footer statistics of every file of an eligible multi-file Parquet scan; a scan over one of the two read limits below is planned without them. |
 | `parquet_footer_statistics_max_remote_reads` | NULL | The most footers of remote files the pass reads for one scan: `-1` no limit, `0` cached statistics only. `NULL` takes `sirius.operator_params.parquet_footer_statistics_max_remote_reads`. |
 | `parquet_footer_statistics_max_local_reads` | NULL | The same for local files; `NULL` takes `sirius.operator_params.parquet_footer_statistics_max_local_reads`. |
@@ -1135,7 +1180,8 @@ Each file's statistics are read once per process for each set of Parquet reader 
 such as `can_have_nan` change the bounds a footer reads as). They are reused while a local file's
 size, inode and modification time are unchanged, but never while that time is less than 10 seconds
 old (the rule DuckDB's own file caches use), and while an S3 object's size and strong ETag are
-unchanged; an object without a strong ETag is read on every query. The glob's listing supplies
+unchanged; an object without a strong ETag counts as a miss on each eligible scan. The glob's
+listing supplies
 these, so checking costs no request; a local file listed without them (an explicit file list) costs
 one `stat`. A scan's merged statistics are kept with the ids of the per-file statistics they were
 made from and reused while the cache still answers every file with those statistics,
@@ -1152,7 +1198,7 @@ read ahead or a read limit skips the scan:
 those of any path or glob, including `s3://` globs, returning the number of files read (an error when nothing matches).
 Reading ahead moves the cost, about 0.2 s for the 60 `lineitem` files at SF1000, from the first
 query to table loading. Footers read ahead use DuckDB's default Parquet options, so only scans
-with those options reuse them; a scan with other options reads the footers again.
+with those options reuse them; other reader options need their own records, subject to admission.
 
 Reading the footers costs planning time in proportion to the number of files, and remote footer
 work can require network requests. The two read limits bound it: by default one scan reads at most
@@ -1164,17 +1210,17 @@ at the first miss that exceeds the local limit: the admission pass does not chec
 files of such a scan. It is all or nothing because the
 statistics of some files are not statistics of the scan. A remote file named in an explicit list,
 which the listing did not describe, counts as a read even when cached, since checking it takes a
-request. `sirius_analyze_parquet` and `pin_table` are not limited: they process every file, so
-reading ahead is how a scan over a limit gets its statistics. Once they are read, a scan in the
-same process with the default reader options, whose listing identifies the unchanged files, finds
-them cached, and cached files do not count. The
+request. Explicit analysis and pin-time footer warming are exempt from the two limits. An eligible
+later scan can reuse warmed records in the same process when its reader options and the files'
+validated versions match. The
 two SQL settings are per connection; `SET GLOBAL` and `RESET GLOBAL` are refused, and the
 engine-wide values come from the YAML.
 
 The statistics of every file read stay cached, for each set of reader options, so the cache grows
-with the number of distinct files scanned. They have no capacity limit: a limit would make scans
-that together use more files than it holds miss the excess at every planning, and a miss is read
-again or counts against a read limit. A read limit bounds misses, not the total scan size. A scan's
+with the number of distinct files scanned. The per-file cache has no capacity limit. A bounded
+cache could turn a previously warmed file into a miss; that miss counts toward admission, and an
+admitted scan may need to read the footer again. A read limit bounds misses, not the total scan
+size. A scan's
 footer row count belongs to the plan whose planning
 covered the scan, and to the copies Sirius makes of that plan; another statement over the same
 paths does not supply it. It is unknown when `parquet_footer_statistics` is off, when a limit is
@@ -1206,8 +1252,12 @@ SET enable_compressed_materialization = false;
 ```
 
 `enable_dictionary_carrier` (also accepted under `sirius.operator_params`) extends this to strings.
-A VARCHAR column the scan does not filter on qualifies when its GPU- or host-tier pin uses a
-Simpatico `dictionary` plan. The scan then returns the keys and INT32 codes instead of the strings,
+A VARCHAR column the scan does not filter on qualifies when its source stores it as a dictionary:
+- its GPU- or host-tier pin uses a Simpatico `dictionary` plan;
+- it is a DuckDB table column whose distinct-count estimate is at most 65,536 and whose distinct
+  values at their longest length fit the 512 KiB carrier cap.
+
+The scan then returns the keys and INT32 codes instead of the strings,
 and a grouped aggregate groups on the codes; anything else that reads the column decodes it first.
 See [Optimizations](optimizations.md#dictionary-carrier) for measurements.
 
@@ -1225,7 +1275,7 @@ also accept connection-level `SET` overrides using the same names.
 | `max_sort_partition_bytes` | 0 (auto) | Max sort partition bytes |
 | `max_sort_partition_memory_fraction` | 0.33 | Auto sort-partition fraction when `max_sort_partition_bytes` is 0 |
 | `hash_partition_bytes` | Shared physical/effective GPU batch default | Hash partition target size; must be greater than zero |
-| `sort_sample_bytes` | Shared physical/effective GPU batch default | Bytes sampled before computing sort boundaries |
+| `sort_sample_bytes` | 0 (all input) | Bytes of sorted input seen before computing sort boundaries. In a distributed plan, 0 means one `scan_task_batch_size` for a sort whose rows are exchanged between ranks |
 | `max_build_hash_table_bytes` | 8× startup-resolved `hash_partition_bytes` | Max per-GPU estimated BUILD_PROBE hash-table bytes (measured build rows × 16 B) |
 | `max_build_probe_resident_bytes` | 8× batch default | Max per-GPU decoded folded build payload kept GPU-resident by a BUILD_PROBE join |
 | `max_broadcast_join_size` | 256 MiB | Max build-side size eligible for a broadcast join |
@@ -1239,6 +1289,10 @@ also accept connection-level `SET` overrides using the same names.
 | `partial_aggregate_min_rows_per_key` | 8 | The rows each group of the pushed aggregate must be estimated to combine, at least, for the partial aggregate pushdown to apply where the query does not group by the aggregate's keys; 0 leaves the statistics out, so only the grouping decides. Test-only: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`, and has no YAML key. |
 | `enable_subquery_key_carry` | true | Restrict every table a subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins; see [Optimizations](optimizations.md#subquery-keys-carried-across-an-equality). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_subquery_key_carry` in YAML. |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group; see [Optimizations](optimizations.md#exists-answered-from-an-aggregate-subquery). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_exists_from_aggregate` in YAML. |
+| `enable_complete_group_having` | true | Distributed execution: when the Parquet footers prove a GROUP BY key never spans two row groups (apart from row-group boundary values), apply the HAVING above the merge to each scan batch's partial groups before the exchange (TPC-H Q18). |
+| `enable_late_dimension_join` | false | Experimental. Join a small unfiltered lookup table after the aggregation instead of below the joins when its columns are only GROUP BY keys: the aggregate groups by the foreign key, the lookup table is joined to its groups, and a second aggregate merges them (TPC-H q9's `nation`). Only for `sum`, `min` and `max`, when DuckDB estimates at most 1,000,000 groups and lookup rows, and when the rows it estimates into the aggregate would stop carrying at least one GPU's downgrade threshold of lookup columns, so small data keeps its plan. |
+| `enable_narrowing_expression_pushdown` | true | Compute a projection's DECIMAL or DOUBLE `+`, `-`, `*` expression below the inner join under it when its inputs come from one join side, are used nowhere else, and are wider than the result (TPC-H q9's `amount`). |
+| `stream_right_joins` | true | Size a RIGHT hash join from its build side, so a build that fits in memory runs BUILD_PROBE and streams the probe instead of folding each probe partition whole. A COUNT directly above such a join that groups on the build key alone is then computed inside the join (TPC-H Q13). |
 
 Eligible GROUP BY and TOP_N merge pipelines are fused automatically. This is an engine-owned plan
 policy rather than a user configuration choice; see
@@ -1259,8 +1313,8 @@ GPU task. Its histogram budget is engine-owned and applies per partition task.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `admission_bytes_per_gpu` | 0 (off) | Target projected scan-output bytes per GPU; `0` disables the estimate, leaving the allocation to `topology.gpus_per_query` |
-| `avg_variable_column_bytes` | 32 | Per-row width assumed for variable-width columns when estimating scan output; must be greater than zero |
+| `admission_bytes_per_gpu` | 0 (off) | Target projected scan bytes per GPU, counting the columns a scan outputs and those it reads only for filters; `0` disables the estimate, leaving the allocation to `topology.gpus_per_query` |
+| `avg_variable_column_bytes` | 32 | Per-row width assumed for variable-width columns when estimating scan bytes; must be greater than zero |
 
 Both take effect from the next query, since admission runs per query. `topology.gpus_per_query`
 is YAML-only — it is read once when the GPU memory spaces are configured.
@@ -1284,6 +1338,7 @@ rejected as unknown, and the old `SET` variables no longer exist.
 |----------|---------|-------------|
 | `enable_dynamic_filter` | true | Enable runtime filters for eligible hash joins. Plan-time wiring admits keys by join type (not join mode); at delivery, any join whose build side arrives as one whole batch publishes — a single-partition or broadcast `BUILD_PROBE` build, and a single-partition `STANDARD`/`MIXED_JOIN` build on the same terms. Targets may be probe scans or join-edge endpoints. An eligible build selects a raw exact IN-list for 1–12 supported build rows, otherwise a hash IN-list within the L2 budget or a Bloom. |
 | `enable_dynamic_zone_map_filter` | false | Publish build-key min/max filters in addition to membership filters. Parquet scans use them for row-group pruning; duckdb-native scans apply them post-decode. Requires `enable_dynamic_filter`; intended for clustered-keyset workloads. |
+| `enable_dynamic_filter_row_group_pruning` | true | Give a whole-build membership filter on a signed integer or `DATE` key its smallest and largest key when a plain Parquet scan consumes it. The scan skips the row groups whose footer statistics lie outside that range before reading them; no row filter is added to the reader. Does not affect zone-map pruning. Requires `enable_dynamic_filter`. |
 | `enable_dynamic_filter_multi_partition` | true | Accumulate a Bloom filter for a non-broadcast HASH build with more than one partition. Requires `enable_dynamic_filter`, a build fed through a FULL barrier (an `ORDER BY`-fed build never accumulates), and working peer DMA between every pair of replica GPUs. |
 | `dynamic_filter_domain_coverage_threshold` | 0.9 | Positive finite threshold. Before constructing filters or accumulated partials, skip an eligible key when the complete build covers at least this fraction of its unfiltered row domain. Native scans use catalog bounds and genuine uniqueness proofs; matching materialized Parquet pins may supply exact row counts and per-column `unique_cols` usefulness hints. Unknown/zero domains and builds exceeding the domain disable the gate. Values above 1.0 disable it; exactly 1.0 fires only at full coverage. `0.45` is an explicit measurement profile, not the production default. |
 | `dynamic_filter_inlist_max_l2_fraction` | 0.125 | Finite threshold in [0, 1]: maximum estimated cuco-set size for the exact hash IN-list, as a fraction of the smallest probe-GPU L2. Larger sets use Bloom when supported. For keys not handled by the raw IN-list, 0 selects Bloom when supported, while 1.0 reproduces the legacy L2-fit rule only when L2 size is known. If L2 size is unknown, the hash IN-list is ineligible and selection falls back to Bloom or no membership filter. The 0.125 default comes from a GB300 residency sweep: hash-set probe cost is flat below ~0.28 of L2 and degrades beyond it, while Bloom was at least 2.2x faster at every swept set size. |
@@ -1291,8 +1346,9 @@ rejected as unknown, and the old `SET` variables no longer exist.
 
 Accumulation holds each GPU's arrays, at most four times `scan_task_batch_size`, until safe release after build tasks drain; published filters can remain until query teardown. The arrays are not spillable. Publication also allocates short-lived scratch on the final PARTITION task's allocator: at most two transfer chunks (8 MiB each at most) per contributing non-root GPU. The task's ignore-limit policy may admit that scratch beyond its reservation against global capacity. Initialization admission failure or safely recoverable scratch OOM skips the optional filter. The multi-partition switch is a YAML setting; like the other switches in this section, its `SET` variable exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`.
 
-The `SET` variables `enable_dynamic_filter`, `enable_dynamic_zone_map_filter` and
-`enable_dynamic_filter_multi_partition` are registered only when the process explicitly enables
+The `SET` variables `enable_dynamic_filter`, `enable_dynamic_zone_map_filter`,
+`enable_dynamic_filter_row_group_pruning` and `enable_dynamic_filter_multi_partition` are
+registered only when the process explicitly enables
 Sirius test options; they are not part of the normal user surface. The three thresholds are always
 registered.
 
@@ -1301,15 +1357,21 @@ registered.
 Distributed execution is experimental: these settings can change or go away between releases.
 
 See [Distributed Execution](distributed-sirius.md). The exchange belongs to the process, not the
-connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_rank` connects it and
+connection: with `sirius_exchange_peers` already set, `SET sirius_exchange_worker` connects it and
 waits for every peer; set the other way round, the first distributed query connects it. Once it is
 connected, none of these settings can change, on any connection.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `sirius_exchange_peers` | `''` | `host:port` of every rank's exchange listener, comma-separated in rank order. Empty, or one entry, runs in one process. |
-| `sirius_exchange_rank` | 0 | This process's position in `sirius_exchange_peers`. |
-| `sirius_exchange_host_staging` | `auto` | `auto`, `always` or `never` send exchange writes to a peer through its pinned host mirror instead of NIXL; `auto` does so where the GPUs lack peer access. Set it before `sirius_exchange_rank`, which connects. |
+| `sirius_exchange_peers` | `''` | `host:port` of every worker's exchange listener, comma-separated in worker order. Empty, or one entry, runs in one process. |
+| `sirius_exchange_worker` | 0 | This process's position in `sirius_exchange_peers`. |
+| `sirius_exchange_host_staging` | `auto` | How exchange writes reach a peer. `auto`: over the NVLink fabric where it reaches the peer (`sirius_exchange_mnnvl`), else over TCP lanes to workers on other hosts, and through a pinned shared-memory mirror to same-host GPUs without peer access, or, from a GPU without NVLink on a host of more than two workers, to same-host peers that keep a mirror. `never`: the fabric where it reaches the peer, else NIXL to every peer, other hosts included. `always`: the mirror for every same-host peer and TCP lanes to other hosts, also where the fabric reaches. `remote`: TCP lanes to every peer (tests). On a cluster with RDMA between hosts and no fabric memory, set `never`: direct NIXL writes are faster than lanes there. Same on every worker; set it before `sirius_exchange_worker`, which connects. |
+| `sirius_exchange_mnnvl` | `auto` | `auto`, `require` or `off` put the exchange's rings in fabric memory, so that GPUs on other nodes of the NVLink domain write them over NVLink. `auto` falls back to `cudaMalloc` with a warning; `require` fails instead. Same on every worker. |
+| `sirius_exchange_frame_bytes` | 8388608 | The exchange's frame size; a positive multiple of 256 up to 1 GiB. One write covers up to half of the smaller of a peer's receive frames and the send frames, or one frame over TCP lanes. For NVLink between nodes use 16777216, with 32 send frames and 16 receive frames per peer. Same on every worker. |
+| `sirius_exchange_send_frames` | 16 | Send frames, shared by all peers; they bound the bytes in flight. Same on every worker. |
+| `sirius_exchange_recv_frames_per_peer` | 8 | Receive frames (credits) each peer may fill; ring memory grows with this times the peers. A TCP lane carries one frame, so fewer frames than lanes leave lanes idle. Same on every worker. |
+| `sirius_exchange_tcp_lanes` | 0 | TCP lanes per worker to workers on other hosts (at most 64). 0 shares 16 among the workers on this host, at least 2 each. Set it before `sirius_exchange_worker`. |
+| `sirius_distributed_query_id` | 0 | Number of the next distributed query, which numbers its exchange streams. Set by the [gateway](distributed-gateway.md) on every worker; it must increase, and gaps are fine. 0 numbers queries per process. |
 
 ### Pinned Tables
 
@@ -1521,7 +1583,7 @@ is 18; after discovering eligible domains, initialization
 raises that default if necessary to provide at least one worker per domain. An explicitly
 supplied value is never raised: initialization rejects it when it cannot cover all eligible
 domains. Each worker binds once, before accepting work; there is no per-operation affinity
-guard or extra coalescing pool. cuCascade discovers the rank's main-thread CPU affinity
+guard or extra coalescing pool. cuCascade discovers the process's main-thread CPU affinity
 and its effective cgroup v2 CPU allowance. Configuration resolution saves their intersection
 as the startup CPU boundary shared by metadata placement, worker startup and lazy REST and
 exchange construction. GPU-local CPU sets and explicit pool affinity may narrow this boundary;
@@ -1529,7 +1591,7 @@ they cannot expand it. Reserved REST-reactor CPUs remain excluded from worker po
 to the documented explicit-affinity fallback.
 
 A `taskset` or `numactl --cpunodebind` launch is honored through the main thread's mask, even
-when several ranks share a broader cgroup. A later single-CPU DuckDB worker mask does not
+when several processes share a broader cgroup. A later single-CPU DuckDB worker mask does not
 replace that boundary. Capture occurs at engine configuration resolution: the embedder must
 preserve the launch mask on the main thread until then. Changing the main thread's affinity
 before capture changes the boundary; this mechanism cannot reconstruct historical launch
@@ -1546,7 +1608,7 @@ unavailable, it retains the main-thread affinity with a diagnostic. If the main 
 cannot be read, it falls back to caller affinity with a diagnostic. A known empty intersection
 fails initialization; no broader mask is substituted. Missing GPU-local topology uses the
 permitted CPU boundary and reports the locality fallback. CPU restrictions do not select GPUs
-or change memory-binding policy, and ranks sharing a socket are not automatically assigned
+or change memory-binding policy, and processes sharing a socket are not automatically assigned
 exclusive CPU or memory shares.
 
 Each preparation source selects a stable coalescing domain from the query's eligible GPU

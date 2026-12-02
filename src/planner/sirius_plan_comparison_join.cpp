@@ -20,8 +20,12 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -29,6 +33,7 @@
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
 #include "expression/ast/reference.hpp"
@@ -165,6 +170,12 @@ static std::optional<duckdb::idx_t> through_projection_map(ProjectionMap const& 
 /// distinct at pin time (see late_mat::unique_probe: no nulls and no repeated value across the
 /// whole table), each a single-column key. Only the scan's own files count, so a filter or
 /// projection above the scan keeps the fact valid: a subset of distinct values is distinct.
+///
+/// A pinned copy speaks for the scan only where it can serve it, which takes every column the
+/// scan reads (cache_entry_info::column_projection_for). A scan that reads a column the copy
+/// lacks reads the files as they are now, and those need not be what was pinned. The files may
+/// be pinned under several names with different columns, and the scan may be served from any
+/// copy that holds its columns, so a column counts only where each of those proved it.
 static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
                                          duckdb::LogicalGet& get)
 {
@@ -172,17 +183,20 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const files = resolve_parquet_scan_file_paths(
     get.function.GetName().GetIdentifierName(), get.bind_data.get(), get.parameters);
   if (files.empty()) { return {}; }
-  auto const entry = sirius_context->get_scan_manager().find_pinned_entry_for_parquet_files(files);
-  if (!entry) { return {}; }
-  auto const& pinned_names = entry->cache_info.names;
+  auto entries = sirius_context->get_scan_manager().find_pinned_entries_for_parquet_files(files);
+  auto const source_names = scan_source_names(get);
+  std::erase_if(entries, [&](auto const& entry) {
+    return entry->cache_info.column_projection_for(get.GetColumnIds(), source_names).empty();
+  });
+  if (entries.empty()) { return {}; }
   auto const proven_unique = [&](std::string const& name) {
-    for (std::size_t entry_idx = 0; entry_idx < pinned_names.size(); ++entry_idx) {
-      if (pinned_names[entry_idx] == name) {
-        return entry_idx < entry->proven_unique_columns.size() &&
-               entry->proven_unique_columns[entry_idx];
-      }
-    }
-    return false;
+    return std::ranges::all_of(entries, [&](auto const& entry) {
+      auto const& pinned_names = entry->cache_info.names;
+      auto const found         = std::ranges::find(pinned_names, name);
+      auto const entry_idx     = static_cast<std::size_t>(found - pinned_names.begin());
+      return found != pinned_names.end() && entry_idx < entry->proven_unique_columns.size() &&
+             entry->proven_unique_columns[entry_idx];
+    });
   };
 
   // A Hive partition column takes its value from the directory name, even when the files also hold
@@ -198,7 +212,6 @@ static unique_keys prove_unique_from_pin(duckdb::SiriusContext* sirius_context,
   auto const& column_ids  = get.GetColumnIds();
   auto const& proj_ids    = get.projection_ids;
   auto const output_count = proj_ids.empty() ? column_ids.size() : proj_ids.size();
-  auto const source_names = scan_source_names(get);
   unique_keys keys;
   for (duckdb::idx_t output_idx = 0; output_idx < output_count; ++output_idx) {
     auto const column_idx           = proj_ids.empty() ? output_idx : proj_ids[output_idx];
@@ -441,6 +454,105 @@ std::vector<duckdb::idx_t> proven_unique_scan_outputs(duckdb::ClientContext& con
 
 // A correlated IN / ANY / ALL (see sirius_physical_hash_join::is_correlated_mark). DuckDB sends
 // `=` or `<>` here; it plans an ordered comparison as a min/max aggregate under a SINGLE join.
+/// Where an integer or DATE @p value stands among its type's values, or nullopt for another type.
+static std::optional<double> ordinal_of(duckdb::Value const& value)
+{
+  if (value.IsNull()) { return std::nullopt; }
+  if (value.type().id() == duckdb::LogicalTypeId::DATE) {
+    return static_cast<double>(duckdb::DateValue::Get(value).days);
+  }
+  if (value.type().IsIntegral()) { return value.GetValue<double>(); }
+  return std::nullopt;
+}
+
+/// Narrows @p low to @p high to the values @p condition keeps, when it is comparisons of the
+/// filtered column with a constant, joined by AND. False for any other condition.
+static bool narrow_to_range(duckdb::Expression const& condition, double& low, double& high)
+{
+  if (condition.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
+    auto const& all = condition.Cast<duckdb::BoundConjunctionExpression>().GetChildren();
+    return std::ranges::all_of(
+      all, [&](auto const& child) { return narrow_to_range(*child, low, high); });
+  }
+  if (!duckdb::BoundComparisonExpression::IsComparison(condition)) { return false; }
+  auto comparison     = duckdb::ExpressionType::INVALID;
+  auto const constant = duckdb::ExpressionFilter::TryGetColumnConstantComparison(
+    condition.Cast<duckdb::BoundFunctionExpression>(), comparison);
+  auto const bound = constant ? ordinal_of(constant->GetValue()) : std::nullopt;
+  if (!bound) { return false; }
+  switch (comparison) {
+    case duckdb::ExpressionType::COMPARE_EQUAL:
+      low  = std::max(low, *bound);
+      high = std::min(high, *bound);
+      return true;
+    case duckdb::ExpressionType::COMPARE_GREATERTHAN: low = std::max(low, *bound + 1); return true;
+    case duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+      low = std::max(low, *bound);
+      return true;
+    case duckdb::ExpressionType::COMPARE_LESSTHAN: high = std::min(high, *bound - 1); return true;
+    case duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO:
+      high = std::min(high, *bound);
+      return true;
+    default: return false;
+  }
+}
+
+/// The rows of a join side that is one Parquet scan, under projections and filters, whose only
+/// scan filter holds an integer or DATE column between constants: the scan's row count times
+/// the range's share of the column's min to max. DuckDB estimates every such range at a
+/// fifth of the scan, whatever its width. Nullopt for any other side.
+///
+/// The row count is the footers'. A scan whose caller supplied column_statistics has its footers
+/// left unread, so there the count is DuckDB's estimate of the unfiltered scan.
+static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext& context,
+                                                           duckdb::LogicalOperator const& side)
+{
+  auto const* node = &side;
+  while (node->type == duckdb::LogicalOperatorType::LOGICAL_PROJECTION ||
+         node->type == duckdb::LogicalOperatorType::LOGICAL_FILTER) {
+    if (node->children.size() != 1) { return std::nullopt; }
+    node = node->children[0].get();
+  }
+  if (node->type != duckdb::LogicalOperatorType::LOGICAL_GET) { return std::nullopt; }
+  auto const& get  = node->Cast<duckdb::LogicalGet>();
+  auto const* bind = dynamic_cast<duckdb::MultiFileBindData const*>(get.bind_data.get());
+  if (!bind || get.table_filters.HasMultiColumnFilters()) { return std::nullopt; }
+  auto scan_rows = transparent::parquet_scan_row_count(get);
+  if (!scan_rows && !bind->file_options.column_statistics.IsNull() && get.function.cardinality) {
+    auto const estimate = get.function.cardinality(context, get.bind_data.get());
+    if (estimate && estimate->has_estimated_cardinality) {
+      scan_rows = static_cast<std::size_t>(estimate->estimated_cardinality);
+    }
+  }
+  if (!scan_rows) { return std::nullopt; }
+  std::optional<std::size_t> rows;
+  for (auto const& entry : get.table_filters) {
+    if (rows) { return std::nullopt; }
+    auto const& ids  = get.GetColumnIds();
+    auto const index = entry.GetIndex().GetIndex();
+    if (index >= ids.size() || ids[index].IsVirtualColumn()) { return std::nullopt; }
+    auto const column = ids[index].GetPrimaryIndex();
+    if (column >= get.names.size() || column >= get.returned_types.size() ||
+        entry.Filter().filter_type != duckdb::TableFilterType::EXPRESSION_FILTER) {
+      return std::nullopt;
+    }
+    auto const& filter = entry.Filter().Cast<duckdb::ExpressionFilter>();
+    if (!filter.expr || !filter.column_indexes.empty()) { return std::nullopt; }
+    // Footer statistics are kept under the bound name, which a column alias does not change.
+    auto const statistics = bind->file_options.GetColumnStatistics(
+      duckdb::Identifier(scan_source_names(get)[column]), get.returned_types[column]);
+    if (!statistics || !duckdb::NumericStats::HasMinMax(*statistics)) { return std::nullopt; }
+    auto const min = ordinal_of(duckdb::NumericStats::Min(*statistics));
+    auto const max = ordinal_of(duckdb::NumericStats::Max(*statistics));
+    if (!min || !max || *max < *min) { return std::nullopt; }
+    auto low  = *min;
+    auto high = *max;
+    if (!narrow_to_range(*filter.expr, low, high)) { return std::nullopt; }
+    rows = rows_in_value_range(*scan_rows, *min, *max, low, high);
+  }
+  return rows;
+}
+
 static bool is_correlated_any_mark(duckdb::LogicalComparisonJoin const& op)
 {
   std::vector<sirius::comparison_type> comparisons;
@@ -573,6 +685,11 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
 
   std::size_t lhs_cardinality = op.children[0]->EstimateCardinality(context);
   std::size_t rhs_cardinality = op.children[1]->EstimateCardinality(context);
+  // Read before create_plan() takes the scan's filters.
+  auto const kept_scan_rows =
+    op.join_type == duckdb::JoinType::RIGHT_SEMI || op.join_type == duckdb::JoinType::RIGHT_ANTI
+      ? range_filtered_scan_rows(context, *op.children[1])
+      : std::nullopt;
 
   auto sirius_context = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
   bool const dynamic_filter_enabled =
@@ -582,7 +699,29 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
   bool const build_opaque   = dynamic_filter_enabled && build_relation_is_opaque(*op.children[1]);
   bool const build_join_filtered =
     dynamic_filter_enabled && build_subtree_has_filtering_join(*op.children[1]);
-  bool const build_evidence = build_filtered || build_opaque || build_join_filtered;
+  auto const scan_rows = [&](duckdb::LogicalGet const& get) {
+    auto const rows = transparent::parquet_scan_row_count(get);
+    return rows ? rows : duckdb_base_table_cardinality{context}(get);
+  };
+  // The build is a scan that a join above expects to filter, which reduces it at run time. Only a
+  // scan of known size counts: the build is checked against that size when it arrives.
+  auto const* const build_target =
+    dynamic_filter_enabled ? expected_target_behind_build(*op.children[1], expected_filter_targets)
+                           : nullptr;
+  auto const build_target_rows =
+    build_target != nullptr ? scan_rows(*build_target).value_or(std::size_t{0}) : std::size_t{0};
+  // Named now: planning the build side moves parts of the logical scan away.
+  auto build_target_name    = build_target != nullptr
+                                ? build_target->function.GetName().GetIdentifierName() +
+                                 " (table index " +
+                                 std::to_string(build_target->table_index.index) + ")"
+                                : std::string{};
+  bool const build_targeted = build_target_rows != 0;
+  bool const build_evidence =
+    build_filtered || build_opaque || build_join_filtered || build_targeted;
+  // Only a join with no other evidence depends on the prediction.
+  bool const relies_on_expected_filter =
+    build_targeted && !(build_filtered || build_opaque || build_join_filtered);
 
   // Capture domain and uniqueness evidence before create_plan() moves the logical children.
   auto condition_domains =
@@ -591,17 +730,31 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
   // The coverage gate needs a domain that bounds rows. A filter's keep-ratio estimate needs only a
   // bound on the values, which survive any join, and can use a Parquet scan's footer row count.
   auto condition_value_domains =
-    build_evidence ? build_key_domain_cardinalities(
-                       op,
-                       [&](duckdb::LogicalGet const& get) {
-                         auto const rows = transparent::parquet_scan_row_count(get);
-                         return rows ? rows : duckdb_base_table_cardinality{context}(get);
-                       },
-                       origin_policy::value_preserving)
+    build_evidence ? build_key_domain_cardinalities(op, scan_rows, origin_policy::value_preserving)
                    : std::vector<std::size_t>{};
 
-  auto build_side_unique_keys  = prove_unique_columns(pin_facts_of(context).get(), *op.children[1]);
-  auto left                    = create_plan(*op.children[0]);
+  auto build_side_unique_keys = prove_unique_columns(pin_facts_of(context).get(), *op.children[1]);
+  // Tell the joins below which scans this join expects to filter, while its probe side is planned.
+  std::vector<duckdb::LogicalGet const*> own_targets;
+  if (build_evidence) {
+    auto& memory = sirius_context->get_memory_manager();
+    // Without a GPU and a HOST memory space this join wires no filter.
+    if (!memory.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU).empty() &&
+        !memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST).empty()) {
+      own_targets = expected_probe_targets(op, *duckdb::query_operator_options(context));
+    }
+  }
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> left;
+  {
+    struct expected_target_scope {
+      std::vector<duckdb::LogicalGet const*>& targets;
+      std::size_t outer_count;
+      ~expected_target_scope() { targets.resize(outer_count); }
+    } const scope{expected_filter_targets, expected_filter_targets.size()};
+    expected_filter_targets.insert(
+      expected_filter_targets.end(), own_targets.begin(), own_targets.end());
+    left = create_plan(*op.children[0]);
+  }
   auto right                   = create_plan(*op.children[1]);
   left->estimated_cardinality  = lhs_cardinality;
   right->estimated_cardinality = rhs_cardinality;
@@ -716,6 +869,13 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
                                                    build_side_unique_column,
                                                    condition_value_domains);
 
+    // With no other evidence, the filter is worth building only if the expected one arrived.
+    if (relies_on_expected_filter) {
+      for (auto& key : admitted_keys) {
+        key.expected_reduced_scan_rows = build_target_rows;
+      }
+    }
+
     // Prefer scan binding; each key uses one route.
     std::vector<sirius::op::dynamic_filter_publish_plan::probe_target> targets;
     std::size_t scan_target_count = 0;
@@ -777,6 +937,15 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
              .channel_push_ordinal = terminal.ordinal,
              .probe_storage_type   = sirius::get_cudf_type(scan.types[terminal.ordinal])
                                      .value_or(cudf::data_type{cudf::type_id::EMPTY})});
+          // A filter is now bound to this scan. Whichever join binds it, a join below whose
+          // build is this scan gets the reduction it relied on.
+          if (auto const source = planned_scan_sources.find(terminal.node);
+              source != planned_scan_sources.end()) {
+            if (auto const relied = relied_filter_targets.find(source->second);
+                relied != relied_filter_targets.end()) {
+              relied->second.confirmed = true;
+            }
+          }
           // A body scan is an addition to the reader's endpoint, not a replacement for it.
           scan_bound = scan_bound || !terminal.in_cte_body;
         }
@@ -829,10 +998,17 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
       }
     }
     if (!targets.empty()) {
+      // This join publishes on the strength of a filter that a join above predicted for its
+      // build scan; a join that binds a filter to that scan confirms it.
+      if (relies_on_expected_filter) {
+        relied_filter_targets.try_emplace(
+          build_target, relied_filter_target{.name = std::move(build_target_name)});
+      }
       std::string evidence;
       for (auto const& [present, name] : {std::pair{build_filtered, "filtered"},
                                           std::pair{build_opaque, "opaque"},
-                                          std::pair{build_join_filtered, "semi-join"}}) {
+                                          std::pair{build_join_filtered, "semi-join"},
+                                          std::pair{build_targeted, "filter-target"}}) {
         if (!present) { continue; }
         if (!evidence.empty()) { evidence += '+'; }
         evidence += name;
@@ -853,7 +1029,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
     } else if (dynamic_filter_enabled && !build_evidence && !admitted_keys.empty()) {
       SIRIUS_LOG_INFO(
         "[sirius_plan_comparison_join] Not wiring dynamic filter(s): build side carries "
-        "no filter, opaque-build or semi-join evidence (build est {} rows).",
+        "no filter, opaque-build, semi-join or filter-target evidence (build est {} rows).",
         rhs_cardinality);
     }
 
@@ -890,6 +1066,7 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
       std::move(targets),
       std::move(filter_replica_spaces),
       {.emit_zone_map_filters     = op_params.enable_dynamic_zone_map_filter,
+       .emit_key_ranges           = op_params.enable_dynamic_filter_row_group_pruning,
        .domain_coverage_threshold = op_params.dynamic_filter_domain_coverage_threshold,
        .inlist_max_l2_fraction    = op_params.dynamic_filter_inlist_max_l2_fraction,
        .enable_multi_partition    = multi_partition,
@@ -911,29 +1088,36 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
         op.join_type == duckdb::JoinType::RIGHT_ANTI) {
       // Every partition keeps its build rows resident until the whole probe is read, and that
       // state cannot be spilled, so partitioning does not bound it. Build on the kept side only
-      // when all of it fits the per-GPU BUILD_PROBE residency budget across the GPUs.
+      // when this process's part of it fits the per-GPU BUILD_PROBE residency budget across its
+      // GPUs. The estimate is of the whole kept side, also on a rank of a distributed plan. A
+      // kept side that is a scan under a range uses the range's share of the column's values
+      // where that is below DuckDB's estimate.
       auto const num_gpus   = std::max<std::size_t>(1, gpu_spaces.size());
+      auto const ranks      = std::max<std::size_t>(1, op_params.exchange_peers.size());
+      auto const kept_rows  = std::min(rhs_cardinality, kept_scan_rows.value_or(rhs_cardinality));
       auto const kept_bytes = sirius::memory::saturating_mul(
-        rhs_cardinality,
+        kept_rows,
         sirius::planner::estimate_bytes_per_row(hj.children[1]->types,
                                                 op_params.avg_variable_column_bytes));
       auto const budget =
         sirius::memory::saturating_mul(num_gpus, op_params.max_build_probe_resident_bytes);
-      if (kept_bytes < budget) {
+      if (sirius::planner::kept_side_fits(kept_bytes, ranks, budget)) {
         hj.set_kept_build_streaming(true);
         SIRIUS_LOG_DEBUG(
           "[sirius_plan_comparison_join] {} builds on its kept side and streams the probe (probe "
-          "est {} rows, build est {} rows, {} bytes).",
+          "est {} rows, build est {} rows, {} bytes over {} rank(s)).",
           duckdb::JoinTypeToString(op.join_type),
           lhs_cardinality,
-          rhs_cardinality,
-          kept_bytes);
+          kept_rows,
+          kept_bytes,
+          ranks);
       } else {
         SIRIUS_LOG_DEBUG(
           "[sirius_plan_comparison_join] {} keeps the STANDARD build: its kept side, est {} "
-          "bytes, exceeds the {} GPU(s)' residency budget of {} bytes.",
+          "bytes over {} rank(s), exceeds the {} GPU(s)' residency budget of {} bytes.",
           duckdb::JoinTypeToString(op.join_type),
           kept_bytes,
+          ranks,
           num_gpus,
           budget);
       }

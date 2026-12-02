@@ -63,6 +63,7 @@ set(TEST_SOURCES
     test/cpp/data/test_convertible_gpu_pipeline_task.cpp
     test/cpp/downgrade/test_downgrade_disk.cpp
     test/cpp/creator/test_task_creator.cpp
+    test/cpp/creator/test_admission_clamp.cpp
     test/cpp/downgrade/test_downgrade_executor.cpp
     test/cpp/downgrade/test_downgrade_lifecycle.cpp
     test/cpp/downgrade/test_fs_cache_reclaim.cpp
@@ -74,6 +75,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_distribute_plan.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
     test/cpp/exchange/test_exchange_operators.cpp
+    test/cpp/exchange/test_exchange_path.cpp
     test/cpp/exchange/test_exchange_plan_reuse.cpp
     test/cpp/exchange/test_exchange_query_windows.cpp
     test/cpp/exchange/test_exchange_transport.cpp
@@ -149,6 +151,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_distinct.cpp
     test/cpp/integration/test_gpu_execution_distinct_aggregate_fallback.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_domain_evidence.cpp
+    test/cpp/integration/test_gpu_execution_dynamic_filter_key_range.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_native.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_sip.cpp
     test/cpp/integration/test_gpu_execution_dynamic_filter_multi_partition.cpp
@@ -228,6 +231,7 @@ set(TEST_SOURCES
     test/cpp/late_mat/test_pin_uniqueness.cpp
     test/cpp/cuda/test_device_copy_batch.cpp
     test/cpp/io/test_parquet_helpers.cpp
+    test/cpp/io/test_gds_ioctx.cpp
     test/cpp/io/test_path_utils.cpp
     test/cpp/io/rest/test_rest_datasource_integration.cpp
     test/cpp/log/test_cucascade_bridge.cpp
@@ -262,6 +266,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_partition_memspace_mgpu.cpp
     test/cpp/memory/test_multiple_blocks_allocation_accessor.cpp
     test/cpp/memory/test_topology_index.cpp
+    test/cpp/memory/test_resident_gpu_placement.cpp
     test/cpp/operator/test_build_probe_scheduling.cpp
     test/cpp/operator/test_build_probe_reclaim.cpp
     test/cpp/operator/test_ungrouped_aggregate_empty_input.cpp
@@ -271,6 +276,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_nested_loop_join_schedule.cpp
     test/cpp/operator/test_cross_schedule.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
+    test/cpp/operator/test_join_gather_map.cpp
     test/cpp/operator/window/test_cumulative.cpp
     test/cpp/operator/window/test_ranking.cpp
     test/cpp/operator/window/test_whole_partition.cpp
@@ -289,7 +295,10 @@ set(TEST_SOURCES
     test/cpp/operator/test_host_table_chunk_reader.cpp
     test/cpp/operator/test_physical_concat.cpp
     test/cpp/operator/test_physical_dense_count_join.cpp
+    test/cpp/operator/test_physical_sort_key_sample.cpp
     test/cpp/operator/test_physical_sort_sample.cpp
+    test/cpp/operator/test_sort_range_layout.cpp
+    test/cpp/operator/test_sort_key_sample.cpp
     test/cpp/operator/test_physical_filter.cpp
     test/cpp/operator/test_physical_gpu_values.cpp
     test/cpp/operator/test_output_order.cpp
@@ -329,12 +338,16 @@ set(TEST_SOURCES
     test/cpp/planner/test_delim_cte_rewrites.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
-    test/cpp/planner/test_one_rank_parity.cpp
+    test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_gpu_admission.cpp
     test/cpp/planner/test_distinct_hash_join_detection.cpp
     test/cpp/planner/test_duckdb_join_filter_candidate_adapter.cpp
     test/cpp/planner/test_build_filter_evidence.cpp
+    test/cpp/planner/test_build_side_choice.cpp
+    test/cpp/planner/test_join_dimension_after_aggregate.cpp
+    test/cpp/planner/test_narrow_outer_join_counts.cpp
+    test/cpp/planner/test_push_narrowing_expressions.cpp
     test/cpp/planner/test_copy_logical_plan.cpp
     test/cpp/planner/test_decimal_sum_input_bounds.cpp
     test/cpp/planner/test_duckdb_host_reference_symbols.cpp
@@ -408,6 +421,7 @@ set(TEST_SOURCES
     test/cpp/scan/test_gpu_decode_rle.cpp
     test/cpp/scan/test_gpu_decode_strings.cpp
     test/cpp/scan/test_host_keep_mask.cpp
+    test/cpp/scan/test_key_range_pruning.cpp
     test/cpp/scan/test_gpu_native_decode.cpp
     test/cpp/scan/test_owning_table_view.cpp
     test/cpp/scan/test_parquet_byte_range.cpp

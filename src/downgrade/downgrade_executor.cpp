@@ -373,10 +373,14 @@ void downgrade_executor::processing_loop()
 
       // === TIER 1: Data repositories ===
       // Memory pressure is a global condition, so candidates are drawn from EVERY in-flight
-      // query: outer loop DESCENDING by query id (newest query first), inner loop in
-      // get_repositories() order — ascending {operator_id, port_id} — with early stop once the
+      // query: outer loop DESCENDING by query id (newest query first), inner loop in REVERSE
+      // get_repositories() order — descending {operator_id, port_id} — with early stop once the
       // reservation is satisfied. Operator ids restart at 0 per query, so ordering is
       // (query id, operator id) rather than a single global counter.
+      //
+      // A repository is keyed by its CONSUMER's operator id, and ids follow the topological
+      // pipeline order, so descending order offers the data that is read last first and keeps
+      // the input of the operator about to run resident.
       //
       // Newest-first is the fairness policy: query ids are monotonic, so the newest query is the
       // one that has made the least progress, and spilling it costs the least re-materialization
@@ -398,7 +402,7 @@ void downgrade_executor::processing_loop()
         if (!borrow) { continue; }
         if (req->satisfied.load() || pool_interrupted || target_completed()) break;
         auto repos = manager->get_repositories();
-        for (auto* repo : repos) {
+        for (auto* repo : std::views::reverse(repos)) {
           if (req->satisfied.load() || target_completed()) break;
 
           convertible_data_batch_provider provider(repo);
@@ -503,7 +507,13 @@ void downgrade_executor::processing_loop()
       }
 
       // === TIER 2: task_scheduler task queue ===
-      if (can_convert && !req->satisfied.load() && !target_completed() && _pipeline_task_queue) {
+      // A queued task runs next, so spilling its GPU inputs just to reach the monitor's stop
+      // threshold usually brings them straight back. Only demand requests, which a pipeline is
+      // blocked on, take GPU inputs from queued tasks.
+      bool const tier2_allowed =
+        !req->is_monitor_request || _space_id.tier != cucascade::memory::Tier::GPU;
+      if (can_convert && tier2_allowed && !req->satisfied.load() && !target_completed() &&
+          _pipeline_task_queue) {
         size_t max_tasks_to_convert = _pipeline_task_queue->size();
         size_t tasks_converted      = 0;
         failed_pipeline_candidates.reserve(max_tasks_to_convert);

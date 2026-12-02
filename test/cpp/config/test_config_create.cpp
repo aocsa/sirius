@@ -160,6 +160,10 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
   if (!in_effect) { d("uring.explicit", u.n_max_concurrent_scans_explicit); }
   d("uring.odirect", u.use_odirect)("uring.slices", u.slices_per_pass)(
     "uring.batch", u.range_batch_slices)("uring.service", u.low_service_interval);
+  auto const& g = sm.gds;
+  d("gds.threads", g.num_threads)("gds.task", g.task_size)("gds.require", g.require)(
+    "gds.timeout", g.read_timeout.count())("gds.slow", g.slow_read_ms_per_mib)("gds.cap",
+                                                                               g.max_gb_per_s);
   auto const& r = sm.rest;
   d("rest.scans", r.n_max_concurrent_scans);
   if (!in_effect) { d("rest.explicit", r.n_max_concurrent_scans_explicit); }
@@ -246,9 +250,10 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
     "op.df_multi", o.enable_dynamic_filter_multi_partition)("op.peers", o.exchange_peers)(
-    "op.rank", o.exchange_rank)("op.staging", o.exchange_host_staging)(
-    "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_cover",
-                                                    o.dynamic_filter_domain_coverage_threshold)(
+    "op.worker", o.exchange_worker)("op.staging", o.exchange_host_staging)(
+    "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_rg_prune",
+                                                    o.enable_dynamic_filter_row_group_pruning)(
+    "op.df_cover", o.dynamic_filter_domain_coverage_threshold)(
     "op.df_l2", o.dynamic_filter_inlist_max_l2_fraction)(
     "op.df_keep", o.dynamic_filter_keep_threshold)("op.size_est", o.enable_runtime_size_estimation)(
     "op.sum_bound", o.enable_decimal_sum_stats_bound)(
@@ -258,8 +263,11 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.dense", o.enable_dense_count_join)("op.delim", o.enable_delim_aggregate_reuse)(
     "op.minmax", o.enable_exists_minmax_rewrite)(
     "op.partial", o.enable_partial_aggregate_below_join)("op.carry", o.enable_subquery_key_carry)(
-    "op.exists", o.enable_exists_from_aggregate)("op.footer_remote",
-                                                 o.parquet_footer_statistics_max_remote_reads)(
+    "op.exists", o.enable_exists_from_aggregate)("op.having", o.enable_complete_group_having)(
+    "op.late_join", o.enable_late_dimension_join)("op.narrow_expr",
+                                                  o.enable_narrowing_expression_pushdown)(
+    "op.right_stream", o.stream_right_joins)("op.footer_remote",
+                                             o.parquet_footer_statistics_max_remote_reads)(
     "op.footer_local", o.parquet_footer_statistics_max_local_reads)(
     "op.dense_bytes", o.dense_count_join_max_bytes)("op.dense_fraction",
                                                     o.dense_count_join_memory_fraction)(
@@ -475,6 +483,12 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(sm.uring.n_max_concurrent_scans_explicit);
   CHECK(sm.uring.slices_per_pass == 8);
   CHECK(sm.uring.range_batch_slices == 4);
+  CHECK(sm.gds.num_threads == 8);
+  CHECK(sm.gds.task_size == 4 * MiB);
+  CHECK_FALSE(sm.gds.require);
+  CHECK(sm.gds.read_timeout == std::chrono::seconds{45});
+  CHECK(sm.gds.slow_read_ms_per_mib == 2.5);
+  CHECK(sm.gds.max_gb_per_s == 12.5);
 
   auto const& r = sm.rest;
   CHECK(r.n_max_concurrent_scans == 12);
@@ -603,6 +617,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK_FALSE(o.enable_dynamic_filter);
   CHECK_FALSE(o.enable_dynamic_filter_multi_partition);
   CHECK(o.enable_dynamic_zone_map_filter);
+  CHECK_FALSE(o.enable_dynamic_filter_row_group_pruning);
   CHECK(o.dynamic_filter_domain_coverage_threshold == 0.8);
   CHECK(o.dynamic_filter_inlist_max_l2_fraction == 0.25);
   CHECK(o.dynamic_filter_keep_threshold == 0.8);
@@ -618,6 +633,10 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK_FALSE(o.enable_partial_aggregate_below_join);
   CHECK(o.enable_subquery_key_carry);
   CHECK(o.enable_exists_from_aggregate);
+  CHECK_FALSE(o.enable_complete_group_having);
+  CHECK(o.enable_late_dimension_join);
+  CHECK_FALSE(o.enable_narrowing_expression_pushdown);
+  CHECK_FALSE(o.stream_right_joins);
   CHECK(o.parquet_footer_statistics_max_remote_reads == 64);
   CHECK(o.parquet_footer_statistics_max_local_reads == -1);
   CHECK(o.admission_bytes_per_gpu == 4 * GiB);

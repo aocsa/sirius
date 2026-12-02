@@ -29,12 +29,18 @@
 #include "utils/data_utils.hpp"
 #include "utils/utils.hpp"
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/scalar/scalar.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <cudf/unary.hpp>
 #include <cudf/utilities/bit.hpp>
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -224,6 +230,42 @@ TEST_CASE("Concatenate multiple data batches with different size", "[operator][m
   auto output_batch = gpu_merge_impl::concat(ro_batches, cudf::get_default_stream(), *mem_space);
   ro_batches.clear();
   validate_concat(input.batches, *output_batch);
+}
+
+TEST_CASE("Concatenate tables in groups", "[operator][merge_concat]")
+{
+  auto* mem_space = get_shared_mem_space();
+  REQUIRE(mem_space);
+
+  constexpr int num_batches           = 37;
+  constexpr size_t num_rows_per_batch = 100;
+  std::vector<int> num_input_rows(num_batches, num_rows_per_batch);
+  std::vector<cudf::data_type> column_types = {cudf::data_type{cudf::type_id::INT32},
+                                               cudf::data_type{cudf::type_id::STRING}};
+  auto input                                = create_batches_with_random_data(
+    num_batches, num_input_rows, column_types, {column_types.size(), std::nullopt}, *mem_space);
+  std::vector<read_only_data_batch> ro_batches;
+  std::vector<cudf::table_view> views;
+  for (auto& b : input.batches) {
+    ro_batches.push_back(b->to_read_only());
+    views.push_back(sirius::get_cudf_table_view(ro_batches.back()));
+  }
+
+  auto const stream      = cudf::get_default_stream();
+  auto const mr          = mem_space->get_default_allocator();
+  auto const first_chars = cudf::strings_column_view(views.front().column(1)).chars_size(stream);
+  REQUIRE(first_chars > 0);
+  // Limits far below the data: the strings pass the limit and count as small inputs, and a
+  // group holds a few inputs.
+  auto grouped = gpu_merge_impl::concat_tables(
+    views, stream, mr, first_chars, std::numeric_limits<std::int64_t>::max(), 4 * first_chars);
+  // The same limit with inputs that do not count as small: one cudf::concatenate.
+  auto plain = gpu_merge_impl::concat_tables(views, stream, mr, first_chars, 1, 4 * first_chars);
+  ro_batches.clear();
+  validate_concat(input.batches,
+                  *sirius::make_data_batch(std::move(grouped), *mem_space, stream, {}));
+  validate_concat(input.batches,
+                  *sirius::make_data_batch(std::move(plain), *mem_space, stream, {}));
 }
 
 TEST_CASE("Concatenate with invalid input", "[operator][merge_concat]")
@@ -426,6 +468,57 @@ void validate_ungrouped_aggregate(const std::vector<std::shared_ptr<data_batch>>
 }
 
 }  // namespace
+
+TEST_CASE("List merge retains elements from both partial batches", "[operator][list]")
+{
+  auto const grouped = GENERATE(false, true);
+  CAPTURE(grouped);
+  auto& space       = *get_shared_mem_space();
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = space.get_default_allocator();
+
+  auto make_partial = [&](int64_t value) {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    if (grouped) {
+      auto const key = cudf::numeric_scalar<int64_t>{7, true, stream, mr};
+      columns.push_back(cudf::make_column_from_scalar(key, 1, stream, mr));
+    }
+    auto const element = cudf::numeric_scalar<int64_t>{value, true, stream, mr};
+    auto child         = cudf::make_column_from_scalar(element, 1, stream, mr);
+    auto const list    = cudf::list_scalar{std::move(*child), true, stream, mr};
+    columns.push_back(cudf::make_column_from_scalar(list, 1, stream, mr));
+    return sirius::make_data_batch(
+      std::make_unique<cudf::table>(std::move(columns)), space, stream, {});
+  };
+
+  auto first  = make_partial(10);
+  auto second = make_partial(20);
+  std::vector<read_only_data_batch> partials;
+  partials.push_back(first->to_read_only());
+  partials.push_back(second->to_read_only());
+
+  auto output =
+    grouped ? gpu_merge_impl::merge_grouped_aggregate(
+                partials, 1, {cudf::aggregation::Kind::COLLECT_LIST}, 0, {}, stream, space)
+            : gpu_merge_impl::merge_ungrouped_aggregate(
+                partials, {cudf::aggregation::Kind::MERGE_LISTS}, {std::nullopt}, stream, space);
+
+  auto const result = sirius::get_cudf_table_view(*output);
+  REQUIRE(result.num_rows() == 1);
+  auto const list = cudf::lists_column_view{result.column(grouped ? 1 : 0)};
+  REQUIRE(list.null_count() == 0);
+  auto const child = list.child();
+  REQUIRE(child.size() == 2);
+  REQUIRE(child.null_count() == 0);
+  std::array<int64_t, 2> values;
+  REQUIRE(
+    cudaMemcpyAsync(
+      values.data(), child.data<int64_t>(), sizeof(values), cudaMemcpyDeviceToHost, stream.get()) ==
+    cudaSuccess);
+  stream.sync();
+  std::sort(values.begin(), values.end());
+  REQUIRE(values == std::array<int64_t, 2>{10, 20});
+}
 
 TEST_CASE("Ungrouped merge aggregate of min/max/count/sum", "[operator][merge_ungrouped_agg]")
 {
@@ -749,21 +842,10 @@ TEST_CASE("Grouped merge aggregate with invalid input", "[operator][merge_groupe
                                                      cudf::data_type{cudf::type_id::INT64}};
   std::vector<int> group_idx                      = {0};
   std::vector<cudf::aggregation::Kind> aggregates = {cudf::aggregation::Kind::MIN};
-  std::vector<int> aggregate_idx                  = {1};
 
-  // Invalid input: less than two input batches
-  auto input = create_batches_with_local_grouped_agg_result(num_batches,
-                                                            num_base_input_rows,
-                                                            column_types,
-                                                            group_idx,
-                                                            aggregates,
-                                                            aggregate_idx,
-                                                            *mem_space);
+  // Invalid input: no input batch
   {
     std::vector<read_only_data_batch> ro;
-    for (auto& b : input.batches) {
-      ro.push_back(b->to_read_only());
-    }
     REQUIRE_THROWS_AS(
       gpu_merge_impl::merge_grouped_aggregate(
         ro, group_idx.size(), aggregates, 0, {}, cudf::get_default_stream(), *mem_space),

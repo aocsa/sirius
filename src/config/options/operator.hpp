@@ -137,10 +137,12 @@ struct operator_options : block_base<operator_options> {
       .mark_production()
       .describe("target output size of each cross product task")
       .build();
+  /// 0 = all the sorted input; one scan batch for a sort whose rows are exchanged between ranks.
   config_option<ubytes> sort_sample_bytes =
     option<ubytes>("sort_sample_bytes")
+      .fallback(ubytes(defaults().sort_sample_bytes))
       .mark_production()
-      .describe("bytes sampled to compute sort partition boundaries")
+      .describe("bytes of sorted input seen before choosing sort range boundaries")
       .build();
   /// 0 turns BUILD_PROBE off, MARK joins included.
   config_option<ubytes> max_build_hash_table_bytes =
@@ -182,6 +184,11 @@ struct operator_options : block_base<operator_options> {
     option<bool>("enable_dynamic_zone_map_filter")
       .fallback(defaults().enable_dynamic_zone_map_filter)
       .describe("build-key min/max runtime filters")
+      .build();
+  config_option<bool> enable_dynamic_filter_row_group_pruning =
+    option<bool>("enable_dynamic_filter_row_group_pruning")
+      .fallback(defaults().enable_dynamic_filter_row_group_pruning)
+      .describe("skip Parquet row groups outside a runtime filter's key range")
       .build();
   /// Above 1 turns the coverage gate off.
   config_option<double> dynamic_filter_domain_coverage_threshold =
@@ -279,6 +286,26 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_exists_from_aggregate)
       .describe("drop a correlated EXISTS covered by an aggregate subquery")
       .build();
+  config_option<bool> enable_complete_group_having =
+    option<bool>("enable_complete_group_having")
+      .fallback(defaults().enable_complete_group_having)
+      .describe("apply a HAVING before the exchange to groups the Parquet footers prove whole")
+      .build();
+  config_option<bool> enable_late_dimension_join =
+    option<bool>("enable_late_dimension_join")
+      .fallback(defaults().enable_late_dimension_join)
+      .describe("join a small lookup table after the aggregation")
+      .build();
+  config_option<bool> enable_narrowing_expression_pushdown =
+    option<bool>("enable_narrowing_expression_pushdown")
+      .fallback(defaults().enable_narrowing_expression_pushdown)
+      .describe("compute a narrowing expression below the inner join")
+      .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits in memory")
+      .build();
   /// Uncached footers the footer-statistics pass reads for one scan: -1 no limit, 0 cached only.
   config_option<std::int64_t> parquet_footer_statistics_max_remote_reads =
     option<std::int64_t>("parquet_footer_statistics_max_remote_reads")
@@ -298,7 +325,7 @@ struct operator_options : block_base<operator_options> {
   config_option<ubytes> admission_bytes_per_gpu =
     option<ubytes>("admission_bytes_per_gpu")
       .fallback(ubytes(defaults().admission_bytes_per_gpu))
-      .describe("target projected scan-output bytes per GPU at admission")
+      .describe("target projected scan bytes per GPU at admission")
       .build();
   config_option<ubytes> avg_variable_column_bytes =
     option<ubytes>("avg_variable_column_bytes")
@@ -356,6 +383,7 @@ struct operator_options : block_base<operator_options> {
       enable_dynamic_filter,
       enable_dynamic_filter_multi_partition,
       enable_dynamic_zone_map_filter,
+      enable_dynamic_filter_row_group_pruning,
       dynamic_filter_domain_coverage_threshold,
       dynamic_filter_inlist_max_l2_fraction,
       dynamic_filter_keep_threshold,
@@ -374,6 +402,10 @@ struct operator_options : block_base<operator_options> {
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,
       enable_exists_from_aggregate,
+      enable_complete_group_having,
+      enable_late_dimension_join,
+      enable_narrowing_expression_pushdown,
+      stream_right_joins,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,
