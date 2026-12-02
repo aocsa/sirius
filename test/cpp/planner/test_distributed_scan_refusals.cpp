@@ -246,6 +246,16 @@ TEST_CASE("assign_files_to_rank takes this rank's share of a table's files",
     CHECK(info.resolved_file_ranges.empty());
   }
 
+  SECTION("a host-planned rank reads every file it is given")
+  {
+    as_rank(1, 2);
+    params.exchange_host_planned = true;
+    sirius::op::scan::parquet_ingestible_table_info info;
+    assign_files_to_rank(info, {"s3://b/0", "s3://b/1", "s3://b/2"}, params);
+    CHECK(info.resolved_file_paths == std::vector<std::string>{"s3://b/0", "s3://b/1", "s3://b/2"});
+    CHECK(info.resolved_file_ranges.empty());
+  }
+
   SECTION("a remote table needs a file per rank")
   {
     as_rank(0, 3);

@@ -556,7 +556,7 @@ void assign_files_to_rank(op::scan::parquet_ingestible_table_info& info,
                           std::vector<std::string> files,
                           operator_params const& op_params)
 {
-  if (!op_params.distributed()) {
+  if (!op_params.plans_exchanges()) {
     info.resolved_file_paths = std::move(files);
     return;
   }

@@ -1,0 +1,1485 @@
+{
+  "arrow_flight_sql_version": 1,
+  "backend_num": 6,
+  "coord": {
+    "hostname": "127.0.0.1",
+    "port": 9020
+  },
+  "desc_tbl": {
+    "is_cached": false,
+    "slotDescriptors": [
+      {
+        "byteOffset": -1,
+        "colName": "RainToday",
+        "columnPos": -1,
+        "id": 1,
+        "isMaterialized": true,
+        "isNullable": true,
+        "isOutputColumn": true,
+        "nullIndicatorBit": 1,
+        "nullIndicatorByte": -1,
+        "parent": 0,
+        "slotIdx": -1,
+        "slotType": {
+          "types": [
+            {
+              "scalar_type": {
+                "len": 1048576,
+                "type": "VARCHAR"
+              },
+              "type": "SCALAR"
+            }
+          ]
+        }
+      },
+      {
+        "byteOffset": -1,
+        "colName": "RainToday",
+        "columnPos": -1,
+        "id": 0,
+        "isMaterialized": true,
+        "isNullable": true,
+        "isOutputColumn": false,
+        "nullIndicatorBit": 1,
+        "nullIndicatorByte": -1,
+        "parent": 1,
+        "slotIdx": -1,
+        "slotType": {
+          "types": [
+            {
+              "scalar_type": {
+                "len": 1048576,
+                "type": "VARCHAR"
+              },
+              "type": "SCALAR"
+            }
+          ]
+        }
+      },
+      {
+        "byteOffset": -1,
+        "colName": "",
+        "columnPos": -1,
+        "id": 1,
+        "isMaterialized": true,
+        "isNullable": true,
+        "isOutputColumn": false,
+        "nullIndicatorBit": 1,
+        "nullIndicatorByte": -1,
+        "parent": 2,
+        "slotIdx": -1,
+        "slotType": {
+          "types": [
+            {
+              "scalar_type": {
+                "len": 1048576,
+                "type": "VARCHAR"
+              },
+              "type": "SCALAR"
+            }
+          ]
+        }
+      },
+      {
+        "byteOffset": -1,
+        "colName": "",
+        "columnPos": -1,
+        "id": 10,
+        "isMaterialized": true,
+        "isNullable": false,
+        "isOutputColumn": false,
+        "nullIndicatorBit": -1,
+        "nullIndicatorByte": -1,
+        "parent": 2,
+        "slotIdx": -1,
+        "slotType": {
+          "types": [
+            {
+              "scalar_type": {
+                "type": "BIGINT"
+              },
+              "type": "SCALAR"
+            }
+          ]
+        }
+      },
+      {
+        "byteOffset": -1,
+        "colName": "",
+        "columnPos": -1,
+        "id": 1,
+        "isMaterialized": true,
+        "isNullable": true,
+        "isOutputColumn": false,
+        "nullIndicatorBit": 1,
+        "nullIndicatorByte": -1,
+        "parent": 3,
+        "slotIdx": -1,
+        "slotType": {
+          "types": [
+            {
+              "scalar_type": {
+                "len": 1048576,
+                "type": "VARCHAR"
+              },
+              "type": "SCALAR"
+            }
+          ]
+        }
+      },
+      {
+        "byteOffset": -1,
+        "colName": "",
+        "columnPos": -1,
+        "id": 10,
+        "isMaterialized": true,
+        "isNullable": false,
+        "isOutputColumn": false,
+        "nullIndicatorBit": -1,
+        "nullIndicatorByte": -1,
+        "parent": 3,
+        "slotIdx": -1,
+        "slotType": {
+          "types": [
+            {
+              "scalar_type": {
+                "type": "BIGINT"
+              },
+              "type": "SCALAR"
+            }
+          ]
+        }
+      }
+    ],
+    "tupleDescriptors": [
+      {
+        "byteSize": -1,
+        "id": 0,
+        "numNullBytes": -1,
+        "numNullSlots": -1
+      },
+      {
+        "byteSize": -1,
+        "id": 1,
+        "numNullBytes": -1,
+        "numNullSlots": -1
+      },
+      {
+        "byteSize": -1,
+        "id": 2,
+        "numNullBytes": -1,
+        "numNullSlots": -1
+      },
+      {
+        "byteSize": -1,
+        "id": 3,
+        "numNullBytes": -1,
+        "numNullSlots": -1
+      }
+    ]
+  },
+  "enable_resource_group": true,
+  "enable_shared_scan": false,
+  "exec_stats_node_ids": [
+    0,
+    1,
+    3
+  ],
+  "fragment": {
+    "output_sink": {
+      "stream_sink": {
+        "dest_dop": 64,
+        "dest_node_id": 2,
+        "is_merge": false,
+        "output_partition": {
+          "partition_exprs": [
+            {
+              "nodes": [
+                {
+                  "has_nullable_child": false,
+                  "is_index_only_filter": false,
+                  "is_monotonic": true,
+                  "is_nullable": true,
+                  "node_type": "SLOT_REF",
+                  "num_children": 0,
+                  "output_scale": -1,
+                  "slot_ref": {
+                    "slot_id": 1,
+                    "tuple_id": 2
+                  },
+                  "type": {
+                    "types": [
+                      {
+                        "scalar_type": {
+                          "len": 1048576,
+                          "type": "VARCHAR"
+                        },
+                        "type": "SCALAR"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ],
+          "type": "HASH_PARTITIONED"
+        }
+      },
+      "type": "DATA_STREAM_SINK"
+    },
+    "partition": {
+      "partition_exprs": [],
+      "type": "RANDOM"
+    },
+    "plan": {
+      "nodes": [
+        {
+          "agg_node": {
+            "agg_func_set_version": 3,
+            "aggregate_functions": [
+              {
+                "nodes": [
+                  {
+                    "agg_expr": {
+                      "is_merge_agg": false
+                    },
+                    "fn": {
+                      "aggregate_fn": {
+                        "intermediate_type": {
+                          "types": [
+                            {
+                              "scalar_type": {
+                                "type": "BIGINT"
+                              },
+                              "type": "SCALAR"
+                            }
+                          ]
+                        },
+                        "is_analytic_only_fn": false,
+                        "is_distinct": false,
+                        "symbol": ""
+                      },
+                      "arg_types": [],
+                      "binary_type": "BUILTIN",
+                      "could_apply_dict_optimize": false,
+                      "fid": 0,
+                      "has_var_args": false,
+                      "id": 0,
+                      "ignore_nulls": false,
+                      "isolated": true,
+                      "name": {
+                        "function_name": "count"
+                      },
+                      "ret_type": {
+                        "types": [
+                          {
+                            "scalar_type": {
+                              "type": "BIGINT"
+                            },
+                            "type": "SCALAR"
+                          }
+                        ]
+                      }
+                    },
+                    "has_nullable_child": false,
+                    "is_index_only_filter": false,
+                    "is_monotonic": false,
+                    "is_nullable": false,
+                    "node_type": "AGG_EXPR",
+                    "num_children": 0,
+                    "output_scale": -1,
+                    "type": {
+                      "types": [
+                        {
+                          "scalar_type": {
+                            "type": "BIGINT"
+                          },
+                          "type": "SCALAR"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ],
+            "enable_pipeline_share_limit": true,
+            "grouping_exprs": [
+              {
+                "nodes": [
+                  {
+                    "has_nullable_child": false,
+                    "is_index_only_filter": false,
+                    "is_monotonic": true,
+                    "is_nullable": true,
+                    "node_type": "SLOT_REF",
+                    "num_children": 0,
+                    "output_scale": -1,
+                    "slot_ref": {
+                      "slot_id": 1,
+                      "tuple_id": 0
+                    },
+                    "type": {
+                      "types": [
+                        {
+                          "scalar_type": {
+                            "len": 1048576,
+                            "type": "VARCHAR"
+                          },
+                          "type": "SCALAR"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ],
+            "has_outer_join_child": false,
+            "intermediate_aggr_exprs": [
+              {
+                "nodes": [
+                  {
+                    "has_nullable_child": false,
+                    "is_index_only_filter": false,
+                    "is_monotonic": true,
+                    "is_nullable": false,
+                    "node_type": "SLOT_REF",
+                    "num_children": 0,
+                    "output_scale": -1,
+                    "slot_ref": {
+                      "slot_id": 10,
+                      "tuple_id": 2
+                    },
+                    "type": {
+                      "types": [
+                        {
+                          "scalar_type": {
+                            "type": "BIGINT"
+                          },
+                          "type": "SCALAR"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ],
+            "intermediate_tuple_id": 2,
+            "interpolate_passthrough": true,
+            "need_finalize": false,
+            "output_tuple_id": 2,
+            "sql_aggregate_functions": "count(*)",
+            "sql_grouping_keys": "1: RainToday",
+            "streaming_preaggregation_mode": "AUTO",
+            "use_per_bucket_optimize": false,
+            "use_sort_agg": false,
+            "use_streaming_preaggregation": true
+          },
+          "compact_data": false,
+          "limit": -1,
+          "local_rf_waiting_set": [],
+          "need_create_tuple_columns": false,
+          "node_id": 1,
+          "node_type": "AGGREGATION_NODE",
+          "nullable_tuples": [
+            false
+          ],
+          "num_children": 1,
+          "row_tuples": [
+            2
+          ]
+        },
+        {
+          "compact_data": false,
+          "file_scan_node": {
+            "enable_pipeline_load": true,
+            "tuple_id": 0
+          },
+          "limit": -1,
+          "local_rf_waiting_set": [],
+          "need_create_tuple_columns": false,
+          "node_id": 0,
+          "node_type": "FILE_SCAN_NODE",
+          "nullable_tuples": [
+            false
+          ],
+          "num_children": 0,
+          "row_tuples": [
+            0
+          ]
+        }
+      ]
+    }
+  },
+  "func_version": 8,
+  "group_execution_scan_dop": 64,
+  "is_pipeline": true,
+  "is_stream_pipeline": false,
+  "params": {
+    "destinations": [
+      {
+        "brpc_server": {
+          "hostname": "127.0.0.1",
+          "port": 8260
+        },
+        "deprecated_server": {
+          "hostname": "127.0.0.1",
+          "port": 9260
+        },
+        "fragment_instance_id": {
+          "hi": 117713481718329889,
+          "lo": -8655737106227397269
+        }
+      },
+      {
+        "brpc_server": {
+          "hostname": "127.0.0.1",
+          "port": 8160
+        },
+        "deprecated_server": {
+          "hostname": "127.0.0.1",
+          "port": 9160
+        },
+        "fragment_instance_id": {
+          "hi": 117713481718329889,
+          "lo": -8655737106227397268
+        }
+      }
+    ],
+    "enable_exchange_pass_through": true,
+    "enable_exchange_perf": false,
+    "fragment_instance_id": {
+      "hi": 117713481718329889,
+      "lo": -8655737106227397264
+    },
+    "instances_number": 2,
+    "node_to_per_driver_seq_scan_ranges": [],
+    "num_senders": 4,
+    "per_exch_num_senders": [],
+    "per_node_scan_ranges": [
+      [
+        0,
+        [
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531595950,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-3.parquet",
+                    "size": 51446161,
+                    "splittable": true,
+                    "start_offset": 480149789,
+                    "strip_outer_array": false
+                  },
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531596597,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-2.parquet",
+                    "size": 17146636,
+                    "splittable": true,
+                    "start_offset": 514449961,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531596597,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-2.parquet",
+                    "size": 68592827,
+                    "splittable": true,
+                    "start_offset": 137185654,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531595950,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-3.parquet",
+                    "size": 68592827,
+                    "splittable": true,
+                    "start_offset": 137185654,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531593318,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-1.parquet",
+                    "size": 68592827,
+                    "splittable": true,
+                    "start_offset": 205778481,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531593318,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-1.parquet",
+                    "size": 68592827,
+                    "splittable": true,
+                    "start_offset": 0,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531596597,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-2.parquet",
+                    "size": 68592827,
+                    "splittable": true,
+                    "start_offset": 411556962,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531591742,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-0.parquet",
+                    "size": 68592827,
+                    "splittable": true,
+                    "start_offset": 137185654,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "scan_range": {
+              "broker_scan_range": {
+                "broker_addresses": [
+                  {
+                    "hostname": "",
+                    "port": 0
+                  }
+                ],
+                "params": {
+                  "column_separator": 9,
+                  "dest_sid_to_src_sid_without_trans": [
+                    [
+                      1,
+                      0
+                    ]
+                  ],
+                  "dest_tuple_id": 0,
+                  "enclose": 0,
+                  "escape": 0,
+                  "expr_of_dest_slot": [
+                    [
+                      1,
+                      {
+                        "nodes": [
+                          {
+                            "has_nullable_child": false,
+                            "is_index_only_filter": false,
+                            "is_monotonic": true,
+                            "is_nullable": true,
+                            "node_type": "SLOT_REF",
+                            "num_children": 0,
+                            "output_scale": -1,
+                            "slot_ref": {
+                              "slot_id": 0,
+                              "tuple_id": 1
+                            },
+                            "type": {
+                              "types": [
+                                {
+                                  "scalar_type": {
+                                    "len": 1048576,
+                                    "type": "VARCHAR"
+                                  },
+                                  "type": "SCALAR"
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  ],
+                  "file_scan_type": "FILES_QUERY",
+                  "flexible_column_mapping": false,
+                  "hdfs_properties": {
+                    "disable_cache": true,
+                    "max_connection": 500,
+                    "object_store_path": "file:///tmp/aocsa-plans/big/part-*.parquet",
+                    "object_store_type": "UNIVERSAL_FS",
+                    "ssl_enable": true
+                  },
+                  "hdfs_read_buffer_size_kb": 8192,
+                  "json_file_size_limit": 4294967296,
+                  "properties": [
+                    [
+                      "format",
+                      "parquet"
+                    ],
+                    [
+                      "path",
+                      "file:///tmp/aocsa-plans/big/part-*.parquet"
+                    ]
+                  ],
+                  "row_delimiter": 10,
+                  "skip_header": 0,
+                  "src_slot_ids": [
+                    0,
+                    1,
+                    2,
+                    3,
+                    4,
+                    5,
+                    6,
+                    7,
+                    8
+                  ],
+                  "src_tuple_id": 1,
+                  "strict_mode": false,
+                  "trim_space": false,
+                  "use_broker": false
+                },
+                "ranges": [
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531593318,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-1.parquet",
+                    "size": 51443529,
+                    "splittable": true,
+                    "start_offset": 480149789,
+                    "strip_outer_array": false
+                  },
+                  {
+                    "columns_from_path": [],
+                    "file_size": 531596597,
+                    "file_type": "FILE_BROKER",
+                    "format_type": "FORMAT_PARQUET",
+                    "num_of_columns_from_file": 9,
+                    "path": "file:/tmp/aocsa-plans/big/part-2.parquet",
+                    "size": 17149298,
+                    "splittable": true,
+                    "start_offset": 497300663,
+                    "strip_outer_array": false
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      ]
+    ],
+    "query_id": {
+      "hi": 117713481718329889,
+      "lo": -8655737106227397271
+    },
+    "report_when_finish": false,
+    "send_query_statistics_with_every_batch": false,
+    "sender_id": 3,
+    "use_vectorized": true
+  },
+  "pipeline_dop": 64,
+  "pred_tree_params": {
+    "enable_or": true,
+    "enable_show_in_profile": false,
+    "max_pushdown_or_predicates": 32
+  },
+  "protocol_version": "V1",
+  "query_globals": {
+    "connector_scan_node_number": 1,
+    "last_query_id": "01a233c9-b718-735b-ba4c-d94a96c42314",
+    "now_string": "2026-12-01 22:46:27",
+    "time_zone": "GMT",
+    "timestamp_ms": 1796165187352,
+    "timestamp_us": 1796165187352494
+  },
+  "query_options": {
+    "allow_throw_exception": false,
+    "ann_params": [],
+    "batch_size": 4096,
+    "big_query_profile_threshold": 30000,
+    "big_query_profile_threshold_unit": "MILLISECOND",
+    "binary_encoding_format": "HEX",
+    "binary_encoding_level": "NESTED",
+    "catalog": "default_catalog",
+    "column_view_concat_bytes_limit": -1,
+    "column_view_concat_rows_limit": -1,
+    "connector_io_tasks_per_scan_operator": 16,
+    "connector_io_tasks_slow_io_latency_ms": 50,
+    "connector_max_split_size": 67108864,
+    "connector_scan_use_query_mem_ratio": 0.3,
+    "datacache_evict_probability": 100,
+    "datacache_priority": 0,
+    "datacache_ttl_seconds": 0,
+    "enable_cache_select": false,
+    "enable_cache_udaf": false,
+    "enable_collect_table_level_scan_stats": true,
+    "enable_connector_adaptive_io_tasks": true,
+    "enable_connector_sink_writer_scaling": true,
+    "enable_connector_split_io_tasks": true,
+    "enable_datacache_async_populate_mode": true,
+    "enable_datacache_io_adaptor": true,
+    "enable_dynamic_prune_scan_range": true,
+    "enable_file_metacache": true,
+    "enable_file_pagecache": true,
+    "enable_full_sort_use_german_string": true,
+    "enable_global_late_materialization": false,
+    "enable_hash_join_linear_chained_opt": true,
+    "enable_hash_join_range_direct_mapping_opt": true,
+    "enable_hash_join_serialize_fixed_size_string": true,
+    "enable_hyperscan_vec": true,
+    "enable_join_runtime_bitset_filter": true,
+    "enable_join_runtime_filter_pushdown": true,
+    "enable_parquet_reader_bloom_filter": true,
+    "enable_parquet_reader_page_index": true,
+    "enable_pipeline_event_scheduler": true,
+    "enable_pipeline_level_shuffle": true,
+    "enable_pipeline_query_statistic": true,
+    "enable_populate_datacache": true,
+    "enable_predicate_col_late_materialize": true,
+    "enable_profile": false,
+    "enable_query_debug_trace": false,
+    "enable_result_sink_accumulate": true,
+    "enable_scan_datacache": true,
+    "enable_spill": false,
+    "enable_tablet_internal_parallel": true,
+    "enable_wait_dependent_event": false,
+    "exchange_hash_function_version": 1,
+    "global_runtime_filter_build_max_size": 67108864,
+    "group_concat_max_len": 1024,
+    "http_request_host_allowlist_regexp": "",
+    "http_request_ip_allowlist": "",
+    "hudi_mor_force_jni_reader": false,
+    "interleaving_group_size": 10,
+    "io_tasks_per_scan_operator": 4,
+    "jit_level": 1,
+    "k_factor": 1.0,
+    "load_mem_limit": 0,
+    "load_transmission_compression_type": "NO_COMPRESSION",
+    "lower_upper_support_utf8": false,
+    "mem_limit": 2147483648,
+    "orc_use_column_names": false,
+    "overflow_mode": "OUTPUT_NULL",
+    "pipeline_dop": 0,
+    "pipeline_profile_level": "MERGE",
+    "pq_refine_factor": 1.0,
+    "query_delivery_timeout": 300,
+    "query_mem_limit": 0,
+    "query_timeout": 300,
+    "query_type": "SELECT",
+    "rpc_http_min_size": 2147482624,
+    "runtime_filter_early_return_selectivity": 0.05000000074505806,
+    "runtime_filter_rpc_http_min_size": 67108864,
+    "runtime_filter_scan_wait_time_ms": 20,
+    "runtime_filter_send_timeout_ms": 400,
+    "runtime_filter_wait_timeout_ms": 20,
+    "runtime_join_filter_pushdown_limit": 1024000,
+    "runtime_profile_report_interval": 10,
+    "scan_use_query_mem_ratio": 0.3,
+    "sql_dialect": "starrocks",
+    "tablet_internal_parallel_mode": "AUTO",
+    "transmission_compression_type": "AUTO",
+    "transmission_encode_level": 7,
+    "use_page_cache": true
+  },
+  "workgroup": {
+    "cpu_core_limit": 1,
+    "cpu_weight_percent": 100,
+    "exclusive_cpu_cores": 0,
+    "id": 2,
+    "mem_limit": 1.0,
+    "mem_pool": "default_mem_pool",
+    "name": "default_wg",
+    "version": 2,
+    "workgroup_type": "WG_NORMAL"
+  }
+}

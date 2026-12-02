@@ -281,8 +281,20 @@ struct operator_params {
   /// Distributed execution: whether the exchange host-stages its writes to peers.
   exchange::host_staging exchange_host_staging = exchange::host_staging::automatic;
 
+  /// Distributed execution: the host plans each rank's part of a query and names its exchanges
+  /// (a StarRocks compute node running the frontend's fragments), instead of every rank planning
+  /// the same SQL.
+  bool exchange_host_planned = false;
+
   /// More than one rank: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
+
+  /// Whether the planner splits each scan across the ranks and inserts the exchanges. Not for a
+  /// host-planned rank, whose scans are already its share and whose exchanges the host declares.
+  [[nodiscard]] bool plans_exchanges() const noexcept
+  {
+    return distributed() && !exchange_host_planned;
+  }
 
   /// Emit build-key min/max filters in addition to membership filters.
   bool enable_dynamic_zone_map_filter = false;

@@ -142,6 +142,15 @@ are resolved using the working directory at future preparation time; the same
 relative description can therefore refer to different files in different directories.
 Paths identify a single literal filename; glob characters are never expanded.
 
+Beyond the filtered file scan, a plan can hold String fields, a scan over a list of
+byte-range splits (sirius_plan_scan_parquet_splits()), one phase of a grouped aggregation
+(sirius_plan_aggregate()), and the edges of one stage of a distributed query: a
+sirius_worker_set names the workers a stage runs on, sirius_plan_exchange_sink() and
+sirius_plan_exchange_source() are the two ends of an exchange, which share a number,
+sirius_plan_output() returns rows to the caller, and sirius_plan_create_instance() makes the
+plan one worker of a stage runs. Each plan is checked on its own; where the workers run and
+whether the two ends of an exchange agree belong to future preparation.
+
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
 construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a

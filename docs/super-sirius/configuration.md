@@ -1152,6 +1152,7 @@ connected, none of these settings can change, on any connection.
 |----------|---------|-------------|
 | `sirius_exchange_peers` | `''` | `host:port` of every rank's exchange listener, comma-separated in rank order. Empty, or one entry, runs in one process. |
 | `sirius_exchange_rank` | 0 | This process's position in `sirius_exchange_peers`. |
+| `sirius_exchange_host_planned` | `false` | The host plans this rank's part of each query and declares its exchanges: scans read every file they are given and the planner inserts no exchange. Set it before the peers and the rank. |
 | `sirius_exchange_host_staging` | `auto` | `auto`, `always` or `never` send exchange writes to a peer through its pinned host mirror instead of NIXL; `auto` does so where the GPUs lack peer access. Set it before `sirius_exchange_rank`, which connects. |
 
 ### Pinned Tables

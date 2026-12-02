@@ -53,7 +53,11 @@ struct exchange_spec {
   std::vector<int> key_columns;
   /// hash: per-key cast before hashing, as PARTITION's; empty = hash as-is.
   std::vector<cudf::data_type> key_cast_types;
-  std::uint32_t hash_seed = default_hash_seed;
+  /// hash: key_cast_types are hash types every sender of the exchange shares (a DECIMAL key
+  /// hashes as FLOAT64, say), reached by a real conversion, rather than a prepared join key's
+  /// types, which only a compressed carrier may differ from.
+  bool normalize_key_casts = false;
+  std::uint32_t hash_seed  = default_hash_seed;
   /// hash: a row with a NULL in any key column goes to every rank, and so does one row of each
   /// sender's input, so a rank's share is empty only when every rank's is. A MARK join's build
   /// needs both: an unmatched probe row's mark is NULL when the build has a NULL key, or when the
@@ -65,6 +69,9 @@ struct exchange_spec {
   std::vector<cudf::null_order> null_precedence;
   /// gather: the receiving rank.
   exchange::rank_t target = 0;
+  /// hash, range, broadcast: the receiving ranks, part i of the split going to targets[i].
+  /// Empty: every rank.
+  std::vector<exchange::rank_t> targets;
 };
 
 /**
@@ -73,7 +80,7 @@ struct exchange_spec {
  *
  * Each batch is split by the spec and each slice sent to its rank; this rank's own slice is
  * handed over without a copy. When the pipeline finishes, every rank that may receive is told the
- * stream has ended: all ranks, or for a gather only the target.
+ * stream has ended: the spec's targets, else all ranks, or for a gather only the target.
  *
  * In a plan it is the child of its EXCHANGE_SOURCE, so it ends the pipeline of its producer
  * subtree, and that pipeline feeds the source's (dataless) port.
@@ -98,8 +105,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   [[nodiscard]] exchange_spec const& spec() const noexcept { return _spec; }
 
-  /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
-  /// order; rank i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
+  /// range: one boundary row fewer than receiving ranks, over key_columns only, ascending in the
+  /// spec's order; receiver i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
 
   /// Splits each batch into its ranks' slices, as routed_operator_data. Done here rather than in
@@ -125,7 +132,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   void on_finalize_operator() override;
 
  private:
-  /// The slices of @p batch, one per rank; empty for a rank that gets none of it.
+  /// The slices of @p batch, one per receiving rank in _targets order; empty for a rank that gets
+  /// none of it.
   std::vector<std::shared_ptr<cucascade::data_batch>> route(
     cucascade::read_only_data_batch const& batch,
     std::shared_ptr<cucascade::data_batch> const& handle,
@@ -134,6 +142,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   exchange_spec _spec;
+  /// The ranks that receive, in split order.
+  std::vector<exchange::rank_t> _targets;
   std::mutex _boundaries_mutex;
   std::shared_ptr<cudf::table const> _boundaries;
   mutable std::mutex _input_schema_mutex;

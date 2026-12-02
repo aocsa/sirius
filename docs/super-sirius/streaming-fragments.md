@@ -136,6 +136,8 @@ struct fragment_spec {
   std::map<stream_id_t, stream_input_spec> inputs;    // schema + expected senders per input
   std::vector<stream_id_t> outputs;                   // outputs[i] = partition i; empty = result
   std::optional<op::partition_spec> partitioning;     // illegal when outputs.size() < 2
+  std::optional<exchange_output> exchange_output;     // see "Exchange edges"
+  std::optional<exchange_edges> edges;                // see "Exchange edges"
 };
 ```
 
@@ -154,6 +156,8 @@ physical plan, and roots it in a `sirius_physical_streaming_sink` or
   changed or a prepared statement executes again. Any number of fragments can be built before any runs.
 - **A failed `build()` cannot be retried.** The session keeps partial registrations; create a new
   fragment.
+- **Byte ranges last for one build.** A plan source may register its scans' byte ranges in
+  `planner::scan_byte_ranges_state`. `build()` removes that state on every exit.
 - **Every declared input must be read by the plan.** An unread input throws; nothing would ever
   close it.
 - **`prepared` types must match the plan's output types**, because the collector decodes GPU
@@ -197,6 +201,96 @@ after a batch moves: if the input already ended, the first push is refused and t
 use-after-free): repositories, then `_result_plan` (a `RESULT_COLLECTOR` references it), then
 `_plan_root` and the engine (one owns the plan, whose operators the session points at), then
 `_session`, which is destroyed first.
+
+## Exchange edges
+
+**Files:** `src/exchange/fragment_edges.{hpp,cpp}`
+
+On a [host-planned rank](distributed-sirius.md#host-planned-ranks), a fragment's input or output
+can go through the exchange instead of a stream of this process. The spec carries the data, and
+`fragment_edges` lowers it to the exchange operators:
+
+```cpp
+struct exchange_input  { std::uint32_t exchange_id; std::size_t sender_count; };   // stream_input_spec::exchange
+struct exchange_output { std::uint32_t exchange_id; op::exchange_spec routing; };  // fragment_spec::exchange_output
+struct exchange_edges  {                                                           // fragment_spec::edges
+  std::shared_ptr<exchange::exchange_service> service;
+  std::uint64_t query;
+};
+```
+
+| Declared | Lowered to | By |
+|---|---|---|
+| An input with `exchange` | An unordered `EXCHANGE_SOURCE` with a sender count, in place of the `STREAMING_SOURCE` | `make_fragment_source()`, from `create_streaming_source_plan()` |
+| `exchange_output` | An `EXCHANGE_SINK` at the plan's root, in place of the `STREAMING_SINK` | `make_fragment_sink()`, from `build()` |
+
+- **Stream ids.** `query` is the host's number for the query, from 1 to 2^44 - 1: the same for
+  every fragment of the query on every rank. Exchange `n` is stream `make_stream_id(query, n)`,
+  so the two ends of an edge name the same stream.
+- **Spec errors.** An exchange input or output needs `edges`. An exchange output excludes
+  `outputs` and `partitioning`.
+- **An exchange input takes no push, close or relay.** Its source attaches to the stream in
+  `build()`: what the senders sent before is replayed into it, and what arrives later queues on
+  it. `run()` does not need it closed. It waits until `sender_count` ranks have ended the stream,
+  and holds the query window while it waits. The source has no port, so what queues on it stays
+  outside any repository and cannot spill (#2376).
+- **A failed `build()` loses the input.** The source detaches when its plan is destroyed, and the
+  exchange drops what arrives for a detached stream. Abort the query; do not build the fragment
+  again.
+- **Hash key casts.** A hash routing without `key_cast_types` gets the casts described above for
+  the streaming sink, and `normalize_key_casts`, so two exchanges that feed one join route an
+  `INTEGER` key and a `BIGINT` key alike.
+- **Engine.** A pipeline head that is an `EXCHANGE_SOURCE` without a child is scheduled when the
+  query starts, as a `STREAMING_SOURCE` is. A pipeline whose sink is an `EXCHANGE_SINK` without a
+  parent is query-terminal: the run ends once the sink has ended its stream to every target.
+  Neither occurs in a plan that `distribute_plan()` rewrote, where every `EXCHANGE_SINK` is the
+  child of its `EXCHANGE_SOURCE`.
+
+**The host ends the query.** A rank can run several fragments of one query, one after another.
+A fragment's window is therefore not tied to the query, and a fragment's end does not retire it:
+`exchange_service::forget()` would drop the rows that arrive for the query's next fragment on
+this rank.
+
+- `run()` of a fragment with an exchange output waits, up to a minute, until the exchange holds
+  none of the batches the query sent. Then the window closes.
+- A failed `run()` aborts the query on every rank (`exchange_service::abort()`). A fragment that
+  waits for this one then fails with the abort.
+- `exchange::end_query(service, query)` waits for sent batches the same way, then forgets the
+  query. The host calls it on each rank once the query's fragments there have returned, also
+  after an abort: `forget()` drops the abort too.
+
+## Instance plans
+
+**Files:** `src/plan/lower_instance_plan.{hpp,cpp}`
+
+An instance plan of the public plan API (`sirius_plan_create_instance()`,
+`sirius::Plan::create_instance()`) is one stage of a host-planned query as one worker runs it.
+`plan::lower_instance_plan(plan, bindings)` turns it into a `fragment_spec`:
+
+| Plan node | Lowered to |
+|---|---|
+| Exchange source | An input with `exchange`: stream id and exchange id are the node's id, the sender count is its sender set's size |
+| Exchange sink | `exchange_output`: a hash on its keys to the ranks of its target set, or a gather to the rank of its one target |
+| Output | A result fragment |
+| Split scan, partial or final aggregate | The body, as SQL text |
+
+`instance_bindings` supplies what a plan leaves open: the rank of each worker of a worker set,
+this rank's `exchange_service`, the host's query number, and a function that plans SQL text.
+
+- **The body is SQL text**, planned by the existing planner: `read_parquet([...])` for a split
+  scan, `count(*) ... GROUP BY` for a partial aggregate, `CAST(sum(state) AS BIGINT) ... GROUP
+  BY` for a final one. It shows that a built plan carries enough to run; it is a stand-in for a
+  lowering to operators.
+- **Splits are byte ranges.** They do not fit in SQL, so the spec's plan source registers them
+  in `planner::scan_byte_ranges_state` before it plans the body, and the scan claims them as it
+  does for a Substrait plan. `build()` removes that state on every exit, so neither claimed
+  ranges nor those of a failed build reach the next plan on the connection.
+- **Refused by name:** a filter, a single-file scan, a split path with a glob character (the
+  plan's path is literal, `read_parquet` would expand it), and two columns of a node that differ
+  only in case (SQL names are case-insensitive).
+- **Invalid input:** a plan that is not an instance, a target set without a rank for each of its
+  workers, and a sender set whose ranks put two workers on one rank: an exchange source counts
+  the ranks that ended its stream.
 
 ## Embedder API: `sirius::ffi::Context` plus `Fragment`
 
@@ -242,6 +336,10 @@ establish a concurrent streaming producer/consumer contract.
 |---|---|---|
 | `test/cpp/exec/test_stream_bind_catalog.cpp` | `[stream_bind_catalog]` | Catalog verbs |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
+| `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the ranks of one process: hash, gather, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
+| `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's SQL, edges and refusals; a lowered leaf stage sends the partial counts of its splits through its exchange |
+| `test/cpp/starrocks/test_weather_stages.cpp` | `[starrocks][weather_stages]` | The 7 fragment instances a StarRocks frontend sent for a `GROUP BY` on 4 compute nodes, translated to instance plans, lowered and run on 4 ranks of one process: the result equals DuckDB's. Skipped where the recorded query's files are absent |
+| the same file | `[weather_stages_nixl]` (hidden) | The same fragments, one rank per process and GPU over NIXL, each process running its own rank's fragments: `TEST='[weather_stages_nixl]' pixi run scripts/distributed_test_nixl.sh 4` |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 

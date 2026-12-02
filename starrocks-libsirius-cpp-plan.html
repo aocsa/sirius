@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>StarRocks Stages Plan</title>
+<link rel="stylesheet" href="htmlplan.css">
+<script src="htmlplan.js" defer></script>
+<body>
+
+<header>
+  <h1>StarRocks Fragments as libsirius Stages</h1>
+  <doc-changes new="33" changed="40"></doc-changes>
+  <details class="thread"><summary>Why · 2 requests</summary>
+    <doc-quote via="doc" from="starrocks-libsirius-cpp-plan.md">can the fragments a StarRocks frontend (FE) sends be built as libsirius plans with the C++ plan construction of #2663 and run as stages over the d-sirius exchange?</doc-quote>
+    <doc-quote via="prompt" from="the user">Do the steps of the C++ plan in order, one local commit per step, each verified by the test the plan names. … Do not push, open PRs or post anywhere.</doc-quote>
+  </details>
+</header>
+
+<main>
+<doc-plan>
+
+<!-- ═════ 1 ═════ -->
+<doc-claim>
+  <p>A host can build one stage of a query as a plan.</p>
+  <doc-mock frame="terminal" title="describe() of three instance plans" w="500"><template><b>Stage S1 on frag2[4]</b>
+ExchangeSink x1 hash(RainToday) -&gt; S2 [frag1#0..1]
+└─ Aggregate partial keys=[RainToday] measures=[count(*)]
+   └─ Scan weather [RainToday]  shards=explicit_splits
+<b>Stage S2 on frag1[2]</b>
+ExchangeSink x2 gather -&gt; S3 [frag0#0]
+└─ Aggregate final keys=[RainToday] measures=[count(*)]
+   └─ ExchangeSource x1 &lt;- S1 senders=[frag2#0..3]
+<b>Stage S3 on frag0[1]</b>
+Output "result"
+└─ ExchangeSource x2 &lt;- S2 senders=[frag1#0..1]</template></doc-mock>
+  <doc-ask id="upstream">
+    <p>Do you offer the plan nodes to the authors of #2500 and #2663?</p>
+    <label><input type="radio" name="upstream" value="local" checked> Not now. The three commits stay local.</label>
+    <label><input type="radio" name="upstream" value="offer"> Yes, as three commits <small>I push nothing before you tell me</small></label>
+  </doc-ask>
+
+  <doc-claim>
+    <p>A scan reads named columns from a list of byte ranges.</p>
+    <doc-schema id="split" lang="c" title="include/sirius-c/plan/plan.h · sirius_scan_split" src="include/sirius-c/plan/plan.h" lines="94-118" caption="The schema of the scan is also the projection."></doc-schema>
+  </doc-claim>
+
+  <doc-claim>
+    <p>A partial aggregate writes the state that a final aggregate reads.</p>
+    <doc-code src="src/c_api/plan.cpp" lines="405-426" hl="411-412">
+      <doc-pin line="411" title="Only a partial count reads no column">Each other measure adds an Int64 column.</doc-pin>
+      <doc-pin line="424" tone="ok" title="The output schema is the state">Keys first, then one Int64 for each measure.</doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>An exchange sends to a worker set by hash or by gather.</p>
+    <doc-schema id="exchange" lang="c" title="include/sirius-c/plan/plan.h · sirius_exchange" src="include/sirius-c/plan/plan.h" lines="238-271" caption="The two ends of an exchange share one number."></doc-schema>
+  </doc-claim>
+
+  <doc-claim>
+    <p>An instance plan is one stage for one worker.</p>
+    <doc-code src="src/c_api/plan.cpp" lines="549-567" hl="559-560">
+      <doc-pin line="559" title="A terminal is an exchange sink or an output"></doc-pin>
+      <doc-pin line="561" tone="warn" title="The caller gives the stage name">One plan holds one stage. It cannot find the name of the other stage.</doc-pin>
+    </doc-code>
+    <doc-ask id="labels">
+      <p>Where do the stage names in describe() come from?</p>
+      <label><input type="radio" name="labels" value="caller" checked> The caller gives them as text <small>the text is the same as the Rust view</small></label>
+      <label><input type="radio" name="labels" value="none"> A plan holds no stage names <small>describe() shows worker sets only</small></label>
+    </doc-ask>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The C++ wrapper builds the same stages with owned values.</p>
+    <doc-code src="test/cpp/plan/test_cpp_plan.cpp" lines="105-137" hl="123-125,134-136">
+      <doc-pin line="123" title="S1 for worker 2 of frag2"></doc-pin>
+      <doc-pin line="130" title="The source reads the schema of the partial aggregate"></doc-pin>
+    </doc-code>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 2 ═════ -->
+<doc-claim>
+  <p>The 7 recorded FE fragments become 7 instance plans.</p>
+  <doc-code title="describe_joined() · the output for the 7 fixtures" lang="text" wrap caption="The text is equal to the text that stage_plan.rs shows for the same fixtures.">
+<script type="text/plain">
+worker sets: frag2[4], frag1[2], frag0[1]
+bindings:    frag2 -> [?, ?, ?, ?]   frag1 -> [127.0.0.1:8260, 127.0.0.1:8160]   frag0 -> [127.0.0.1:8160]
+
+Stage S1 on frag2[4]
+ExchangeSink x2 hash(RainToday) -> S2 [frag1#0..1]
+└─ Aggregate partial keys=[RainToday] measures=[count(*)]
+   └─ Scan FILES [RainToday]  shards=explicit_splits
+Stage S2 on frag1[2]
+ExchangeSink x4 gather -> S3 [frag0#0]
+└─ Aggregate final keys=[RainToday] measures=[count(*)]
+   └─ ExchangeSource x2 <- S1 senders=[frag2#0..3]
+Stage S3 on frag0[1]
+Output "result"
+└─ ExchangeSource x4 <- S2 senders=[frag1#0..1]
+</script>
+  </doc-code>
+
+  <doc-claim>
+    <p>A script decodes each thrift fragment to JSON.</p>
+    <doc-code src="test/cpp/starrocks/fixtures/weather-4cn/thrift_to_json.py" lines="118-135" hl="124-129">
+      <doc-pin line="125" title="The names come from the StarRocks IDL">The script uses no Python thrift package.</doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The reader refuses a plan node that it does not know.</p>
+    <doc-code src="test/cpp/starrocks/fe_fragment.cpp" lines="117-152" hl="123-125,149-151">
+      <doc-pin line="124" title="A limit or a predicate is an error too">The reader does not read them.</doc-pin>
+      <doc-pin line="150" tone="warn" title="An error, not a skip"></doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>A joined view names the stages and the worker sets.</p>
+    <doc-code src="test/cpp/starrocks/translate_fragment.cpp" lines="304-324" hl="320-321">
+      <doc-pin line="304" title="The root stage is frag0"></doc-pin>
+      <doc-pin line="320" tone="warn" title="One instance cannot know these names">They come from all 7 instances.</doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The translator builds one plan from one fragment.</p>
+    <doc-calls title="translate_fragment()" caption="Tap the terminal() row to open its code.">
+<script type="text/plain">
++ **translate_fragment**(fragment, view)             @ test/cpp/starrocks/translate_fragment.cpp:400
++   **scan**(fragment, node)                          @ test/cpp/starrocks/translate_fragment.cpp:118
++     PlanNode::scan_parquet_splits("FILES", …)       @ include/sirius/plan/plan.hpp:378
++   **exchange_source**(fragment, node, view)         @ test/cpp/starrocks/translate_fragment.cpp:184
++     PlanNode::exchange_source(id, schema, set, …)   @ include/sirius/plan/plan.hpp:511
++   **aggregate**(fragment, node, input)              @ test/cpp/starrocks/translate_fragment.cpp:135
++     node.aggregate(phase, keys, measures)           @ include/sirius/plan/plan.hpp:449
++   **terminal**(fragment, root, view)                @ test/cpp/starrocks/translate_fragment.cpp:206
++     node.exchange_sink(id, exchange, stage)         @ include/sirius/plan/plan.hpp:490
++   Plan::create_instance(stage, worker, terminal)    @ include/sirius/plan/plan.hpp:639
+</script>
+    </doc-calls>
+    <doc-claim at="test/cpp/starrocks/translate_fragment.cpp:206">
+      <p><b>translate_fragment.cpp:206</b> · terminal()</p>
+      <doc-code src="test/cpp/starrocks/translate_fragment.cpp" lines="206-235" hl="220-221">
+        <doc-pin line="220" title="One destination is a gather">The compute node uses the same rule in sink_mode.</doc-pin>
+      </doc-code>
+    </doc-claim>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 3 ═════ -->
+<doc-claim>
+  <p>A lowered instance plan runs as a streaming fragment.</p>
+  <doc-code title="lower_instance_plan() · the output for a leaf and a merge" lang="sql" wrap caption="The body is SQL text. The edges and the byte ranges are data in the fragment spec.">
+<script type="text/plain">
+-- S1: exchange output x3, hash on column 0, targets = the ranks of 'merges'
+-- byte ranges: /data/a.parquet [0,100) [100,108) · /data/b.parquet [50,60)
+SELECT "l_returnflag", count(*) AS "cnt" FROM (SELECT "l_returnflag" FROM read_parquet(['/data/a.parquet', '/data/b.parquet'])) GROUP BY "l_returnflag"
+
+-- S2: exchange input x3 with 4 senders; exchange output x5, gather to the rank of 'root'
+SELECT "l_returnflag", CAST(sum("cnt") AS BIGINT) AS "cnt" FROM (SELECT "l_returnflag", "cnt" FROM sirius_stream_source(3)) GROUP BY "l_returnflag"
+</script>
+  </doc-code>
+
+  <doc-claim>
+    <p>The body of a stage becomes SQL text.</p>
+    <doc-code src="src/plan/lower_instance_plan.cpp" lines="127-151" hl="142-145">
+      <doc-pin line="145" title="A final measure adds the states">The cast keeps the Int64 column of the plan.</doc-pin>
+    </doc-code>
+    <doc-ask id="body">
+      <p>What lowers the body of a stage after this track?</p>
+      <label><input type="radio" name="body" value="sql" checked> SQL text stays for now <small>it is a stand-in; no new work</small></label>
+      <label><input type="radio" name="body" value="operators"> A lowering to operators comes next <small>a new plan, larger than this track</small></label>
+    </doc-ask>
+  </doc-claim>
+
+  <doc-claim>
+    <p>The scan claims the splits as byte ranges.</p>
+    <doc-code src="src/plan/lower_instance_plan.cpp" lines="217-230" hl="221-226">
+      <doc-pin line="219" title="build() removes the state on each exit">A later plan on the connection cannot claim these ranges.</doc-pin>
+    </doc-code>
+    <doc-claim at="src/planner/sirius_physical_plan_generator.cpp:2068">
+      <p><b>sirius_physical_plan_generator.cpp:2068</b> · lower_parquet_scan()</p>
+      <doc-code src="src/planner/sirius_physical_plan_generator.cpp" lines="2058-2072" hl="2068-2071">
+        <doc-pin line="2068" tone="ok" title="Each Parquet scan reads the state">A SQL-planned scan honours the ranges. A new test shows this.</doc-pin>
+      </doc-code>
+    </doc-claim>
+  </doc-claim>
+
+  <doc-claim>
+    <p>An exchange sink becomes a hash or a gather to ranks.</p>
+    <doc-code src="src/plan/lower_instance_plan.cpp" lines="173-191" hl="175-176">
+      <doc-pin line="175" title="The bindings give a rank for each worker">The plan does not hold ranks.</doc-pin>
+    </doc-code>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ 4 ═════ -->
+<doc-claim>
+  <p>The 7 fragments run on 4 ranks and return the rows of DuckDB.</p>
+  <doc-mock frame="terminal" title="sirius_unittest" w="480"><template><span class="dim">&gt;</span> sirius_unittest "[weather_stages],[lower_plan]"
+Running: the 7 recorded weather fragments run as stages
+         on 4 ranks and return DuckDB's rows
+Running: a lowered leaf stage sends the partial counts
+         of its splits through its exchange
+Running: an instance plan lowers to SQL, exchange edges
+         and byte ranges
+<span class="g">All tests passed</span> (72 assertions in 3 test cases)
+<span class="dim">DuckDB, 4 files: No 62392331 · Yes 17607669</span></template></doc-mock>
+
+  <doc-claim>
+    <p>Each instance runs on the rank of its compute node.</p>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="55-69" hl="61-69">
+      <doc-pin line="56" tone="warn" title="The thrift does not hold the address of an instance">The table comes from the README of the fixtures.</doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>Receivers build first, and the fragments run in dependency order.</p>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="264-279" hl="268,271,274">
+      <doc-pin line="268" title="The gather, 2 merges, then 4 leaves"></doc-pin>
+      <doc-pin line="271" tone="warn" title="One fragment runs at a time">The exchange holds early rows in memory.</doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>Exchange 2 reaches only the two merge ranks.</p>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="233-252" hl="243-250">
+      <doc-pin line="243" title="A source on each rank without a merge">One end from one sender stops this source.</doc-pin>
+    </doc-code>
+  </doc-claim>
+
+  <doc-claim>
+    <p>Four processes over NIXL run the same fragments.</p>
+    <doc-code src="test/cpp/starrocks/test_weather_stages.cpp" lines="327-358" hl="340-350" caption="One process and one GPU for each rank: TEST='[weather_stages_nixl]' scripts/distributed_test_nixl.sh 4. All 4 ranks passed in 3 runs.">
+      <doc-pin line="329" title="Each process runs the fragments of its rank"></doc-pin>
+      <doc-pin line="340" title="A merge waits for the leaves of the other processes">The exchange holds the rows that came before the build.</doc-pin>
+      <doc-pin line="355" tone="ok" title="The gather rank compares the rows with DuckDB"></doc-pin>
+    </doc-code>
+  </doc-claim>
+</doc-claim>
+
+<!-- ═════ shared · not changing ═════ -->
+<doc-claim aux="shared">
+  <p>Shared: the exchange edges of a fragment, from the first track.</p>
+  <doc-schema id="edges" lang="cpp" title="src/exec/streaming_fragment.hpp · exchange edges" src="src/exec/streaming_fragment.hpp" lines="45-68" caption="Three engine commits give these edges. One small part comes from the StarRocks branch."></doc-schema>
+</doc-claim>
+
+<doc-claim aux="scope">
+  <p>Not changing: the Rust compute node, the FE, the standalone operators.</p>
+  <ul>
+    <li>Steps 1 to 10 are local commits on <code>integration/starrocks-cpp</code>.</li>
+    <li>No FE talks to a compute node. The fragments are recorded test data.</li>
+    <li>The lowering has no C ABI call, and the new plan nodes have no Rust wrapper.</li>
+    <li>The fragments of one query do not run at the same time.</li>
+    <li>Nothing is pushed or posted.</li>
+  </ul>
+</doc-claim>
+
+</doc-plan>
+</main>
+</body>
+</html>

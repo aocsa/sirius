@@ -2815,6 +2815,11 @@ static void SetExchangeHostStaging(ClientContext& context, SetScope scope, Value
     sirius::exchange::parse_host_staging(StringValue::Get(parameter));
 }
 
+static void SetExchangeHostPlanned(ClientContext& context, SetScope scope, Value& parameter)
+{
+  get_operator_params(context, scope)->exchange_host_planned = BooleanValue::Get(parameter);
+}
+
 static void SetExchangeRank(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto const rank = UBigIntValue::Get(parameter);
@@ -3871,6 +3876,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             LogicalType::UBIGINT,
                             Value::UBIGINT(0),
                             SetExchangeRank);
+  config.AddExtensionOption(
+    "sirius_exchange_host_planned",
+    "Distributed execution: the host plans this rank's part of each query and declares its "
+    "exchanges, so scans read every file they are given and the planner inserts no exchange",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(false),
+    SetExchangeHostPlanned);
   config.AddExtensionOption(
     "sirius_exchange_host_staging",
     "Distributed execution: auto, always or never send the exchange's writes to a peer through "
