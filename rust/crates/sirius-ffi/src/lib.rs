@@ -17,7 +17,7 @@ use sirius_sys as _;
 /// Low-level C++ bridge, including object-store configuration.
 pub mod bridge;
 pub use bridge::{
-    Context, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
+    Context, ExchangeMode, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
     drop_object_store_prefix, make_context, make_context_from_config,
     make_context_from_config_with_object_store, make_object_store_config,
     object_store_config_for_uri,
@@ -246,6 +246,24 @@ impl SiriusContext {
         let summary = self.inner.get_mut().pin_mut().unpin_table(&name)?;
         Ok(summary.to_string_lossy().into_owned())
     }
+
+    /// The host has finished with exchange query `query` on this worker, whether it succeeded or
+    /// was aborted: waits (up to a minute) for the batches this worker sent for it, then drops what
+    /// the exchange keeps for the query and whatever still arrives for it. Call it once every
+    /// fragment of the query on this worker has run; no fragment's own end does this.
+    pub fn end_exchange_query(&self, query: u64) -> Result<(), Exception> {
+        self.inner.borrow_mut().pin_mut().end_exchange_query(query)
+    }
+
+    /// Fail exchange query `query` on every worker with `reason`, so a fragment of it fails
+    /// instead of waiting for rows. A fragment whose `run` fails does this itself.
+    pub fn abort_exchange_query(&self, query: u64, reason: &str) -> Result<(), Exception> {
+        let_cxx_string!(reason = reason);
+        self.inner
+            .borrow_mut()
+            .pin_mut()
+            .abort_exchange_query(query, &reason)
+    }
 }
 
 /// Cancels the query running on the [`SiriusContext`] it came from, from any thread.
@@ -359,6 +377,52 @@ impl Fragment<'_> {
     /// `i`. Call once per key, in partition-expression order.
     pub fn declare_output_hash_key(&mut self, column_index: u32) -> Result<(), Exception> {
         self.inner.pin_mut().declare_output_hash_key(column_index)
+    }
+
+    /// The number of the query this fragment is part of, for its exchange edges: the same for
+    /// every fragment of the query on every worker, from 1 to 2^44 - 1. The context must come from
+    /// [`SiriusContext::with_exchange`].
+    pub fn set_exchange_query(&mut self, query: u64) -> Result<(), Exception> {
+        self.inner.pin_mut().set_exchange_query(query)
+    }
+
+    /// Read input stream `stream_id` (its columns declared with
+    /// [`declare_input_column`](Fragment::declare_input_column)) from exchange `exchange_id` of
+    /// the fragment's query, which `sender_count` workers send on. `run` waits for all of them.
+    pub fn declare_exchange_input(
+        &mut self,
+        stream_id: u64,
+        exchange_id: u32,
+        sender_count: u32,
+    ) -> Result<(), Exception> {
+        self.inner
+            .pin_mut()
+            .declare_exchange_input(stream_id, exchange_id, sender_count)
+    }
+
+    /// Send the fragment's output through exchange `exchange_id` of its query instead of to
+    /// output streams. `kHash` sends part `i` of a hash split on `key_columns` to
+    /// `target_workers[i]`, `kBroadcast` every row to every worker of `target_workers` (empty means
+    /// every worker, for both), and `kGather` every row to the one worker in `target_workers`.
+    pub fn declare_exchange_output(
+        &mut self,
+        exchange_id: u32,
+        mode: ExchangeMode,
+        key_columns: &[u32],
+        target_workers: &[u32],
+    ) -> Result<(), Exception> {
+        let to_cxx = |values: &[u32]| {
+            let mut out = cxx::CxxVector::<u32>::new();
+            for value in values {
+                out.pin_mut().push(*value);
+            }
+            out
+        };
+        let key_columns = to_cxx(key_columns);
+        let target_workers = to_cxx(target_workers);
+        self.inner
+            .pin_mut()
+            .declare_exchange_output(exchange_id, mode, &key_columns, &target_workers)
     }
 
     /// Plan `substrait_plan` against the declared streams.

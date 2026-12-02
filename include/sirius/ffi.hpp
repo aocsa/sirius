@@ -63,6 +63,9 @@ enum class Transport : std::uint8_t { kAuto, kHttp, kRdma };
 /// Where SigV4 authentication travels: in the URL query (works everywhere AWS does) or in the
 /// `Authorization` header (for gateways that prefer header auth).
 enum class SigningMode : std::uint8_t { kPresigned, kHeader };
+/// How a fragment's exchange output routes its rows to workers (see
+/// Fragment::declare_exchange_output()).
+enum class ExchangeMode : std::uint8_t { kHash, kGather, kBroadcast };
 
 /// Immutable object-store (S3 API) settings of a `Context`: the origin, region, static
 /// credentials, transport, signing form and trust anchor used by every remote read of an
@@ -235,6 +238,21 @@ class SIRIUS_FFI_EXPORT Context {
   /// Remove the pinned entry `name` and release its memory. Same threading
   /// contract as pin_table(). Returns a one-line summary; throws on failure.
   std::unique_ptr<std::string> unpin_table(const std::string& name);
+
+  /// The host has finished with exchange query `query` on this worker (see
+  /// Fragment::set_exchange_query()), whether it succeeded or was aborted: waits, up to a minute,
+  /// until the exchange holds none of the batches this worker sent for it, then drops what it keeps
+  /// for the query and whatever still arrives for it. Call it once every fragment of the query on
+  /// this worker has returned from run(); no fragment's own end does this, since a later fragment
+  /// of the query may still be to come. Does not wait for a run in progress, and does nothing on
+  /// a context without a connected exchange. Thread-safe.
+  void end_exchange_query(std::uint64_t query);
+
+  /// Fails exchange query `query` on every worker with `reason`: a fragment of it that is running,
+  /// or runs later, fails instead of waiting for rows. A fragment whose run() fails does this
+  /// itself; this is for a failure the host learns of elsewhere. Does not wait for a run in
+  /// progress, and does nothing on a context without a connected exchange. Thread-safe.
+  void abort_exchange_query(std::uint64_t query, const std::string& reason);
 
  private:
   struct Impl;
@@ -464,6 +482,35 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// fewer than two outputs are declared or the key column is out of range or of an
   /// unsupported type (integer, boolean, varchar, and decimal keys are supported).
   void declare_output_hash_key(std::uint32_t column_index);
+
+  /// The number of the query this fragment is part of, for its exchange edges: the same on every
+  /// worker, for every fragment of the query, from 1 to 2^44 - 1. Required by
+  /// declare_exchange_input() and declare_exchange_output(), and the Context must have been made
+  /// by make_context_with_exchange().
+  /// @throws after build().
+  void set_exchange_query(std::uint64_t query);
+
+  /// Input stream `stream_id` (its columns declared with declare_input_column()) arrives through
+  /// exchange `exchange_id` of the fragment's query, from `sender_count` workers, instead of by
+  /// relay_from() or push_received(). run() waits for every sender to end it. The fragment starts
+  /// to receive in build(): if build() then fails, the rows that arrive before another attempt
+  /// are lost, so abort the query instead of building again.
+  /// @throws after build().
+  void declare_exchange_input(std::uint64_t stream_id,
+                              std::uint32_t exchange_id,
+                              std::uint32_t sender_count);
+
+  /// The fragment's output goes to other workers through exchange `exchange_id` of its query,
+  /// instead of to output streams. kHash: by a hash of `key_columns`, part i of the split to
+  /// `target_workers[i]`. kBroadcast: every row to every worker of `target_workers`. For both, empty
+  /// `target_workers` means every worker. kGather: every row to the one worker in `target_workers`.
+  /// @throws after build(), on a second call, on a gather without exactly one target, or from
+  /// build() itself when output streams are declared too, on key columns that do not fit the
+  /// mode or the plan's output, or on targets that are not distinct workers.
+  void declare_exchange_output(std::uint32_t exchange_id,
+                               ExchangeMode mode,
+                               const std::vector<std::uint32_t>& key_columns,
+                               const std::vector<std::uint32_t>& target_workers);
 
   /// Lower and plan `substrait_plan` against the declared streams.
   /// Creates a view `sirius_stream_<id>` for each declared input stream. A failed build() rolls

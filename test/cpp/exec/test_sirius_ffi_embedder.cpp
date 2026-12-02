@@ -23,6 +23,7 @@
 // test_streaming_fragment.cpp and test_sirius_ffi_fragment.cpp.
 
 #include "sirius/ffi.hpp"
+#include "utils/free_port.hpp"
 #include "utils/parquet_fixture_utils.hpp"
 
 #include <cuda_runtime_api.h>
@@ -266,6 +267,53 @@ TEST_CASE("FFI make_context_with_exchange checks the worker, and a world of one 
   result->build(local_files_plan(path));
   result->run();
   REQUIRE(result_i64s(*result) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+}
+
+TEST_CASE("FFI fragments exchange rows through their exchange edges, and the host ends the query",
+          "[isolated_context][sirius_ffi]")
+{
+  sirius::test::scratch_dir scratch("ffi_embedder_exchange_edges");
+  auto const path = scratch.file("ids.parquet");
+  write_ids_parquet(path);
+  // A world of one: the worker's exchange hands its own batches over, so one process covers both
+  // ends of an edge.
+  auto ctx = sirius::ffi::make_context_with_exchange(
+    isolated_memory_config_path().string(),
+    "127.0.0.1:" + std::to_string(sirius::test::free_port()),
+    0);
+  auto const reads_exchange = [&](std::uint64_t query) {
+    auto fragment = sirius::ffi::make_fragment(*ctx);
+    fragment->set_exchange_query(query);
+    fragment->declare_input_column(0, "a", "BIGINT");
+    fragment->declare_exchange_input(0, /*exchange_id=*/1, /*sender_count=*/1);
+    fragment->build(stream_read_plan(0));
+    return fragment;
+  };
+
+  auto receiver = reads_exchange(1);
+  auto sender   = sirius::ffi::make_fragment(*ctx);
+  sender->set_exchange_query(1);
+  REQUIRE_THROWS_WITH(
+    sender->declare_exchange_output(1, sirius::ffi::ExchangeMode::kGather, {}, {0, 0}),
+    Catch::Matchers::ContainsSubstring("exactly one target worker"));
+  sender->declare_exchange_output(1, sirius::ffi::ExchangeMode::kGather, {}, {0});
+  REQUIRE_THROWS(sender->declare_exchange_output(2, sirius::ffi::ExchangeMode::kBroadcast, {}, {}));
+  sender->build(local_files_plan(path));
+  sender->run();
+  receiver->run();
+  REQUIRE(result_i64s(*receiver) == std::vector<std::int64_t>{1, 2, 3, 4, 5});
+  ctx->end_exchange_query(1);
+
+  // A query the host aborts: its fragment fails instead of waiting for a sender.
+  auto waiting = reads_exchange(2);
+  ctx->abort_exchange_query(2, "the host gave up");
+  REQUIRE_THROWS_WITH(waiting->run(), Catch::Matchers::ContainsSubstring("the host gave up"));
+  ctx->end_exchange_query(2);
+
+  auto unnumbered = sirius::ffi::make_fragment(*ctx);
+  unnumbered->declare_exchange_output(1, sirius::ffi::ExchangeMode::kGather, {}, {0});
+  REQUIRE_THROWS_WITH(unnumbered->build(local_files_plan(path)),
+                      Catch::Matchers::ContainsSubstring("exchange edges"));
 }
 
 TEST_CASE("FFI relay_from chain matches a single-fragment parquet scan",

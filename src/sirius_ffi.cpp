@@ -36,6 +36,9 @@
 #include "duckdb/optimizer/optimizer.hpp"                  // duckdb::Optimizer
 #include "duckdb/parser/statement/relation_statement.hpp"  // duckdb::RelationStatement
 #include "duckdb/planner/planner.hpp"                      // duckdb::Planner
+#include "exchange/distributed_session.hpp"                // sirius::exchange::distributed_session
+#include "exchange/exchange_service.hpp"                   // sirius::exchange::exchange_service
+#include "exchange/fragment_edges.hpp"                     // sirius::exchange::end_query
 #include "exec/arrow_result_stream.hpp"
 #include "exec/exchange_inbox.hpp"        // sirius::exec::exchange_inbox
 #include "exec/exchange_ring_ends.hpp"    // sirius::exec::ring_exchange
@@ -403,6 +406,14 @@ struct Context::Impl {
   std::shared_ptr<sirius::exec::ring_exchange> ring;
 
   std::shared_ptr<Interrupter::Gate> gate = std::make_shared<Interrupter::Gate>();
+
+  // The exchange this context is connected to, or null. Reads no connection state, so it needs
+  // no conn_mutex.
+  std::shared_ptr<sirius::exchange::exchange_service> connected_exchange() const
+  {
+    auto* session = context->distributed();
+    return session != nullptr ? session->service() : nullptr;
+  }
 
   Impl()                       = default;
   Impl(const Impl&)            = delete;
@@ -984,6 +995,18 @@ std::unique_ptr<Context> make_context_with_exchange(const std::string& config_pa
   return std::unique_ptr<Context>(new Context(std::move(impl)));
 }
 
+void Context::end_exchange_query(std::uint64_t query)
+{
+  if (auto const service = impl_->connected_exchange()) {
+    sirius::exchange::end_query(*service, query);
+  }
+}
+
+void Context::abort_exchange_query(std::uint64_t query, const std::string& reason)
+{
+  if (auto const service = impl_->connected_exchange()) { service->abort(query, reason); }
+}
+
 // ---------------------------------------------------------------------------
 // Fragment
 // ---------------------------------------------------------------------------
@@ -1001,12 +1024,15 @@ struct Fragment::Impl {
     std::vector<std::string> type_names;
     std::set<sirius::exec::sender_id_t> expected_senders;
     std::optional<std::uint64_t> estimated_rows;
+    std::optional<sirius::exec::exchange_input> exchange;
   };
 
   std::map<sirius::exec::stream_id_t, declared_input> inputs;
   std::vector<sirius::exec::stream_id_t> outputs;
   bool broadcast_outputs{false};
   std::vector<int> hash_key_columns;
+  std::optional<sirius::exec::exchange_output> exchange_output;
+  std::optional<std::uint64_t> exchange_query;
 
   // One streaming_fragment for both terminals. Empty outputs is a RESULT_COLLECTOR.
   std::unique_ptr<sirius::exec::streaming_fragment> fragment;
@@ -1048,6 +1074,7 @@ struct Fragment::Impl {
       spec.expected_senders = declared.expected_senders;
       if (spec.expected_senders.empty()) { spec.expected_senders.insert(0); }
       spec.estimated_rows = declared.estimated_rows;
+      spec.exchange       = declared.exchange;
       resolved.emplace(id, std::move(spec));
     }
     return resolved;
@@ -1137,6 +1164,54 @@ void Fragment::declare_output_hash_key(std::uint32_t column_index)
   impl_->hash_key_columns.push_back(static_cast<int>(column_index));
 }
 
+void Fragment::set_exchange_query(std::uint64_t query)
+{
+  impl_->require_not_built("set_exchange_query");
+  impl_->exchange_query = query;
+}
+
+void Fragment::declare_exchange_input(std::uint64_t stream_id,
+                                      std::uint32_t exchange_id,
+                                      std::uint32_t sender_count)
+{
+  impl_->require_not_built("declare_exchange_input");
+  impl_->inputs[stream_id].exchange = sirius::exec::exchange_input{exchange_id, sender_count};
+}
+
+void Fragment::declare_exchange_output(std::uint32_t exchange_id,
+                                       ExchangeMode mode,
+                                       const std::vector<std::uint32_t>& key_columns,
+                                       const std::vector<std::uint32_t>& target_workers)
+{
+  impl_->require_not_built("declare_exchange_output");
+  if (impl_->exchange_output) {
+    throw sirius::invalid_input_exception("Fragment: a fragment has one exchange output");
+  }
+  sirius::op::exchange_spec routing;
+  routing.key_columns.assign(key_columns.begin(), key_columns.end());
+  switch (mode) {
+    case ExchangeMode::kHash:
+      routing.routing = sirius::op::exchange_spec::mode::hash;
+      routing.targets = target_workers;
+      break;
+    case ExchangeMode::kBroadcast:
+      routing.routing = sirius::op::exchange_spec::mode::broadcast;
+      routing.targets = target_workers;
+      break;
+    case ExchangeMode::kGather:
+      if (target_workers.size() != 1) {
+        throw sirius::invalid_input_exception(
+          "Fragment: a gather exchange output names exactly one target worker, not " +
+          std::to_string(target_workers.size()));
+      }
+      routing.routing = sirius::op::exchange_spec::mode::gather;
+      routing.target  = target_workers.front();
+      break;
+    default: throw sirius::invalid_input_exception("Fragment: unknown exchange output mode");
+  }
+  impl_->exchange_output = sirius::exec::exchange_output{exchange_id, std::move(routing)};
+}
+
 void Fragment::build(const std::string& substrait_plan)
 {
   impl_->require_not_built("build");
@@ -1153,8 +1228,15 @@ void Fragment::build(const std::string& substrait_plan)
     captured = impl_->ctx.object_store.capture();
     run_capture_pause_hook();
     sirius::exec::fragment_spec spec;
-    spec.inputs      = impl_->resolve_inputs();
-    spec.outputs     = impl_->outputs;
+    spec.inputs          = impl_->resolve_inputs();
+    spec.outputs         = impl_->outputs;
+    spec.exchange_output = impl_->exchange_output;
+    if (impl_->exchange_query) {
+      spec.edges =
+        sirius::exec::exchange_edges{impl_->ctx.context->get_exchange_service(
+                                       *duckdb::query_operator_options(*impl_->ctx.conn->context)),
+                                     *impl_->exchange_query};
+    }
     spec.plan_source = [this, &substrait_plan, captured](duckdb::ClientContext&) {
       impl_->create_stream_views();
       return lower_substrait(*impl_->ctx.conn, substrait_plan, *captured);

@@ -23,6 +23,15 @@ mod ffi {
         kPresigned,
         kHeader,
     }
+    /// How a fragment's exchange output routes rows to workers (mirrors
+    /// `sirius::ffi::ExchangeMode`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ExchangeMode {
+        kHash,
+        kGather,
+        kBroadcast,
+    }
 
     /// Named fields for building an [`ObjectStoreConfig`] snapshot; see the C++ struct for
     /// the meaning of each field. `Debug` redacts all seven text values; transport and
@@ -48,6 +57,7 @@ mod ffi {
         // declarations above against them instead of emitting a second definition.
         type Transport;
         type SigningMode;
+        type ExchangeMode;
 
         /// RAII handle to an initialized Sirius engine context.
         type Context;
@@ -228,6 +238,29 @@ mod ffi {
         /// once per key column, in key order.
         fn declare_output_hash_key(self: Pin<&mut Fragment>, column_index: u32) -> Result<()>;
 
+        /// The number of the query this fragment is part of, for its exchange
+        /// edges: the same for every fragment of the query on every worker.
+        fn set_exchange_query(self: Pin<&mut Fragment>, query: u64) -> Result<()>;
+
+        /// Read input stream `stream_id` from exchange `exchange_id` of the
+        /// fragment's query, which `sender_count` workers send on.
+        fn declare_exchange_input(
+            self: Pin<&mut Fragment>,
+            stream_id: u64,
+            exchange_id: u32,
+            sender_count: u32,
+        ) -> Result<()>;
+
+        /// Send the fragment's output through exchange `exchange_id` of its
+        /// query, routed by `mode` to `target_workers`.
+        fn declare_exchange_output(
+            self: Pin<&mut Fragment>,
+            exchange_id: u32,
+            mode: ExchangeMode,
+            key_columns: &CxxVector<u32>,
+            target_workers: &CxxVector<u32>,
+        ) -> Result<()>;
+
         /// Plan `substrait_plan` against the declared streams.
         fn build(self: Pin<&mut Fragment>, substrait_plan: &CxxString) -> Result<()>;
 
@@ -347,6 +380,18 @@ mod ffi {
         /// Remove the pinned entry `name` and release its memory. Same
         /// threading contract as `pin_table`. Returns a one-line summary.
         fn unpin_table(self: Pin<&mut Context>, name: &CxxString) -> Result<UniquePtr<CxxString>>;
+
+        /// The host has finished with exchange query `query` on this worker:
+        /// waits for its sends to drain, then drops what the exchange keeps
+        /// and what still arrives for it.
+        fn end_exchange_query(self: Pin<&mut Context>, query: u64) -> Result<()>;
+
+        /// Fail exchange query `query` on every worker with `reason`.
+        fn abort_exchange_query(
+            self: Pin<&mut Context>,
+            query: u64,
+            reason: &CxxString,
+        ) -> Result<()>;
         /// Immutable object-store (S3 API) settings of a [`Context`]; built once from
         /// [`ObjectStoreConfigArgs`] and shared by pointer. Field semantics are documented on
         /// the C++ struct.
@@ -420,9 +465,9 @@ impl std::fmt::Debug for ffi::ObjectStoreConfigArgs {
 }
 
 pub use ffi::{
-    Context, ExchangeInbox, Fragment, Interrupter, ObjectStoreConfig, ObjectStoreConfigArgs,
-    OutputDrain, RingExchange, SigningMode, Transport, drop_object_store_prefix, make_context,
-    make_context_from_config, make_context_from_config_with_object_store,
-    make_context_with_exchange, make_context_with_ring,
+    Context, ExchangeInbox, ExchangeMode, Fragment, Interrupter, ObjectStoreConfig,
+    ObjectStoreConfigArgs, OutputDrain, RingExchange, SigningMode, Transport,
+    drop_object_store_prefix, make_context, make_context_from_config,
+    make_context_from_config_with_object_store, make_context_with_exchange, make_context_with_ring,
     make_fragment, make_object_store_config, object_store_config_for_uri, stream_view_name,
 };
