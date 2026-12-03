@@ -680,3 +680,22 @@ on the same engine code: the 22 queries sum to 311.2 s (1.31 times the reference
 308.1 s in job 29062. No query's best time moved by more than 2.0 s, the same four queries
 fail with the FE's own plans (Q2, Q9, Q15, Q21), and Q5 with the FE's own plan took 105 s and
 91 s.
+
+**Q11.** Its 22.4 s against the reference's 3.9 s is the delivery of 9,365,098 result rows, most
+of it in the benchmark's client (job 29102 for the client times):
+
+| Step | Time from the query's start |
+|---|---:|
+| Every engine stage but the last has ended | 2.0 s |
+| The gather CN has the result and hands all of it to the FE in one reply | 3.7 s |
+| First row at the client | 5.8 s |
+| Last row at the `mysql` command-line client | 7.3 to 7.5 s |
+| Last row at pymysql, the benchmark's client | 22.5 to 25.2 s |
+
+- The engine's part is as fast as the reference's whole query. The FE's own time for the query
+  follows the client: 22.3 s with pymysql and 7.3 s with `mysql`.
+- pymysql parses rows in Python, about 0.6 million rows a second here. At SF100 on the x86 host
+  the same query returns 2,887,217 rows in 5.8 s with pymysql and 1.7 s with `mysql`.
+- With the `mysql` client Q11 is 1.9 times the reference, and what is left is the result's way
+  from the gather CN through the FE to the client. No other query returns enough rows for the
+  client to matter: the next largest result is Q20's 380,400 rows.
