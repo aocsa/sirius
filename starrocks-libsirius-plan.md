@@ -879,3 +879,22 @@ expected rows.
 - Above twice d-sirius: Q7 (11.0), Q22 (5.2), Q2 (2.8), Q11 (2.7), Q16 (2.7), Q4 (2.5), Q18
   (2.3) and Q13 (2.1). None of these was analysed at this scale except Q7 (the FE's join
   order).
+
+**Why Q21 reached the limit (job 29577, engine logging, 900 s limit).**
+
+- **The FE's plan** did not finish in 900 s: 5,414 GiB written to disk and 3,380 task retries.
+  Its first join is `lineitem` (113.8 billion late lines, the probe side in the FE's plan)
+  with the SAUDI ARABIA suppliers (12 million, the build side). The engine builds on
+  `lineitem` instead: its log refuses a Bloom for a build of 28.45 billion rows on one CN, a
+  quarter of those lines, and the build side's PARTITION runs out of memory. JOIN_ORDER is
+  off for a host's fragments, but DuckDB's build-side pass still runs. It costs a side as
+  rows times row width, both exchange inputs are planned as one row, and the supplier side
+  carries `s_name`, so the narrower `lineitem` side becomes the build
+  (`build_probe_side_optimizer.cpp`; read from the code, not observed in a plan dump).
+- **The first rewrite** finishes, in 656 s. It aggregates all of `lineitem` by order key: 45
+  billion groups, 11 billion per CN, with five measures each. That wrote 3,809 GiB to disk,
+  with 626 task retries.
+- **A form that aggregates only the orders with a late SAUDI ARABIA line** takes 73.7 s and
+  returns the expected rows, against 53.0 s in d-sirius
+  (`~/starrocks-exchange-bench/tools-q21b-sf30k`; one run). With it all 22 queries have a
+  passing form, and the sum of their best times is 1,452.6 s against 720.4 s, 2.02 times.
