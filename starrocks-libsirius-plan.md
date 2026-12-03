@@ -787,7 +787,23 @@ Blooms reached the senders (2.2 GB each for Q3's `lineitem`). One run of each qu
 against 140.4 s, hinted Q9 96.8 s against 80.6 s, Q7 484 s against 413 s. With the gate, Q3 is
 bound by its `lineitem` scan, which runs from 8 s to 44 s with or without the filter. Hinted Q5
 is bound by the stage that scans `lineitem` and probes the broadcast suppliers: on its own it
-runs 100 to 138 s before the last row is sent, against 42.1 s for all of Q5 in d-sirius. That
-stage is one fragment, so the cause is inside the engine's run of it and not at an exchange; it
-was not analysed. The reference ran with `SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1`, which this
-branch's engine does not have.
+runs 100 to 138 s before the last row is sent, against 42.1 s for all of Q5 in d-sirius.
+
+**Hinted Q5's slow stage (jobs 29416 and 29417).** Two things add up to its 100 to 138 s:
+
+- The stage costs about 50 s by itself. Run alone (`lineitem` joined to the broadcast ASIA
+  suppliers, 36.0 billion rows out, then a GROUP BY) it takes 52.5 s.
+- The rest is GPU memory held by the two builds of that hinted form: the 1994 `orders` (1.7
+  billion rows per CN) and all of `customer` (1.1 billion rows per CN). While the stage ran, the
+  downgrade monitor of one CN asked about 6,000 times to free a median of 62 to 69 GiB and found
+  nothing it could move, and the stage's exchange sink ran out of memory asking for 3.5 GB.
+
+A form with the builds d-sirius's plan has (the ASIA customers, 225 million rows per CN, then
+their 1994 orders, 341 million per CN) takes 71.4 s and 73.1 s in two runs and returns the same
+rows (`~/starrocks-exchange-bench/tools-q5b-sf30k`). d-sirius is still faster because it
+filters the `lineitem` scan with the Bloom of those orders, which keep 3% of all orders, and
+joins the suppliers last. Here `lineitem` meets the suppliers first, and 36 billion rows go
+through that join. With the reduced orders side broadcast instead of shuffled, Q5 takes 183 s
+and writes 1,088 GiB to disk: the `lineitem` scan and its first join run before the second
+join's build has arrived. The gate holds a probe input that comes through an exchange, not a
+scan in the join's own fragment.
