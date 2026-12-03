@@ -762,6 +762,9 @@ sirius_gpu_scan_operator::~sirius_gpu_scan_operator() = default;
 std::optional<task_creation_hint> sirius_gpu_scan_operator::get_next_task_hint()
 {
   if (_split_connector->is_closed()) { return std::nullopt; }
+  if (_start_held && _start_held->load(std::memory_order_acquire)) {
+    return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA, nullptr};
+  }
   return task_creation_hint{TaskCreationHint::READY, this};
 }
 

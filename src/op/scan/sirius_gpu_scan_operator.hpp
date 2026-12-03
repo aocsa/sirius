@@ -173,6 +173,14 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   bool is_source() const override { return true; }
 
   std::optional<task_creation_hint> get_next_task_hint() override;
+
+  /// The scan creates no task while @p held is true. Whoever clears it schedules the scan's
+  /// pipeline, which no arrival does for a source that reads files. Before the plan runs.
+  void hold_start_while(std::shared_ptr<std::atomic<bool> const> held)
+  {
+    _start_held = std::move(held);
+  }
+
   [[nodiscard]] bool all_ports_empty() override;
   std::unique_ptr<op::operator_data> get_next_task_input_data() override;
 
@@ -286,6 +294,7 @@ class sirius_gpu_scan_operator : public sirius_physical_operator {
   std::shared_ptr<transparent::read_view_registry> _read_views;
   scan_contract_id _contract_id = 0;
   std::shared_ptr<scan_manager::split_connector> _split_connector;
+  std::shared_ptr<std::atomic<bool> const> _start_held;
   /// Latch for "compacting during decode does not pay off", shared with every
   /// split this operator hands out (see
   /// scan_operator_input::pushdown_selection_unprofitable).

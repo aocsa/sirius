@@ -582,6 +582,49 @@ TEST_CASE("a join's probe sender starts once the build input has ended at the re
   });
 }
 
+TEST_CASE("a scan that a join probes starts when the join's build input has ended",
+          "[exchange][fragment_edges]")
+{
+  sirius::test::scratch_dir scratch("fragment_edges_held_scan");
+  auto const engine = sirius::test::open_sirius_db(
+    nullptr,
+    sirius::test::write_config_admitting(
+      sirius::test::integration_config_path(), 2, scratch.path() / "two_queries.yaml"));
+  fixture receiving(*engine);
+  fixture building(*engine);
+  auto const first_lines = "SELECT * FROM " + building.lineitem + " WHERE l_linenumber = 1";
+  std::string const join_of =
+    "SELECT p.l_orderkey, p.l_linenumber, p.l_extendedprice, b.l_extendedprice AS build_price "
+    "FROM " +
+    receiving.lineitem + " p JOIN ";
+  std::string const join_on =
+    " b ON p.l_orderkey = b.l_orderkey AND p.l_linenumber = b.l_linenumber";
+  auto const expected = receiving.answer(join_of + "(" + first_lines + ")" + join_on);
+  workers c(1, receiving.gpu());
+  constexpr std::uint64_t query = 23;
+
+  receiving.in_transaction([&] {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(join_of + "sirius_stream_source(1)" + join_on);
+    spec.inputs[1]   = fixture::lineitem_input(/*exchange_id=*/4, 1);
+    spec.edges       = exchange_edges{c.all[0].service, query, /*holds_probe_scans=*/true};
+    auto to = std::make_unique<streaming_fragment>(*receiving.con->context, std::move(spec));
+    to->build();
+    // The fragment runs with its scan held, and the build's end releases it.
+    auto received = start_receiver(*to, c, 0, query);
+    CHECK(received.wait_for(std::chrono::milliseconds{300}) == std::future_status::timeout);
+    building.in_transaction([&] {
+      auto build = building.sender(first_lines, c, 0, query, 4, gather_to(0));
+      build->build();
+      build->run();
+    });
+    received.get();
+    auto result = to->take_result();
+    REQUIRE_FALSE(result->HasError());
+    CHECK(sorted_rows(*result) == expected);
+  });
+}
+
 TEST_CASE_METHOD(fixture,
                  "an exchange input opens only after other exchange inputs of its fragment",
                  "[exchange][fragment_edges]")

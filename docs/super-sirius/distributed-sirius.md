@@ -299,6 +299,11 @@ of the exchange, sent from each receiving worker to every worker, so a receiver 
 its senders run. A fragment that ends opens what it had not, and an aborted query wakes the
 senders that wait.
 
+A join's probe side can also be a scan in the join's own fragment while its build arrives
+through an exchange. With `exchange_edges::holds_probe_scans` the fragment finds such scans in
+its plan (down the first child of each hash join, with an exchange input under a second child
+on the way) and creates no task for them until those inputs have ended on the worker.
+
 ### Collectives (`src/exchange/all_gather.*`)
 
 `all_gather()` sends one small table from every worker to every worker and blocks until all have

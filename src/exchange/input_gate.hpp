@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exchange/held_scan.hpp"
 #include "exec/streaming_fragment.hpp"
 
 #include <cstdint>
@@ -30,7 +31,12 @@
 /// worker, so no worker needs to know where the senders run.
 namespace sirius::op {
 class sirius_physical_exchange_source;
+class sirius_physical_operator;
 }  // namespace sirius::op
+
+namespace sirius::exec {
+class query_lifecycle_registry;
+}  // namespace sirius::exec
 
 namespace sirius::exchange {
 
@@ -43,13 +49,26 @@ void validate_input_gates(exec::fragment_spec const& spec);
 /// @throws the query's failure when it is aborted first, or the exchange's.
 void wait_for_receivers(exec::fragment_spec const& spec);
 
+/// With `exchange_edges::holds_probe_scans`: holds each GPU_SCAN under @p plan_root that a hash
+/// join probes while exchange inputs feed the build side of that join or of a join above it.
+/// A join's second child is its build side. @p lifecycle keeps a release from scheduling a plan
+/// that is being retired.
+/// @return The held scans, for open_inputs() to release; they must outlive what it returns.
+[[nodiscard]] std::vector<held_scan> hold_probe_scans(
+  op::sirius_physical_operator& plan_root,
+  exec::fragment_spec const& spec,
+  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources,
+  exec::query_lifecycle_registry& lifecycle);
+
 /// Opens the exchange inputs of @p spec's fragment that have `opens_after`: those with no ids now,
-/// the others when the inputs they name have ended on this worker. @p sources holds the fragment's
-/// EXCHANGE_SOURCE for each exchange id, which must outlive the result. Destroying the result
-/// opens what is still closed, so a sender never waits for a fragment that has ended. Null when
-/// the fragment opens nothing.
+/// the others when the inputs they name have ended on this worker, and releases each of @p scans
+/// when the inputs it names have. @p sources holds the fragment's EXCHANGE_SOURCE for each
+/// exchange id, which must outlive the result. Destroying the result opens and releases what is
+/// left, so a sender never waits for a fragment that has ended. Null when there is nothing to
+/// open later or to release.
 [[nodiscard]] std::shared_ptr<void> open_inputs(
   exec::fragment_spec const& spec,
-  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources);
+  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources,
+  std::vector<held_scan> const& scans);
 
 }  // namespace sirius::exchange

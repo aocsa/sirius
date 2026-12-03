@@ -395,6 +395,12 @@ impl Fragment<'_> {
         self.inner.pin_mut().set_exchange_query(query)
     }
 
+    /// A scan of this fragment that a join probes starts once the exchange inputs the join's
+    /// builds read have ended on this worker, instead of with the fragment.
+    pub fn hold_probe_scans(&mut self) -> Result<(), Exception> {
+        self.inner.pin_mut().hold_probe_scans()
+    }
+
     /// Read input stream `stream_id` (its columns declared with
     /// [`declare_input_column`](Fragment::declare_input_column)) from exchange `exchange_id` of
     /// the fragment's query, which `sender_count` workers send on. `run` waits for all of them.

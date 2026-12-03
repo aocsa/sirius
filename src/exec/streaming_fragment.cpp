@@ -443,6 +443,8 @@ void streaming_fragment::build()
                    ? make_result_collector(std::move(subtree), std::move(bound.prepared))
                    : make_streaming_sink(std::move(subtree));
     register_sources();
+    _held_scans = exchange::hold_probe_scans(
+      *_plan_root, _spec, _exchange_sources, sirius_ctx.get_query_lifecycle_registry());
   } catch (...) {
     // The session keeps partial registrations, so the fragment is single-shot.
     _phase = phase::build_failed;
@@ -496,7 +498,7 @@ void streaming_fragment::run()
     _engine->initialize(std::move(_plan_root));
     auto const abort_watch =
       exchange::fail_on_query_abort(_spec, sirius_ctx.window_completion(window->query_id()));
-    auto const opening = exchange::open_inputs(_spec, _exchange_sources);
+    auto const opening = exchange::open_inputs(_spec, _exchange_sources, _held_scans);
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);

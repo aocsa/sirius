@@ -505,6 +505,12 @@ class SIRIUS_FFI_EXPORT Fragment {
   /// @throws after build().
   void set_exchange_query(std::uint64_t query);
 
+  /// A scan of this fragment that a join probes starts once the exchange inputs the join's
+  /// builds read have ended on this worker, instead of with the fragment. Needs
+  /// set_exchange_query().
+  /// @throws after build().
+  void hold_probe_scans();
+
   /// Input stream `stream_id` (its columns declared with declare_input_column()) arrives through
   /// exchange `exchange_id` of the fragment's query, from `sender_count` workers, instead of by
   /// relay_from() or push_received(). run() waits for every sender to end it. The fragment starts

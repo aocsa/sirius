@@ -242,6 +242,10 @@ mod ffi {
         /// edges: the same for every fragment of the query on every worker.
         fn set_exchange_query(self: Pin<&mut Fragment>, query: u64) -> Result<()>;
 
+        /// Start a scan that a join probes once the exchange inputs the
+        /// join's builds read have ended on this worker.
+        fn hold_probe_scans(self: Pin<&mut Fragment>) -> Result<()>;
+
         /// Read input stream `stream_id` from exchange `exchange_id` of the
         /// fragment's query, which `sender_count` workers send on.
         fn declare_exchange_input(

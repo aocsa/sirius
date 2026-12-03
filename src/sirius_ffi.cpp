@@ -1054,6 +1054,7 @@ struct Fragment::Impl {
   std::vector<int> hash_key_columns;
   std::optional<sirius::exec::exchange_output> exchange_output;
   std::optional<std::uint64_t> exchange_query;
+  bool hold_probe_scans{false};
 
   // One streaming_fragment for both terminals. Empty outputs is a RESULT_COLLECTOR.
   std::unique_ptr<sirius::exec::streaming_fragment> fragment;
@@ -1192,6 +1193,12 @@ void Fragment::set_exchange_query(std::uint64_t query)
   impl_->exchange_query = query;
 }
 
+void Fragment::hold_probe_scans()
+{
+  impl_->require_not_built("hold_probe_scans");
+  impl_->hold_probe_scans = true;
+}
+
 void Fragment::declare_exchange_input(std::uint64_t stream_id,
                                       std::uint32_t exchange_id,
                                       std::uint32_t sender_count)
@@ -1280,7 +1287,8 @@ void Fragment::build(const std::string& substrait_plan)
       spec.edges =
         sirius::exec::exchange_edges{impl_->ctx.context->get_exchange_service(
                                        *duckdb::query_operator_options(*impl_->conn->context)),
-                                     *impl_->exchange_query};
+                                     *impl_->exchange_query,
+                                     impl_->hold_probe_scans};
     }
     spec.plan_source = [this, &substrait_plan, captured](duckdb::ClientContext&) {
       impl_->create_stream_views();

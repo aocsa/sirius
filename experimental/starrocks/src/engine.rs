@@ -630,6 +630,10 @@ fn build_fragment<'ctx>(
         fragment
             .set_exchange_query(edges.query)
             .map_err(|err| format!("failed to set exchange query {}: {err}", edges.query))?;
+        // A scan that probes a build still on its way would fill memory with rows nobody takes.
+        fragment
+            .hold_probe_scans()
+            .map_err(|err| format!("failed to hold the probe scans: {err}"))?;
     }
 
     let mut sender_rows = Vec::with_capacity(planned.stream_inputs.len());

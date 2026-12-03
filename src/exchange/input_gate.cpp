@@ -16,12 +16,17 @@
 
 #include "exchange/input_gate.hpp"
 
+#include "creator/task_creator.hpp"
 #include "exchange/exchange_service.hpp"
+#include "exec/query_lifecycle_registry.hpp"
 #include "log/logging.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
+#include "pipeline/sirius_pipeline.hpp"
 #include "sirius/exception.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -109,6 +114,9 @@ class opener {
     for (auto const& [exchange_id, after] : _closed) {
       open(exchange_id);
     }
+    for (auto const& scan : _held) {
+      scan.release();
+    }
   }
 
   [[nodiscard]] std::shared_ptr<ended_inputs> const& ended() const noexcept { return _ended; }
@@ -118,18 +126,30 @@ class opener {
     _closed.emplace(exchange_id, std::move(after));
   }
 
+  void add(held_scan scan) { _held.push_back(std::move(scan)); }
+
   void start()
   {
     _thread = std::thread([this] {
       std::unique_lock lock{_ended->mutex};
-      while (!_ended->stop && !_closed.empty()) {
+      auto const have_ended = [this](std::vector<std::uint32_t> const& after) {
+        return std::ranges::all_of(after, [this](auto id) { return _ended->ids.contains(id); });
+      };
+      while (!_ended->stop && (!_closed.empty() || !_held.empty())) {
         std::vector<std::uint32_t> ready;
         for (auto const& [exchange_id, after] : _closed) {
-          if (std::ranges::all_of(after, [this](auto id) { return _ended->ids.contains(id); })) {
-            ready.push_back(exchange_id);
+          if (have_ended(after)) { ready.push_back(exchange_id); }
+        }
+        std::vector<held_scan> released;
+        for (auto scan = _held.begin(); scan != _held.end();) {
+          if (have_ended(scan->after)) {
+            released.push_back(std::move(*scan));
+            scan = _held.erase(scan);
+          } else {
+            ++scan;
           }
         }
-        if (ready.empty()) {
+        if (ready.empty() && released.empty()) {
           _ended->changed.wait(lock);
           continue;
         }
@@ -137,6 +157,9 @@ class opener {
           _closed.erase(exchange_id);
         }
         lock.unlock();
+        for (auto const& scan : released) {
+          scan.release();
+        }
         for (auto const exchange_id : ready) {
           open(exchange_id);
         }
@@ -166,6 +189,8 @@ class opener {
   std::shared_ptr<ended_inputs> _ended{std::make_shared<ended_inputs>()};
   /// Read by the thread under the mutex of _ended, and by the destructor after the join.
   std::map<std::uint32_t, std::vector<std::uint32_t>> _closed;
+  /// As _closed.
+  std::vector<held_scan> _held;
   std::thread _thread;
 };
 
@@ -224,9 +249,84 @@ void wait_for_receivers(exec::fragment_spec const& spec)
   if (opened->error) { std::rethrow_exception(opened->error); }
 }
 
+std::vector<held_scan> hold_probe_scans(
+  op::sirius_physical_operator& plan_root,
+  exec::fragment_spec const& spec,
+  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources,
+  exec::query_lifecycle_registry& lifecycle)
+{
+  std::vector<held_scan> held;
+  if (!spec.edges || !spec.edges->holds_probe_scans) { return held; }
+  std::map<op::sirius_physical_operator const*, std::uint32_t> exchange_of;
+  for (auto const& [exchange_id, source] : sources) {
+    exchange_of.emplace(source, exchange_id);
+  }
+  auto const exchanges_under = [&](op::sirius_physical_operator& subtree) {
+    std::vector<std::uint32_t> ids;
+    std::vector<op::sirius_physical_operator*> pending{&subtree};
+    while (!pending.empty()) {
+      auto* node = pending.back();
+      pending.pop_back();
+      if (auto const found = exchange_of.find(node); found != exchange_of.end()) {
+        ids.push_back(found->second);
+      }
+      for (auto const& child : node->children) {
+        pending.push_back(child.get());
+      }
+    }
+    return ids;
+  };
+
+  // Each entry is a subtree to walk down its joins' probe sides, with no build above it yet.
+  std::vector<op::sirius_physical_operator*> roots{&plan_root};
+  while (!roots.empty()) {
+    auto* node = roots.back();
+    roots.pop_back();
+    std::vector<std::uint32_t> builds;
+    while (node != nullptr) {
+      if (node->type == op::SiriusPhysicalOperatorType::HASH_JOIN && node->children.size() == 2) {
+        auto const under = exchanges_under(*node->children[1]);
+        builds.insert(builds.end(), under.begin(), under.end());
+        roots.push_back(node->children[1].get());
+        node = node->children[0].get();
+      } else if (node->type == op::SiriusPhysicalOperatorType::GPU_SCAN) {
+        if (!builds.empty()) {
+          auto flag  = std::make_shared<std::atomic<bool>>(true);
+          auto* scan = &node->Cast<op::scan::sirius_gpu_scan_operator>();
+          scan->hold_start_while(flag);
+          SIRIUS_LOG_INFO("Exchange query {}: a probe scan waits for {} exchange input(s) to end",
+                          spec.edges->query,
+                          builds.size());
+          held.push_back({std::move(builds), [flag, scan, &lifecycle] {
+                            if (!flag->exchange(false, std::memory_order_acq_rel)) { return; }
+                            auto const pipeline = scan->get_pipeline();
+                            if (!pipeline) { return; }
+                            // The plan may be on its way out: schedule it only under a lease.
+                            auto const lease = lifecycle.try_acquire_work(pipeline->get_query_id());
+                            if (!lease) { return; }
+                            auto* creator = pipeline->get_task_creator();
+                            auto head     = pipeline->get_source();
+                            if (creator != nullptr && head) { creator->schedule(head.get()); }
+                          }});
+        }
+        node = nullptr;
+      } else if (node->children.size() == 1) {
+        node = node->children[0].get();
+      } else {
+        for (auto const& child : node->children) {
+          roots.push_back(child.get());
+        }
+        node = nullptr;
+      }
+    }
+  }
+  return held;
+}
+
 std::shared_ptr<void> open_inputs(
   exec::fragment_spec const& spec,
-  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources)
+  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources,
+  std::vector<held_scan> const& scans)
 {
   if (!spec.edges) { return nullptr; }
   auto opening = std::make_shared<opener>(spec.edges->service, spec.edges->query);
@@ -241,6 +341,11 @@ std::shared_ptr<void> open_inputs(
     waits = true;
     opening->add(input.exchange->exchange_id, *input.exchange->opens_after);
     awaited.insert(input.exchange->opens_after->begin(), input.exchange->opens_after->end());
+  }
+  for (auto const& scan : scans) {
+    waits = true;
+    opening->add(scan);
+    awaited.insert(scan.after.begin(), scan.after.end());
   }
   if (!waits) { return nullptr; }
   for (auto const exchange_id : awaited) {

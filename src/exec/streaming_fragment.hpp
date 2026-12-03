@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exchange/held_scan.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/stream_session.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
@@ -78,6 +79,10 @@ struct exchange_output {
 struct exchange_edges {
   std::shared_ptr<exchange::exchange_service> service;
   std::uint64_t query;
+  /// A scan that a join probes starts once the exchange inputs the join's builds read have ended
+  /// on this worker. Started with the fragment, it fills the GPU, then host and disk, with rows the
+  /// join cannot take until a build that is still on its way has arrived.
+  bool holds_probe_scans{false};
 };
 
 struct stream_input_spec {
@@ -273,6 +278,8 @@ class streaming_fragment {
   std::uint64_t _planned_pin_epoch{0};
   /// The plan's EXCHANGE_SOURCE of each exchange input, by exchange id.
   std::map<std::uint32_t, op::sirius_physical_exchange_source*> _exchange_sources;
+  /// The scans that wait for exchange inputs to end (exchange_edges::holds_probe_scans).
+  std::vector<exchange::held_scan> _held_scans;
   duckdb::vector<sirius::logical_type> _sink_types;
 };
 
