@@ -739,3 +739,41 @@ with it; the last column is job 29098, the same engine with the Python client.
   rows on the DOUBLE dataset. The script (in `~/starrocks-exchange-bench/tools`) now takes the
   measure columns from the expected answer. All 22 queries pass at SF100 with it (job 29149
   and, for Q2, job 29188).
+
+### SF30000: a join's probe side waits for its build (2026-12-03)
+
+At SF30000 on one GB200 node the join queries fell far behind d-sirius's one-node run
+(`v2-sf30k-n1-nogds-gcn02`, 720.4 s for the 22 queries; it has its own query texts, with other
+substitution values than its SF10000 run). The engine logs of both show why. d-sirius moved at
+most 1,142 GiB from GPU to host in a query and wrote nothing to disk in any of its 44 runs. In
+exchange mode the fragments of a query all start together, so the senders of a join's probe
+side ran while the build side was still on its way, and the receivers held the probe rows on
+the GPU, then on host, then on disk. In Q3 with the FE's plan the stage that produces the build
+ended after 126 to 136 s, and only then did the final join run.
+
+A receiving fragment now opens each exchange input for its senders, and a sending fragment
+waits for that (`d56bcc6c9`, `src/exchange/input_gate.*`; "Host-planned ranks" in
+`docs/super-sirius/distributed-sirius.md`). The CN reads from the FE's plan which exchange a
+join probes and which exchanges its builds read (`stage_plan::probe_inputs`): the probe input
+opens once those have ended on the rank, every other input when the fragment starts.
+
+One run of each query with engine logging, before (jobs 29348 and 29355) and after (job 29372),
+on `presto-gb200-gcn-01`. GiB are summed over the 4 CNs.
+
+| Query | Before (s) | GPU to host (GiB) | To disk (GiB) | After (s) | GPU to host (GiB) | To disk (GiB) | d-sirius (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Q3, FE's plan | 193 | 1,602 | 1,469 | 48.7 | 76 | 0 | 36.7 |
+| Q4, FE's plan | 39 | 2,120 | 46 | 31.5 | not read | not read | 15.8 |
+| Q7, FE's plan | 508 | 4,024 | 1,195 | 413 | 4,561 | 3,163 | 46.9 |
+| Q5, hinted | 154 | 653 | 124 | 140 | 683 | 79 | 42.1 |
+| Q9, hinted | 209 | 2,566 | 1,087 | 80.6 | not read | not read | 62.5 |
+
+- Q3 and hinted Q9 no longer wait on disk. Q3's `lineitem` scan now runs from 8 s to 46 s,
+  after the `orders` join has ended.
+- Q7 does not change: the FE joins `lineitem` with all 45 billion `orders` rows first, so the
+  build itself does not fit. That is the FE's join order without statistics.
+- Hinted Q5 does not change: about 36 billion probe rows still cross the exchange and are
+  filtered at the receiver. d-sirius applies the build's Bloom filter before the exchange
+  (`GPU_SCAN -> DYNAMIC_FILTER -> EXCHANGE_SINK`); here the engine wires it after the exchange
+  source. Sending the filter to the senders is the open part of step 14's runtime filters.
+- All 22 queries return DuckDB's rows at SF100 on the x86 host with the change.
