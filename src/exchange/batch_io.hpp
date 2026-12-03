@@ -85,13 +85,16 @@ class incoming_batch {
  public:
   /// Reserves room for a batch described by @p header in @p gpu, else in @p host (which may be
   /// null). Allocations are ordered on @p stream.
+  /// @param gpu_spoken_for The GPU's free memory is meant for someone else now: the batch takes
+  ///        @p host first, and the GPU only when the host has no room for it.
   /// @return nullptr when neither tier has room now.
   /// @throws sirius::internal_exception when the batch is larger than the GPU space, and no host
   ///         space could hold it either: it would never land.
   [[nodiscard]] static std::unique_ptr<incoming_batch> land(batch_header header,
                                                             cucascade::memory::memory_space& gpu,
                                                             cucascade::memory::memory_space* host,
-                                                            ::cuda::stream_ref stream);
+                                                            ::cuda::stream_ref stream,
+                                                            bool gpu_spoken_for = false);
 
   [[nodiscard]] cucascade::memory::Tier tier() const noexcept { return _tier; }
   [[nodiscard]] batch_header const& header() const noexcept { return _header; }

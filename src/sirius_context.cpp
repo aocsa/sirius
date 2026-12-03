@@ -1563,6 +1563,16 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
         static_cast<void>(downgrade.request_downgrade(
           [gpu, bytes] { return gpu->get_available_memory() >= bytes; }));
       };
+      // While a task waits for a reservation on this GPU, batches land in host memory.
+      // terminate() shuts the exchange down before the executors go.
+      get_task_scheduler().visit_executors(
+        [&opts, gpu](int device_id, sirius::pipeline::gpu_pipeline_executor const& executor) {
+          if (device_id == gpu->get_device_id()) {
+            opts.transport_options.gpu_spoken_for = [&executor] {
+              return executor.has_task_waiting_for_memory();
+            };
+          }
+        });
       // SET sirius_exchange_rank can run on a DuckDB worker pinned to one CPU, and the threads
       // made here inherit its CPU set. The transport's engine thread and NIXL's listener
       // busy-poll: pinned there, they starve the DuckDB workers pinned to that CPU, and a query

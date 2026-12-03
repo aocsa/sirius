@@ -133,6 +133,13 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
    */
   [[nodiscard]] executor_metrics get_metrics() const noexcept;
 
+  /// Whether a task is waiting for a reservation in this executor's memory space. The memory
+  /// that evictions free meanwhile is meant for it (see transport::options::gpu_spoken_for).
+  [[nodiscard]] bool has_task_waiting_for_memory() const noexcept
+  {
+    return _tasks_waiting_for_memory.load(std::memory_order_relaxed) != 0;
+  }
+
   /// Set how every GPU pipeline executor of the process waits for a reservation that is not
   /// granted at once (read per task). SiriusContext installs the configured policy.
   static void set_reservation_policy(const exec::reservation_wait_policy& policy);
@@ -221,6 +228,8 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
   std::list<waiter_state> _waiters;
   std::atomic<size_t> _reservation_waits{0};
   std::atomic<size_t> _bypass_dispatches{0};
+  /// Tasks inside acquire_reservation(), on the manager or on a worker.
+  std::atomic<size_t> _tasks_waiting_for_memory{0};
 
   cucascade::memory::exclusive_stream_pool _stream_pool;
   exec::publisher<std::unique_ptr<task_request>> _task_request_publisher;

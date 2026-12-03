@@ -136,6 +136,13 @@ class transport {
     /// Called on the engine thread, once per batch, when a batch of this many bytes finds no room
     /// on either tier. Must not block. Unset: the batch waits for room to appear.
     std::function<void(std::size_t bytes)> request_room;
+    /// Called on the engine thread before a batch lands. Must not block. True while the GPU's
+    /// free memory is meant for tasks that wait for a reservation: the batch then lands in host
+    /// memory when there is room, and on the GPU only otherwise. A batch of a few hundred MB
+    /// always fits what an eviction just freed, a task's reservation of tens of GB does not, so
+    /// without this a stream of arriving batches keeps a waiting task from ever getting its
+    /// reservation. Unset: never.
+    std::function<bool()> gpu_spoken_for;
   };
 
   /**

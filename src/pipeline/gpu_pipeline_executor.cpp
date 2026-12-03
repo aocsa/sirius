@@ -32,6 +32,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <util/stream_check_wrapper.hpp>
 
 #include <algorithm>
@@ -650,6 +651,10 @@ std::unique_ptr<cucascade::memory::reservation> gpu_pipeline_executor::acquire_r
     return !_running.load() || !_query_lifecycle.accepts_work(query_id);
   };
 
+  _tasks_waiting_for_memory.fetch_add(1, std::memory_order_relaxed);
+  absl::Cleanup no_longer_waiting = [this] {
+    _tasks_waiting_for_memory.fetch_sub(1, std::memory_order_relaxed);
+  };
   auto memory_wait_activity      = _query_lifecycle.begin_memory_wait(query_id);
   auto const* pipe               = gpu_task->get_pipeline();
   auto const stalled_operator_id = pipe != nullptr

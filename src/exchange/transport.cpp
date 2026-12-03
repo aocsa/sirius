@@ -321,7 +321,11 @@ struct transport::engine {
   {
     if (!l.header || l.waiting.empty()) { return false; }
     if (!l.in) {
-      l.in = incoming_batch::land(*l.header, gpu, host, ::cuda::stream_ref{recv_stream.value()});
+      l.in = incoming_batch::land(*l.header,
+                                  gpu,
+                                  host,
+                                  ::cuda::stream_ref{recv_stream.value()},
+                                  opts.gpu_spoken_for && opts.gpu_spoken_for());
       if (!l.in) {
         if (!l.asked_for_room && opts.request_room) { opts.request_room(l.header->stream_bytes); }
         l.asked_for_room = true;
