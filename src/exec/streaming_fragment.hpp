@@ -48,6 +48,10 @@ namespace sirius::op {
 class sirius_physical_exchange_source;
 }  // namespace sirius::op
 
+namespace sirius::exchange {
+class probe_filter_export;
+}  // namespace sirius::exchange
+
 namespace sirius::exec {
 
 /// An input that arrives through exchange `exchange_id` of the fragment's query, from
@@ -273,6 +277,8 @@ class streaming_fragment {
   std::uint64_t _planned_pin_epoch{0};
   /// The plan's EXCHANGE_SOURCE of each exchange input, by exchange id.
   std::map<std::uint32_t, op::sirius_physical_exchange_source*> _exchange_sources;
+  /// The joins that send their filters to the senders of an exchange input, by its exchange id.
+  std::multimap<std::uint32_t, std::shared_ptr<exchange::probe_filter_export>> _filter_exports;
   duckdb::vector<sirius::logical_type> _sink_types;
 };
 

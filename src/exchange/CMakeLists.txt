@@ -9,6 +9,7 @@ target_sources(
           fabric_memory.cpp
           fragment_edges.cpp
           input_gate.cpp
+          probe_filter.cpp
           messages.cpp
           nixl_fabric.cpp
           path_choice.cpp

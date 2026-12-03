@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "exchange/probe_filter.hpp"
 #include "exec/streaming_fragment.hpp"
 
 #include <cstdint>
@@ -30,6 +31,7 @@
 /// worker, so no worker needs to know where the senders run.
 namespace sirius::op {
 class sirius_physical_exchange_source;
+class sirius_physical_operator;
 }  // namespace sirius::op
 
 namespace sirius::exchange {
@@ -39,17 +41,30 @@ namespace sirius::exchange {
 void validate_input_gates(exec::fragment_spec const& spec);
 
 /// A fragment whose exchange output has `waits_for_receivers`: returns once every worker the output
-/// sends to has opened the exchange. Nothing to do for another fragment.
+/// sends to has opened the exchange, with the filters those workers sent before they did; null when
+/// none sent any, and for another fragment.
 /// @throws the query's failure when it is aborted first, or the exchange's.
-void wait_for_receivers(exec::fragment_spec const& spec);
+[[nodiscard]] std::shared_ptr<probe_filters> wait_for_receivers(exec::fragment_spec const& spec);
+
+/// The inner joins under @p plan_root whose filters reach the DYNAMIC_FILTER right above an
+/// exchange input that opens after others: each now also sends its Bloom filters to that input's
+/// senders.
+/// @return Each such input's exchange id with the exports that open_inputs() waits for.
+[[nodiscard]] std::multimap<std::uint32_t, std::shared_ptr<probe_filter_export>>
+export_probe_filters(op::sirius_physical_operator& plan_root,
+                     exec::fragment_spec const& spec,
+                     std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources,
+                     cucascade::memory::memory_space& gpu);
 
 /// Opens the exchange inputs of @p spec's fragment that have `opens_after`: those with no ids now,
-/// the others when the inputs they name have ended on this worker. @p sources holds the fragment's
+/// the others when the inputs they name have ended on this worker and the joins in @p exports have
+/// sent their filters, or two minutes after the inputs ended. @p sources holds the fragment's
 /// EXCHANGE_SOURCE for each exchange id, which must outlive the result. Destroying the result
 /// opens what is still closed, so a sender never waits for a fragment that has ended. Null when
 /// the fragment opens nothing.
 [[nodiscard]] std::shared_ptr<void> open_inputs(
   exec::fragment_spec const& spec,
-  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources);
+  std::map<std::uint32_t, op::sirius_physical_exchange_source*> const& sources,
+  std::multimap<std::uint32_t, std::shared_ptr<probe_filter_export>> const& exports);
 
 }  // namespace sirius::exchange
