@@ -699,3 +699,43 @@ of it in the benchmark's client (job 29102 for the client times):
 - With the `mysql` client Q11 is 1.9 times the reference, and what is left is the result's way
   from the gather CN through the FE to the client. No other query returns enough rows for the
   client to matter: the next largest result is Q20's 380,400 rows.
+
+**With the `mysql` client (current).** `tpch-4cn-run.sh` now reads each result with the `mysql`
+command-line client instead of pymysql (`3f908c339`), and a query's time runs from the client's
+start to its last row written. Slurm job 29149 on `presto-gb200-gcn-01` ran the whole benchmark
+with it; the last column is job 29098, the same engine with the Python client.
+
+| Query | FE's own plan run 1 (s) | run 2 (s) | Hinted or rewritten run 1 (s) | run 2 (s) | Form | d-sirius faster run (s) | Best here (s) | Ratio | Best with the Python client (s) |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| 1 | 20.5 | 13.7 |  |  |  | 11.7 | 13.7 | 1.2 | 13.0 |
+| 2 | out of memory | out of memory | 8.8 | 2.7 | rewritten | 1.2 | 2.7 | 2.2 | 3.6 |
+| 3 | 19.4 | 19.6 |  |  |  | 12.5 | 19.4 | 1.6 | 17.5 |
+| 4 | 8.3 | 8.7 |  |  |  | 5.3 | 8.3 | 1.5 | 7.3 |
+| 5 | 93.5 | 104.1 | 19.1 | 18.7 | join hints | 13.8 | 18.7 | 1.4 | 18.3 |
+| 6 | 13.2 | 10.7 |  |  |  | 10.4 | 10.7 | 1.0 | 10.5 |
+| 7 | 24.5 | 20.5 |  |  |  | 15.4 | 20.5 | 1.3 | 20.2 |
+| 8 | 175.3 | 213.1 | 21.3 | 21.8 | join hints | 18.1 | 21.3 | 1.2 | 20.3 |
+| 9 | timeout | timeout | 25.5 | 27.9 | join hints | 20.1 | 25.5 | 1.3 | 26.0 |
+| 10 | 18.2 | 19.6 | 13.6 | 16.3 | rewritten | 14.3 | 13.6 | 1.0 | 15.0 |
+| 11 | 7.5 | 7.6 |  |  |  | 3.9 | 7.5 | 1.9 | 22.4 |
+| 12 | 9.9 | 9.6 |  |  |  | 8.3 | 9.6 | 1.2 | 9.4 |
+| 13 | 9.3 | 9.2 |  |  |  | 7.1 | 9.2 | 1.3 | 9.0 |
+| 14 | 15.3 | 14.7 |  |  |  | 13.1 | 14.7 | 1.1 | 14.7 |
+| 15 | 0 rows | 0 rows | 14.0 | 14.1 | rewritten | 12.6 | 14.0 | 1.1 | 13.8 |
+| 16 | 2.7 | 2.8 |  |  |  | 1.2 | 2.7 | 2.2 | 2.7 |
+| 17 | 247.5 | 242.9 | 19.4 | 19.7 | rewritten | 11.5 | 19.4 | 1.7 | 18.5 |
+| 18 | 102.0 | 117.7 | 14.2 | 14.2 | rewritten | 7.0 | 14.2 | 2.0 | 14.3 |
+| 19 | 15.7 | 15.1 |  |  |  | 17.5 | 15.1 | 0.9 | 15.1 |
+| 20 | 15.0 | 14.6 |  |  |  | 12.6 | 14.6 | 1.2 | 15.2 |
+| 21 | timeout | timeout | 22.2 | 20.6 | rewritten | 16.7 | 20.6 | 1.2 | 20.9 |
+| 22 | 5.9 | 3.8 |  |  |  | 2.7 | 3.8 | 1.4 | 3.5 |
+
+- The 22 queries sum to 299.8 s against the reference's 237.1 s, 1.26 times. Q11 takes 7.5 s
+  instead of 22.4 s, and no other query's best time moved by more than 1.9 s.
+- With the FE's own plans alone the same 18 of 22 queries return the reference's rows.
+- What is left above 1.5 times: Q2, Q16, Q18, Q11, Q17 and Q3.
+- The comparison script paired rows on the cells whose text had no fraction. The `mysql` client
+  prints a whole-number DOUBLE as `9870` where pymysql printed `9870.0`, which mispaired Q2's
+  rows on the DOUBLE dataset. The script (in `~/starrocks-exchange-bench/tools`) now takes the
+  measure columns from the expected answer. All 22 queries pass at SF100 with it (job 29149
+  and, for Q2, job 29188).
