@@ -835,3 +835,47 @@ At SF30000 (jobs 29443, 29444 and 29447):
 - All 22 queries return DuckDB's rows at SF100 on the x86 host, the full C++ suite passes
   (in a first run the NIXL connect test timed out once, and it passes alone), and the CN's
   223 tests pass.
+
+**The full run at SF30000 (job 29478, 2026-12-03).** The 22 queries, each twice, with the FE's
+own plans, and the 9 hinted or rewritten forms, each twice, on `presto-gb200-gcn-01` with the
+gate and the scan hold (`98b119133`), against d-sirius's `v2-sf30k-n1-nogds-gcn02`. Q5's hinted
+form is the one with d-sirius's builds and the reduced `orders` side broadcast. Times in
+seconds; "Best" is the fastest passing run of either form, and every passing run returned the
+expected rows (Q3 and Q18 apart from rows tied at the LIMIT).
+
+| Query | FE's own plan, run 1 / run 2 | Hinted or rewritten, run 1 / run 2 | Best | d-sirius | Ratio |
+|---|---|---|---:|---:|---:|
+| 1 | 47.0 / 40.8 |  | 40.8 | 37.2 | 1.10 |
+| 2 | out of memory / out of memory | 9.5 / 8.6 | 8.6 | 3.1 | 2.80 |
+| 3 | 45.4 / 48.5 |  | 45.4 | 36.7 | 1.23 |
+| 4 | 39.9 / 40.2 |  | 39.9 | 15.8 | 2.53 |
+| 5 | 63.0 / 56.8 | 48.5 / 49.8 | 48.5 | 42.1 | 1.15 |
+| 6 | 31.5 / 31.4 |  | 31.4 | 31.4 | 1.00 |
+| 7 | 514.3 / 518.2 |  | 514.3 | 46.9 | 10.96 |
+| 8 | 84.7 / 84.0 | 63.5 / 60.4 | 60.4 | 55.5 | 1.09 |
+| 9 | timeout / timeout | 99.0 / 93.6 | 93.6 | 62.5 | 1.50 |
+| 10 | 174.4 / 173.8 | 39.5 / 38.9 | 38.9 | 42.8 | 0.91 |
+| 11 | 29.3 / 29.9 |  | 29.3 | 11.0 | 2.67 |
+| 12 | 27.6 / 26.6 |  | 26.6 | 24.9 | 1.07 |
+| 13 | 48.7 / 45.3 |  | 45.3 | 21.8 | 2.07 |
+| 14 | 46.7 / 46.3 |  | 46.3 | 40.0 | 1.16 |
+| 15 | 92.2 / wrong row count | 43.8 / 42.1 | 42.1 | 38.2 | 1.10 |
+| 16 | 9.0 / 8.8 |  | 8.8 | 3.3 | 2.65 |
+| 17 | timeout / timeout | 57.9 / 56.3 | 56.3 | 34.9 | 1.61 |
+| 18 | timeout / timeout | 45.9 / 46.5 | 45.9 | 20.1 | 2.28 |
+| 19 | 82.7 / 56.2 |  | 56.2 | 51.8 | 1.08 |
+| 20 | 125.7 / 58.9 |  | 58.9 | 39.7 | 1.48 |
+| 21 | timeout / timeout | timeout / timeout | none | 53.0 |  |
+| 22 | 57.1 / 41.5 |  | 41.5 | 7.9 | 5.24 |
+
+- 21 of the 22 queries have a passing run. Their best times sum to 1,378.9 s against 667.5 s
+  for the same queries in d-sirius, 2.07 times; d-sirius's 22 queries sum to 720.4 s. Q7 alone
+  is 514 s of that: without Q7 and Q21 the sum is 864.6 s against 620.6 s, 1.39 times.
+- Q21 has no passing run: the FE's plan and the rewrite both reach the 600 s limit.
+- With the FE's own plans, 16 of 22 queries pass in both runs. Q5 now takes 56.8 s and Q8
+  84.0 s with the FE's plan, where they took 444 s and reached the limit before the gate.
+- Q15 with the FE's plan returned the row in its first run and no row in its second, as at
+  SF10000: its two aggregates over DOUBLE sums are compared for equality.
+- Above twice d-sirius: Q7 (11.0), Q22 (5.2), Q2 (2.8), Q11 (2.7), Q16 (2.7), Q4 (2.5), Q18
+  (2.3) and Q13 (2.1). None of these was analysed at this scale except Q7 (the FE's join
+  order).
