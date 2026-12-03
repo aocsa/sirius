@@ -32,6 +32,7 @@
 
 #include <rmm/cuda_device.hpp>
 
+#include <absl/cleanup/cleanup.h>
 #include <util/stream_check_wrapper.hpp>
 
 #include <atomic>
@@ -228,10 +229,15 @@ void gpu_pipeline_executor::process_task(
     // common case and raises nothing.
     auto reservation = _memory_space->make_reservation_or_null(bytes_needs);
     exec::query_lifecycle_registry::memory_wait_guard memory_wait_activity;
-    if (!reservation || reservation->size() < bytes_needs) {
+    bool const waits = !reservation || reservation->size() < bytes_needs;
+    if (waits) {
       memory_wait_activity =
         _query_lifecycle.begin_memory_wait(pipe ? pipe->get_query_id() : make_query_id(0));
+      _tasks_waiting_for_memory.fetch_add(1, std::memory_order_relaxed);
     }
+    absl::Cleanup no_longer_waiting = [this, waits] {
+      if (waits) { _tasks_waiting_for_memory.fetch_sub(1, std::memory_order_relaxed); }
+    };
     if (!reservation) {
       if (_query_event_publisher) {
         auto const* pipe               = gpu_task->get_pipeline();
@@ -385,6 +391,7 @@ void gpu_pipeline_executor::process_task(
         reservation->size());
     }
     memory_wait_activity.reset();
+    std::move(no_longer_waiting).Invoke();
     if (auto* local_state = dynamic_cast<sirius::pipeline::sirius_pipeline_task_local_state*>(
           gpu_task->local_state())) {
       local_state->set_reservation(std::move(reservation), reservation_info);

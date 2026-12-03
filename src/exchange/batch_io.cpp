@@ -198,16 +198,11 @@ incoming_batch::incoming_batch(batch_header header, cucascade::memory::memory_sp
 std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
                                                      cucascade::memory::memory_space& gpu,
                                                      cucascade::memory::memory_space* host,
-                                                     ::cuda::stream_ref stream)
+                                                     ::cuda::stream_ref stream,
+                                                     bool gpu_spoken_for)
 {
   std::unique_ptr<incoming_batch> out{new incoming_batch(std::move(header), gpu)};
 
-  // 1. GPU: a reservation only if one is free now, and an allocation that falls over to host
-  //    instead of waiting.
-  std::size_t gpu_need = 0;
-  for (auto const& b : out->_buffers) {
-    gpu_need += rmm::align_up(b.size, rmm::CUDA_ALLOCATION_ALIGNMENT);
-  }
   auto* const host_mr =
     host != nullptr
       ? host->get_memory_resource_as<cucascade::memory::fixed_size_host_memory_resource>()
@@ -216,6 +211,33 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
   bool const host_fits =
     host_mr != nullptr &&
     rmm::align_up(out->_header.stream_bytes, host_mr->get_block_size()) <= host->get_max_memory();
+  // Host blocks, laid out at the stream's own offsets.
+  auto const land_in_host = [&] {
+    if (!host_fits) { return false; }
+    auto const bytes = out->_header.stream_bytes;
+    auto reservation = host->make_reservation_or_null(bytes);
+    if (!reservation) { return false; }
+    try {
+      out->_host_blocks = host_mr->allocate_multiple_blocks(bytes, reservation.get());
+    } catch (rmm::out_of_memory const&) {
+      return false;
+    }
+    out->_tier  = Tier::HOST;
+    out->_space = host;
+    return true;
+  };
+
+  // 1. Host first when the GPU's free memory is meant for someone else. With no room there the
+  //    batch goes on as it otherwise would: a landing that waited for the host could stop a
+  //    sender whose task holds the memory the waiting task needs.
+  if (gpu_spoken_for && land_in_host()) { return out; }
+
+  // 2. GPU: a reservation only if one is free now, and an allocation that falls over to host
+  //    instead of waiting.
+  std::size_t gpu_need = 0;
+  for (auto const& b : out->_buffers) {
+    gpu_need += rmm::align_up(b.size, rmm::CUDA_ALLOCATION_ALIGNMENT);
+  }
   if (gpu_need > gpu.get_max_memory() && !host_fits) {
     throw sirius::internal_exception(
       "exchange: a {}-byte batch can land neither on the GPU ({} bytes) nor in host memory",
@@ -257,19 +279,8 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
     }
   }
 
-  // 2. Host blocks, laid out at the stream's own offsets.
-  if (!host_fits) { return nullptr; }
-  auto const bytes = out->_header.stream_bytes;
-  if (auto reservation = host->make_reservation_or_null(bytes)) {
-    try {
-      out->_host_blocks = host_mr->allocate_multiple_blocks(bytes, reservation.get());
-      out->_tier        = Tier::HOST;
-      out->_space       = host;
-      return out;
-    } catch (rmm::out_of_memory const&) {
-      return nullptr;
-    }
-  }
+  // 3. Host, unless it was tried first.
+  if (!gpu_spoken_for && land_in_host()) { return out; }
   return nullptr;
 }
 

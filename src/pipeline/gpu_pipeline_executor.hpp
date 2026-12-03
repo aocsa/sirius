@@ -124,6 +124,13 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
    */
   [[nodiscard]] executor_metrics get_metrics() const noexcept;
 
+  /// Whether a task is waiting for a reservation in this executor's memory space. The memory
+  /// that evictions free meanwhile is meant for it (see transport::options::gpu_spoken_for).
+  [[nodiscard]] bool has_task_waiting_for_memory() const noexcept
+  {
+    return _tasks_waiting_for_memory.load(std::memory_order_relaxed) != 0;
+  }
+
   /**
    * @brief Return the effective executor configuration after scheduler derivation.
    */
@@ -175,6 +182,8 @@ class gpu_pipeline_executor : public sirius::parallel::itask_executor {
     std::make_shared<sirius::event::query_event_publisher>()};
   sirius::creator::task_creator* _task_creator{nullptr};
   std::atomic<size_t> _tasks_executed{0};
+  /// Tasks whose reservation did not fit at once and is not settled yet.
+  std::atomic<size_t> _tasks_waiting_for_memory{0};
 };
 
 }  // namespace pipeline

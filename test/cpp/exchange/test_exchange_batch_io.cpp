@@ -365,6 +365,27 @@ TEST_CASE("a landing with no room anywhere is refused, not waited for", "[exchan
           out->header(), *env().gpu, nullptr, ::cuda::stream_ref{stream.value()}) == nullptr);
 }
 
+TEST_CASE("a landing leaves a GPU that is spoken for to others and goes to host memory",
+          "[exchange][batch_io]")
+{
+  rmm::cuda_stream stream;
+  auto batch = gpu_batch(sample_table(1000));
+  auto out   = outgoing_batch::make(batch, ::cuda::stream_ref{stream.value()});
+  REQUIRE(out.has_value());
+  auto const ref = ::cuda::stream_ref{stream.value()};
+
+  // The GPU has room, and the batch still lands in host memory.
+  auto landing = incoming_batch::land(out->header(), *env().gpu, env().host, ref, true);
+  REQUIRE(landing != nullptr);
+  CHECK(landing->tier() == Tier::HOST);
+
+  // Without room in host memory (here: no host space) the batch lands on the GPU, as it would
+  // have: the landing is never refused for the GPU's sake.
+  landing = incoming_batch::land(out->header(), *env().gpu, nullptr, ref, true);
+  REQUIRE(landing != nullptr);
+  CHECK(landing->tier() == Tier::GPU);
+}
+
 TEST_CASE("a batch no tier could ever hold fails at once, naming its size", "[exchange][batch_io]")
 {
   rmm::cuda_stream stream;
