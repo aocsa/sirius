@@ -19,6 +19,7 @@
 #include "exchange/transport.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+#include <functional>
 #include <memory>
 #include <set>
 
@@ -75,6 +76,11 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
 
   [[nodiscard]] exchange::stream_id stream() const noexcept { return _stream; }
   [[nodiscard]] bool ordered() const noexcept;
+
+  /// Runs @p ended once every sender has ended the stream on this worker, or at once when they
+  /// already have. It may run on the thread that delivers the last end, under the exchange
+  /// service's lock, so it must not call into the service.
+  void on_all_ended(std::function<void()> ended);
 
   /// Unordered arrivals land in this source's port repository, where they can be spilled, only
   /// while @p lifecycle grants this query work; once it stops, arrivals are dropped. Without

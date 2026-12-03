@@ -44,6 +44,10 @@ class sirius_engine;
 class sirius_prepared_statement_data;
 }  // namespace sirius
 
+namespace sirius::op {
+class sirius_physical_exchange_source;
+}  // namespace sirius::op
+
 namespace sirius::exec {
 
 /// An input that arrives through exchange `exchange_id` of the fragment's query, from
@@ -51,6 +55,12 @@ namespace sirius::exec {
 struct exchange_input {
   std::uint32_t exchange_id;
   std::size_t sender_count;
+  /// Set: this fragment tells the input's senders when to start, and a sender whose output has
+  /// exchange_output::waits_for_receivers waits for it. Empty: when the fragment starts to run.
+  /// With exchange ids: once those inputs of this fragment have ended on this worker. A join's
+  /// probe input names the inputs its builds read, so its rows arrive when the join can take
+  /// them instead of piling up behind the build.
+  std::optional<std::vector<std::uint32_t>> opens_after{};
 };
 
 /// A fragment's output sent through exchange `exchange_id` of its query, to the workers `routing`
@@ -58,6 +68,9 @@ struct exchange_input {
 struct exchange_output {
   std::uint32_t exchange_id;
   op::exchange_spec routing;
+  /// The fragment starts to run once every worker it sends to has opened the exchange
+  /// (exchange_input::opens_after).
+  bool waits_for_receivers{false};
 };
 
 /// The exchange a fragment's edges go through, and the query they belong to: the number the host
@@ -258,6 +271,8 @@ class streaming_fragment {
   std::atomic<phase> _phase{phase::declared};
   // Pinned-table registry epoch the plan was generated against; run() rejects a changed one.
   std::uint64_t _planned_pin_epoch{0};
+  /// The plan's EXCHANGE_SOURCE of each exchange input, by exchange id.
+  std::map<std::uint32_t, op::sirius_physical_exchange_source*> _exchange_sources;
   duckdb::vector<sirius::logical_type> _sink_types;
 };
 

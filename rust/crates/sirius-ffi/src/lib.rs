@@ -27,7 +27,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::path::Path;
 
-use arrow_array::ffi_stream::{RecordBatchStreamReader, FFI_ArrowArrayStream};
+use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::SchemaRef;
 use cxx::{Exception, UniquePtr, let_cxx_string};
@@ -432,6 +432,28 @@ impl Fragment<'_> {
         self.inner
             .pin_mut()
             .declare_exchange_output(exchange_id, mode, &key_columns, &target_workers)
+    }
+
+    /// This fragment tells the senders of exchange input `stream_id` when to start: when it
+    /// starts to run, or, with `after_exchange_ids`, once those exchange inputs of this fragment
+    /// have ended on this worker. A join's probe input names the inputs its builds read. A sender
+    /// hears it only with [`wait_for_exchange_receivers`](Self::wait_for_exchange_receivers).
+    pub fn open_exchange_input(
+        &mut self,
+        stream_id: u64,
+        after_exchange_ids: &[u32],
+    ) -> Result<(), Exception> {
+        let mut after = cxx::CxxVector::<u32>::new();
+        for id in after_exchange_ids {
+            after.pin_mut().push(*id);
+        }
+        self.inner.pin_mut().open_exchange_input(stream_id, &after)
+    }
+
+    /// `run` starts once every worker the exchange output sends to has opened the exchange with
+    /// [`open_exchange_input`](Self::open_exchange_input).
+    pub fn wait_for_exchange_receivers(&mut self) -> Result<(), Exception> {
+        self.inner.pin_mut().wait_for_exchange_receivers()
     }
 
     /// Plan `substrait_plan` against the declared streams.

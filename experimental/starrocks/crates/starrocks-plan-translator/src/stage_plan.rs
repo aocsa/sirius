@@ -776,6 +776,74 @@ fn node_type_name(node_type: TPlanNodeType) -> String {
     name.to_string()
 }
 
+/// For each `EXCHANGE_NODE` of `instance`'s plan that a join probes: its node id, and the node
+/// ids of the `EXCHANGE_NODE`s the builds of the joins above it read, outermost join first. A join's
+/// first child is its probe side. An exchange under a node with several children that is not a
+/// join (a union) is nobody's probe input.
+pub fn probe_inputs(instance: &TExecPlanFragmentParams) -> Vec<(i32, Vec<i32>)> {
+    let mut probes = Vec::new();
+    let nodes = plan_nodes(instance);
+    if !nodes.is_empty() {
+        follow_probe_side(nodes, 0, &mut probes);
+    }
+    probes
+}
+
+/// The index after the subtree that starts at `start` in the preorder list `nodes`.
+fn subtree_end(nodes: &[TPlanNode], start: usize) -> usize {
+    let mut open = 1;
+    let mut at = start;
+    while open > 0 && at < nodes.len() {
+        open += usize::try_from(nodes[at].num_children).unwrap_or(0);
+        open -= 1;
+        at += 1;
+    }
+    at
+}
+
+/// Walks from `start` down the probe sides of its joins, and records the exchange at the end
+/// with the exchanges under the build sides passed on the way. Each build side is walked the
+/// same way for the joins inside it.
+fn follow_probe_side(nodes: &[TPlanNode], start: usize, probes: &mut Vec<(i32, Vec<i32>)>) {
+    let mut builds = Vec::new();
+    let mut at = start;
+    while let Some(node) = nodes.get(at) {
+        let is_join = matches!(
+            node.node_type,
+            TPlanNodeType::HASH_JOIN_NODE
+                | TPlanNodeType::NESTLOOP_JOIN_NODE
+                | TPlanNodeType::CROSS_JOIN_NODE
+        );
+        if node.node_type == TPlanNodeType::EXCHANGE_NODE {
+            if !builds.is_empty() {
+                probes.push((node.node_id, builds));
+            }
+            return;
+        }
+        if is_join && node.num_children == 2 {
+            let build = subtree_end(nodes, at + 1);
+            let end = subtree_end(nodes, build).min(nodes.len());
+            builds.extend(
+                nodes[build.min(end)..end]
+                    .iter()
+                    .filter(|node| node.node_type == TPlanNodeType::EXCHANGE_NODE)
+                    .map(|node| node.node_id),
+            );
+            follow_probe_side(nodes, build, probes);
+            at += 1;
+        } else if node.num_children == 1 {
+            at += 1;
+        } else {
+            let mut child = at + 1;
+            for _ in 0..node.num_children {
+                follow_probe_side(nodes, child, probes);
+                child = subtree_end(nodes, child);
+            }
+            return;
+        }
+    }
+}
+
 fn plan_nodes(instance: &TExecPlanFragmentParams) -> &[TPlanNode] {
     let plan = instance.fragment.as_ref().and_then(|f| f.plan.as_ref());
     plan.map_or(&[], |plan| plan.nodes.as_slice())

@@ -288,6 +288,17 @@ output goes to, and every fragment of a query carries the host's number for it, 
 the streams. No fragment's end retires the query: the host ends it on each worker, or aborts it
 (see [Exchange edges](streaming-fragments.md#exchange-edges)).
 
+The fragments of a query start together on every worker, so the senders of a join's probe side
+can run before its build side has arrived, and the receivers then hold the probe rows on the
+GPU, on host and on disk. The host can order them (`src/exchange/input_gate.*`). A receiving
+fragment opens each exchange input for its senders (`exchange_input::opens_after`): when it
+starts to run, or, for a join's probe input, once the inputs its builds read have ended on that
+worker. A sending fragment whose output has `exchange_output::waits_for_receivers` starts to run
+when every worker it sends to has opened the exchange. The signal is the end of a second stream
+of the exchange, sent from each receiving worker to every worker, so a receiver need not know where
+its senders run. A fragment that ends opens what it had not, and an aborted query wakes the
+senders that wait.
+
 ### Collectives (`src/exchange/all_gather.*`)
 
 `all_gather()` sends one small table from every worker to every worker and blocks until all have

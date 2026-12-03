@@ -651,6 +651,13 @@ fn build_fragment<'ctx>(
                 .map_err(|err| {
                     format!("failed to declare stream {stream_id} as an exchange input: {err}")
                 })?;
+            let after = exchange_builds_of(request, schema.node_id)
+                .iter()
+                .map(|node_id| exchange_id_of(*node_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            fragment
+                .open_exchange_input(stream_id, &after)
+                .map_err(|err| format!("failed to open exchange input {stream_id}: {err}"))?;
             sender_rows.push(vec![None]);
             continue;
         }
@@ -748,6 +755,10 @@ fn build_fragment<'ctx>(
                     output.node_id
                 )
             })?;
+        // The receivers say when to start: a join's probe side after its build has arrived.
+        fragment
+            .wait_for_exchange_receivers()
+            .map_err(|err| format!("failed to wait for exchange {}: {err}", output.node_id))?;
     }
 
     fragment
@@ -938,6 +949,16 @@ fn exchange_senders_of(request: &ExecuteRequest, node_id: i32) -> Option<u32> {
         .iter()
         .find(|(id, _)| *id == node_id)
         .map(|(_, senders)| *senders)
+}
+
+/// The exchange inputs that the senders of probe input `node_id` wait for; none for an input
+/// that no join probes.
+fn exchange_builds_of(request: &ExecuteRequest, node_id: i32) -> &[i32] {
+    request
+        .exchange
+        .as_ref()
+        .and_then(|edges| edges.probes.iter().find(|(id, _)| *id == node_id))
+        .map_or(&[], |(_, builds)| builds.as_slice())
 }
 
 fn exchange_id_of(node_id: i32) -> Result<u32, String> {
@@ -1677,6 +1698,7 @@ mod tests {
                     exchange: Some(ExchangeEdges {
                         query: QUERY,
                         inputs,
+                        probes: Vec::new(),
                         output,
                     }),
                     respond,

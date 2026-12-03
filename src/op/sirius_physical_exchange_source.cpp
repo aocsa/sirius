@@ -31,6 +31,7 @@
 #include <cucascade/data/data_repository.hpp>
 
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -64,6 +65,8 @@ struct sirius_physical_exchange_source::state {
   cucascade::memory::memory_space* gpu = nullptr;
   /// Whether a task has taken any batch from this source.
   bool delivered = false;
+  /// Run once, when the last sender ends.
+  std::function<void()> ended_callback;
 
   state(std::variant<std::set<exchange::worker_t>, std::size_t> expected, bool is_ordered)
     : senders(std::move(expected)), ordered(is_ordered)
@@ -160,12 +163,15 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
   void on_end(exchange::worker_t from) override
   {
     bool done = false;
+    std::function<void()> ended;
     {
       std::lock_guard lock{s->mutex};
       if (!s->expects(from)) { return; }
       s->ended.insert(from);
       done = s->all_ended();
+      if (done) { ended = std::exchange(s->ended_callback, nullptr); }
     }
+    if (ended) { ended(); }
     // Only schedules: finishing the pipeline here would finalize its operators on the transport's
     // engine thread, stalling every query's streams. The task creator re-checks the pipeline on
     // its own thread when it finds nothing left to run.
@@ -244,6 +250,18 @@ sirius_physical_exchange_source::sirius_physical_exchange_source(
 sirius_physical_exchange_source::~sirius_physical_exchange_source() { _service->detach(_stream); }
 
 bool sirius_physical_exchange_source::ordered() const noexcept { return _state->ordered; }
+
+void sirius_physical_exchange_source::on_all_ended(std::function<void()> ended)
+{
+  {
+    std::lock_guard lock{_state->mutex};
+    if (!_state->all_ended()) {
+      _state->ended_callback = std::move(ended);
+      return;
+    }
+  }
+  ended();
+}
 
 void sirius_physical_exchange_source::set_query_lifecycle(exec::query_lifecycle_registry& lifecycle)
 {

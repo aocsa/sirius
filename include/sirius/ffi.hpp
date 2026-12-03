@@ -527,6 +527,20 @@ class SIRIUS_FFI_EXPORT Fragment {
                                const std::vector<std::uint32_t>& key_columns,
                                const std::vector<std::uint32_t>& target_workers);
 
+  /// This fragment tells the senders of exchange input `stream_id` when to start: when it starts
+  /// to run, or, with `after_exchange_ids`, once those exchange inputs of this fragment have
+  /// ended on this worker. A join's probe input names the inputs its builds read, so the probe's
+  /// rows arrive when the join can take them. A sender hears it only with
+  /// wait_for_exchange_receivers().
+  /// @throws after build(), or before declare_exchange_input() of `stream_id`.
+  void open_exchange_input(std::uint64_t stream_id,
+                           const std::vector<std::uint32_t>& after_exchange_ids);
+
+  /// run() starts once every worker the exchange output sends to has opened the exchange with
+  /// open_exchange_input(): never, if a receiving fragment does not call it.
+  /// @throws after build(), or before declare_exchange_output().
+  void wait_for_exchange_receivers();
+
   /// Lower and plan `substrait_plan` against the declared streams.
   /// Creates a temporary view `sirius_stream_<id>` on this fragment's connection for each
   /// declared input stream, so other fragments may read the same stream id. A failed build()

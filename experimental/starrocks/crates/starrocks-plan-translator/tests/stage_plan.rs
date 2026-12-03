@@ -8,10 +8,13 @@
 //! `weather-4cn` is `SELECT RainToday, count(*) FROM FILES(...) GROUP BY RainToday` on 4 CNs with
 //! `parallel_exchange_instance_num = 2`, recorded whole: 4 leaf, 2 merge and 1 gather instance.
 
-use starrocks_plan_translator::stage_plan::{StagePlan, StagePlanError, describe_instance};
+use starrocks_plan_translator::stage_plan::{
+    StagePlan, StagePlanError, describe_instance, probe_inputs,
+};
 use starrocks_thrift::data_sinks::TDataStreamSink;
 use starrocks_thrift::internal_service::{TExecPlanFragmentParams, TPlanFragmentExecParams};
 use starrocks_thrift::partitions::TPartitionType;
+use starrocks_thrift::plan_nodes::TPlanNodeType;
 use starrocks_thrift::types::TUniqueId;
 use thrift::protocol::{TBinaryInputProtocol, TSerializable};
 
@@ -336,4 +339,81 @@ fn a_partition_type_the_cn_refuses_has_no_mode() {
             partition: TPartitionType::RANGE_PARTITIONED
         }
     );
+}
+
+/// The merge instance with its plan replaced by nodes of the given `(node id, type, children)`,
+/// in preorder.
+fn with_plan(shape: &[(i32, TPlanNodeType, i32)]) -> TExecPlanFragmentParams {
+    let mut instance = recorded().swap_remove(MERGE);
+    let plan = instance.fragment.as_mut().unwrap().plan.as_mut().unwrap();
+    let template = plan.nodes[0].clone();
+    plan.nodes = shape
+        .iter()
+        .map(|&(node_id, node_type, num_children)| {
+            let mut node = template.clone();
+            node.node_id = node_id;
+            node.node_type = node_type;
+            node.num_children = num_children;
+            node
+        })
+        .collect();
+    instance
+}
+
+const JOIN: TPlanNodeType = TPlanNodeType::HASH_JOIN_NODE;
+const EXCHANGE: TPlanNodeType = TPlanNodeType::EXCHANGE_NODE;
+const SCAN: TPlanNodeType = TPlanNodeType::HDFS_SCAN_NODE;
+const AGGREGATE: TPlanNodeType = TPlanNodeType::AGGREGATION_NODE;
+
+#[test]
+fn a_joins_probe_exchange_waits_for_its_build_exchange() {
+    let plan = with_plan(&[
+        (20, AGGREGATE, 1),
+        (19, JOIN, 2),
+        (2, EXCHANGE, 0),
+        (10, EXCHANGE, 0),
+    ]);
+    assert_eq!(probe_inputs(&plan), vec![(2, vec![10])]);
+}
+
+#[test]
+fn a_probe_exchange_under_several_joins_waits_for_every_build_above_it() {
+    let plan = with_plan(&[
+        (30, JOIN, 2),
+        (29, JOIN, 2),
+        (28, JOIN, 2),
+        (6, EXCHANGE, 0),
+        (8, EXCHANGE, 0),
+        (12, EXCHANGE, 0),
+        (16, EXCHANGE, 0),
+    ]);
+    assert_eq!(probe_inputs(&plan), vec![(6, vec![16, 12, 8])]);
+}
+
+#[test]
+fn a_join_inside_a_build_side_has_its_own_probe_exchange() {
+    let plan = with_plan(&[
+        (9, JOIN, 2),
+        (1, EXCHANGE, 0),
+        (8, JOIN, 2),
+        (2, EXCHANGE, 0),
+        (3, EXCHANGE, 0),
+    ]);
+    assert_eq!(probe_inputs(&plan), vec![(2, vec![3]), (1, vec![2, 3])]);
+}
+
+#[test]
+fn only_an_exchange_that_a_join_probes_waits() {
+    let scan_probes = with_plan(&[(9, JOIN, 2), (1, SCAN, 0), (2, EXCHANGE, 0)]);
+    assert_eq!(probe_inputs(&scan_probes), vec![]);
+    let scan_builds = with_plan(&[(9, JOIN, 2), (1, EXCHANGE, 0), (2, SCAN, 0)]);
+    assert_eq!(probe_inputs(&scan_builds), vec![]);
+    let no_join = with_plan(&[(9, AGGREGATE, 1), (1, EXCHANGE, 0)]);
+    assert_eq!(probe_inputs(&no_join), vec![]);
+    let union = with_plan(&[
+        (9, TPlanNodeType::UNION_NODE, 2),
+        (1, EXCHANGE, 0),
+        (2, EXCHANGE, 0),
+    ]);
+    assert_eq!(probe_inputs(&union), vec![]);
 }

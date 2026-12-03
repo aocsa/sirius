@@ -19,8 +19,10 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exchange/fragment_edges.hpp"
+#include "exchange/input_gate.hpp"
 #include "exec/exchange_staging.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_exchange_source.hpp"
 #include "op/sirius_physical_result_collector.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
@@ -248,6 +250,7 @@ streaming_fragment::streaming_fragment(duckdb::ClientContext& context, fragment_
     throw sirius::invalid_input_exception("streaming_fragment: a plan source is required");
   }
   exchange::validate_fragment_edges(_spec);
+  exchange::validate_input_gates(_spec);
   if (_spec.partitioning.has_value() && _spec.outputs.size() < 2) {
     throw sirius::invalid_input_exception(
       "streaming_fragment: a partition spec needs at least two output streams; this fragment has " +
@@ -311,7 +314,11 @@ void streaming_fragment::register_sources()
                                             " was declared but the plan does not read it");
     }
     // Nothing in this process feeds an exchange source, so the session has no part in it.
-    if (input.exchange) { continue; }
+    if (input.exchange) {
+      _exchange_sources.emplace(input.exchange->exchange_id,
+                                &built->Cast<op::sirius_physical_exchange_source>());
+      continue;
+    }
     _session.add_source(id, built->Cast<op::sirius_physical_streaming_source>());
   }
 }
@@ -476,6 +483,8 @@ void streaming_fragment::run()
   }
   std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
   try {
+    // Before the window opens: a fragment that waits for its receivers holds no admission.
+    exchange::wait_for_receivers(_spec);
     window.emplace(sirius_ctx, _context, kFragmentQueryLabel);
     if (sirius_ctx.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
       throw sirius::invalid_input_exception(
@@ -487,6 +496,7 @@ void streaming_fragment::run()
     _engine->initialize(std::move(_plan_root));
     auto const abort_watch =
       exchange::fail_on_query_abort(_spec, sirius_ctx.window_completion(window->query_id()));
+    auto const opening = exchange::open_inputs(_spec, _exchange_sources);
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);

@@ -170,6 +170,9 @@ pub struct ExchangeEdges {
     pub query: u64,
     /// Each `EXCHANGE_NODE` the plan reads, with the number of workers that send to it.
     pub inputs: Vec<(i32, u32)>,
+    /// Each `EXCHANGE_NODE` a join probes, with the `EXCHANGE_NODE`s its senders wait for: the
+    /// ones the join's builds read. The senders of every other input start with the fragment.
+    pub probes: Vec<(i32, Vec<i32>)>,
     pub output: Option<ExchangeOutput>,
 }
 

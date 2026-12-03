@@ -1944,6 +1944,7 @@ impl SiriusComputeNodeService {
         let edges = (!inputs.is_empty() || output.is_some()).then(|| ExchangeEdges {
             query: exchange_query_number(query),
             inputs,
+            probes: stage_plan::probe_inputs(&params),
             output,
         });
         if let Some(edges) = &edges {
@@ -8023,6 +8024,7 @@ mod tests {
         ExchangeEdges {
             query: WEATHER_QUERY,
             inputs: inputs.to_vec(),
+            probes: Vec::new(),
             output,
         }
     }

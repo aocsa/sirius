@@ -1234,6 +1234,27 @@ void Fragment::declare_exchange_output(std::uint32_t exchange_id,
   impl_->exchange_output = sirius::exec::exchange_output{exchange_id, std::move(routing)};
 }
 
+void Fragment::open_exchange_input(std::uint64_t stream_id,
+                                   const std::vector<std::uint32_t>& after_exchange_ids)
+{
+  impl_->require_not_built("open_exchange_input");
+  auto const input = impl_->inputs.find(stream_id);
+  if (input == impl_->inputs.end() || !input->second.exchange) {
+    throw sirius::invalid_input_exception("Fragment: input stream " + std::to_string(stream_id) +
+                                          " is not an exchange input");
+  }
+  input->second.exchange->opens_after = after_exchange_ids;
+}
+
+void Fragment::wait_for_exchange_receivers()
+{
+  impl_->require_not_built("wait_for_exchange_receivers");
+  if (!impl_->exchange_output) {
+    throw sirius::invalid_input_exception("Fragment: no exchange output to wait for");
+  }
+  impl_->exchange_output->waits_for_receivers = true;
+}
+
 void Fragment::build(const std::string& substrait_plan)
 {
   impl_->require_not_built("build");

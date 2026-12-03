@@ -261,6 +261,19 @@ mod ffi {
             target_workers: &CxxVector<u32>,
         ) -> Result<()>;
 
+        /// Tell the senders of exchange input `stream_id` when to start: at
+        /// this fragment's start, or once its exchange inputs
+        /// `after_exchange_ids` have ended on this worker.
+        fn open_exchange_input(
+            self: Pin<&mut Fragment>,
+            stream_id: u64,
+            after_exchange_ids: &CxxVector<u32>,
+        ) -> Result<()>;
+
+        /// Start `run` once every worker the exchange output sends to has
+        /// opened the exchange.
+        fn wait_for_exchange_receivers(self: Pin<&mut Fragment>) -> Result<()>;
+
         /// Plan `substrait_plan` against the declared streams.
         fn build(self: Pin<&mut Fragment>, substrait_plan: &CxxString) -> Result<()>;
 

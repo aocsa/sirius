@@ -516,3 +516,84 @@ TEST_CASE_METHOD(fixture,
   refused([](auto& spec) { spec.edges->query = 0; }, "is not between 1 and");
   refused([](auto& spec) { spec.edges->query = std::uint64_t{1} << 44; }, "is not between 1 and");
 }
+
+TEST_CASE("a join's probe sender starts once the build input has ended at the receiver",
+          "[exchange][fragment_edges]")
+{
+  sirius::test::scratch_dir scratch("fragment_edges_probe_after_build");
+  auto const engine = sirius::test::open_sirius_db(
+    nullptr,
+    sirius::test::write_config_admitting(
+      sirius::test::integration_config_path(), 3, scratch.path() / "three_queries.yaml"));
+  fixture receiving(*engine);
+  fixture probing(*engine);
+  fixture building(*engine);
+  auto const first_lines = "SELECT * FROM " + building.lineitem + " WHERE l_linenumber = 1";
+  // Every column of both inputs: a stream read takes no projection.
+  std::string const join_of =
+    "SELECT p.l_orderkey, p.l_linenumber, p.l_extendedprice, b.l_extendedprice AS build_price "
+    "FROM ";
+  std::string const join_on =
+    " b ON p.l_orderkey = b.l_orderkey AND p.l_linenumber = b.l_linenumber";
+  auto const expected =
+    receiving.answer(join_of + receiving.lineitem + " p JOIN (" + first_lines + ")" + join_on);
+  workers c(1, receiving.gpu());
+  constexpr std::uint64_t query = 21;
+  auto const waiting_sender     = [&](fixture& f, std::string const& sql, std::uint32_t exchange) {
+    fragment_spec spec;
+    spec.plan_source     = sirius::test::sql_plan_source(sql);
+    spec.exchange_output = exchange_output{exchange, gather_to(0), /*waits_for_receivers=*/true};
+    spec.edges           = exchange_edges{c.all[0].service, query};
+    return std::make_unique<streaming_fragment>(*f.con->context, std::move(spec));
+  };
+  auto const still_waits = [](std::future<void>& run) {
+    return run.wait_for(std::chrono::milliseconds{300}) == std::future_status::timeout;
+  };
+
+  receiving.in_transaction([&] {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(
+      join_of + "sirius_stream_source(0) p JOIN sirius_stream_source(1)" + join_on);
+    spec.inputs[0]                       = fixture::lineitem_input(/*exchange_id=*/3, 1);
+    spec.inputs[0].exchange->opens_after = std::vector<std::uint32_t>{4};
+    spec.inputs[1]                       = fixture::lineitem_input(/*exchange_id=*/4, 1);
+    spec.inputs[1].exchange->opens_after = std::vector<std::uint32_t>{};
+    spec.edges                           = exchange_edges{c.all[0].service, query};
+    auto to = std::make_unique<streaming_fragment>(*receiving.con->context, std::move(spec));
+    to->build();
+    probing.in_transaction([&] {
+      auto probe = waiting_sender(probing, "SELECT * FROM " + probing.lineitem, 3);
+      probe->build();
+      auto probed = std::async(std::launch::async, [&] { probe->run(); });
+      CHECK(still_waits(probed));  // no receiver runs yet
+      auto received = start_receiver(*to, c, 0, query);
+      CHECK(still_waits(probed));  // the receiver runs, and its build input has not ended
+      building.in_transaction([&] {
+        auto build = waiting_sender(building, first_lines, 4);
+        build->build();
+        build->run();
+      });
+      probed.get();
+      received.get();
+    });
+    auto result = to->take_result();
+    REQUIRE_FALSE(result->HasError());
+    CHECK(sorted_rows(*result) == expected);
+  });
+}
+
+TEST_CASE_METHOD(fixture,
+                 "an exchange input opens only after other exchange inputs of its fragment",
+                 "[exchange][fragment_edges]")
+{
+  workers c(1, gpu());
+  fragment_spec spec;
+  spec.plan_source = sirius::test::sql_plan_source("SELECT * FROM sirius_stream_source(0)");
+  spec.inputs[0]   = lineitem_input(/*exchange_id=*/3, 1);
+  spec.edges       = exchange_edges{c.all[0].service, 5};
+  for (auto const after : {std::uint32_t{3}, std::uint32_t{4}}) {
+    spec.inputs[0].exchange->opens_after = std::vector<std::uint32_t>{after};
+    CHECK_THROWS_WITH(std::make_unique<streaming_fragment>(*con->context, spec),
+                      ContainsSubstring("is not another exchange input of the fragment"));
+  }
+}

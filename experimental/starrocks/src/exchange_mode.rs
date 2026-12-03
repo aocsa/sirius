@@ -323,6 +323,7 @@ mod tests {
         ExchangeEdges {
             query: 1,
             inputs: inputs.iter().map(|node_id| (*node_id, 2)).collect(),
+            probes: Vec::new(),
             output: output.map(|node_id| ExchangeOutput {
                 node_id,
                 routing: ExchangeRouting::Gather,
