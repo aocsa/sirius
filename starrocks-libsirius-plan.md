@@ -805,5 +805,33 @@ filters the `lineitem` scan with the Bloom of those orders, which keep 3% of all
 joins the suppliers last. Here `lineitem` meets the suppliers first, and 36 billion rows go
 through that join. With the reduced orders side broadcast instead of shuffled, Q5 takes 183 s
 and writes 1,088 GiB to disk: the `lineitem` scan and its first join run before the second
-join's build has arrived. The gate holds a probe input that comes through an exchange, not a
+join's build has arrived. The gate held a probe input that comes through an exchange, not a
 scan in the join's own fragment.
+
+**A scan that a join probes now waits too (`98b119133`).** A fragment finds, in its own plan,
+each scan that a hash join probes while an exchange input feeds the build side of that join or
+of a join above it, and creates no task for the scan until those inputs have ended on the rank
+(`exchange_edges::holds_probe_scans`, which the CN sets for every exchange-mode fragment).
+At SF30000 (jobs 29443, 29444 and 29447):
+
+| Query | Before the hold (s) | With the hold (s) | d-sirius (s) |
+|---|---:|---:|---:|
+| Q5, reduced orders side broadcast | 183 | 52.6, 53.8, 51.2 | 42.1 |
+| Q5, reduced orders side shuffled | 71.4, 73.1 | 107.5, 73.2, 67.3 | 42.1 |
+| Q9, hinted | 80.6, 96.8 | 95.5 | 62.5 |
+| Q8, hinted | 68.7, 59.1 | 67.2 | 55.5 |
+| Q17, rewritten | 55.8, 54.6 (before the gate) | 68.9 | 34.9 |
+| Q18, rewritten | 44.4, 44.6 | 47.0 | 20.1 |
+| Q3, FE's plan | 48.7 | 48.7 | 36.7 |
+| Q4, FE's plan | 31.5 | 36.5 | 15.8 |
+
+- The broadcast form of Q5 no longer writes to disk (74 GiB to host, none to disk, no task
+  retried) and is the fastest form of Q5 here, 1.2 times d-sirius.
+- The shuffled form's 107.5 s is one run of three, with 30 GiB written to disk in its last
+  join; the other two runs are as before.
+- Rewritten Q17 was not run with the gate alone. Its two `lineitem` scans now run one after the
+  other, because the outer one is the probe side of a join whose build is the aggregate over
+  the inner one: that is the likely cause of its 14 s, not checked.
+- All 22 queries return DuckDB's rows at SF100 on the x86 host, the full C++ suite passes
+  (in a first run the NIXL connect test timed out once, and it passes alone), and the CN's
+  223 tests pass.
