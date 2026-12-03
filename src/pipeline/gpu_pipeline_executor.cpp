@@ -25,6 +25,7 @@
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
+#include "pipeline/growing_reservation.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/task_request.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
@@ -292,21 +293,11 @@ void gpu_pipeline_executor::process_task(
 
       reservation.reset();  // release partial reservation before downgrade
 
-      std::unique_ptr<cucascade::memory::reservation> new_reservation;
-      auto* mem_space = _memory_space;
-      size_t freed    = 0;
-      std::mutex reservation_mutex;
+      // The task keeps what each eviction frees for it (see growing_reservation).
+      growing_reservation growing{*_memory_space, bytes_needs};
+      size_t freed = 0;
       try {
-        freed =
-          _downgrade_executor
-            ->request_downgrade([mem_space, bytes_needs, &new_reservation, &reservation_mutex]() {
-              std::lock_guard<std::mutex> lock(reservation_mutex);
-              if (new_reservation) { return true; }
-              auto res = mem_space->make_reservation_or_null(bytes_needs);
-              if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
-              return new_reservation != nullptr;
-            })
-            .get();
+        freed = _downgrade_executor->request_downgrade([&growing] { return growing.grow(); }).get();
       } catch (const std::exception& e) {
         if (_query_lifecycle.report_failure(std::current_exception(),
                                             pipe ? pipe->get_query_id() : make_query_id(0))) {
@@ -326,10 +317,13 @@ void gpu_pipeline_executor::process_task(
         return;
       }
 
-      if (new_reservation) {
-        reservation = std::move(new_reservation);
+      auto grown = growing.take();
+      if (grown && grown->size() >= bytes_needs) {
+        reservation = std::move(grown);
       } else {
-        // Predicate never succeeded — try one final reservation attempt
+        // Predicate never succeeded. What was taken goes back, and one final attempt starts
+        // from what is free, as it did when the request held nothing.
+        grown.reset();
         reservation = _memory_space->make_reservation(bytes_needs);
       }
 
