@@ -25,6 +25,7 @@
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "pipeline/completion_handler.hpp"
+#include "pipeline/growing_reservation.hpp"
 #include "pipeline/oom_reschedule_exception.hpp"
 #include "pipeline/task_request.hpp"
 #include "telemetry-bridge/gen/quent.hpp"
@@ -753,20 +754,11 @@ std::unique_ptr<cucascade::memory::reservation> gpu_pipeline_executor::acquire_r
 
   reservation.reset();  // release partial reservation before downgrade
 
-  std::unique_ptr<cucascade::memory::reservation> new_reservation;
-  auto* mem_space = _memory_space;
-  size_t freed    = 0;
-  std::mutex reservation_mutex;
+  // The task keeps what each eviction frees for it (see growing_reservation).
+  growing_reservation growing{*_memory_space, bytes_needs};
+  size_t freed = 0;
   try {
-    freed = _downgrade_executor
-              ->request_downgrade([mem_space, bytes_needs, &new_reservation, &reservation_mutex]() {
-                std::lock_guard<std::mutex> lock(reservation_mutex);
-                if (new_reservation) { return true; }
-                auto res = mem_space->make_reservation_or_null(bytes_needs);
-                if (res && res->size() >= bytes_needs) { new_reservation = std::move(res); }
-                return new_reservation != nullptr;
-              })
-              .get();
+    freed = _downgrade_executor->request_downgrade([&growing] { return growing.grow(); }).get();
   } catch (const std::exception& e) {
     if (_query_lifecycle.report_failure(std::current_exception(), query_id)) { throw; }
     // The downgrade request failed or was cancelled. This task cannot get its reservation, so
@@ -782,15 +774,21 @@ std::unique_ptr<cucascade::memory::reservation> gpu_pipeline_executor::acquire_r
     return nullptr;
   }
 
-  if (new_reservation) {
-    reservation = std::move(new_reservation);
-  } else if (on_worker) {
-    // Predicate never succeeded: wait for the running tasks, then take what there is.
-    reservation = wait_or_partial();
-    if (!reservation && cancelled()) { return nullptr; }
+  auto grown = growing.take();
+  if (grown && grown->size() >= bytes_needs) {
+    reservation = std::move(grown);
   } else {
-    // Predicate never succeeded — try one final reservation attempt
-    reservation = _memory_space->make_reservation(bytes_needs);
+    // Short of whole, what was taken goes back: the waits below start from what is free, as
+    // they did when the request held nothing.
+    grown.reset();
+    if (on_worker) {
+      // Predicate never succeeded: wait for the running tasks, then take what there is.
+      reservation = wait_or_partial();
+      if (!reservation && cancelled()) { return nullptr; }
+    } else {
+      // Predicate never succeeded — try one final reservation attempt
+      reservation = _memory_space->make_reservation(bytes_needs);
+    }
   }
 
   // One INFO line per executor-driven (reserve-path) downgrade. The shortfall
