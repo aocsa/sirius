@@ -777,3 +777,17 @@ on `presto-gb200-gcn-01`. GiB are summed over the 4 CNs.
   (`GPU_SCAN -> DYNAMIC_FILTER -> EXCHANGE_SINK`); here the engine wires it after the exchange
   source. Sending the filter to the senders is the open part of step 14's runtime filters.
 - All 22 queries return DuckDB's rows at SF100 on the x86 host with the change.
+- The full C++ suite passes on `d56bcc6c9`, and the CN's 223 tests pass.
+
+**The filter before the exchange was built and taken out again.** `726e4a791` had an inner join
+send its Bloom filters with the start signal, and a sender drop, from the rows it routes to a
+rank, those that rank's filter rejects. It returned the right rows at SF100, and at SF30000 the
+Blooms reached the senders (2.2 GB each for Q3's `lineitem`). One run of each query with it
+(job 29401) shows no gain over the gate alone: Q3 46.1 s against 48.7 s, hinted Q5 149.7 s
+against 140.4 s, hinted Q9 96.8 s against 80.6 s, Q7 484 s against 413 s. With the gate, Q3 is
+bound by its `lineitem` scan, which runs from 8 s to 44 s with or without the filter. Hinted Q5
+is bound by the stage that scans `lineitem` and probes the broadcast suppliers: on its own it
+runs 100 to 138 s before the last row is sent, against 42.1 s for all of Q5 in d-sirius. That
+stage is one fragment, so the cause is inside the engine's run of it and not at an exchange; it
+was not analysed. The reference ran with `SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1`, which this
+branch's engine does not have.
