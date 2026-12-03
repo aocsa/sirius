@@ -841,7 +841,7 @@ own plans, and the 9 hinted or rewritten forms, each twice, on `presto-gb200-gcn
 gate and the scan hold (`98b119133`), against d-sirius's `v2-sf30k-n1-nogds-gcn02`. Q5's hinted
 form is the one with d-sirius's builds and the reduced `orders` side broadcast. Times in
 seconds; "Best" is the fastest passing run of either form, and every passing run returned the
-expected rows (Q3 and Q18 apart from rows tied at the LIMIT).
+expected rows.
 
 | Query | FE's own plan, run 1 / run 2 | Hinted or rewritten, run 1 / run 2 | Best | d-sirius | Ratio |
 |---|---|---|---:|---:|---:|
