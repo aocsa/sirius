@@ -18,7 +18,6 @@
 
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
-#include "exchange/probe_filter.hpp"
 #include "exchange/wire.hpp"
 #include "log/logging.hpp"
 #include "op/partition/gpu_partition_impl.hpp"
@@ -210,11 +209,6 @@ std::unique_ptr<operator_data> sirius_physical_exchange_sink::execute(
     }
     for (std::size_t i = 0; i < routed.size(); ++i) {
       if (!routed[i] || get_cudf_table_view(*routed[i]).num_rows() == 0) { continue; }
-      if (_probe_filters) {
-        routed[i] = _probe_filters->keep(
-          std::move(routed[i]), _targets[i], *batches[b].get_memory_space(), stream);
-        if (get_cudf_table_view(*routed[i]).num_rows() == 0) { continue; }
-      }
       slices.push_back(std::move(routed[i]));
       workers.push_back(_targets[i]);
     }

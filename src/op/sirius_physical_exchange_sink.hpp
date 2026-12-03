@@ -30,8 +30,7 @@
 
 namespace sirius::exchange {
 class exchange_service;
-class probe_filters;
-}  // namespace sirius::exchange
+}
 
 namespace sirius::op {
 
@@ -110,13 +109,6 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   /// spec's order; receiver i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
 
-  /// The filters the receiving workers sent for this exchange's rows: rows a worker's filters reject
-  /// are not sent to it. Before the plan runs.
-  void set_probe_filters(std::shared_ptr<exchange::probe_filters> filters)
-  {
-    _probe_filters = std::move(filters);
-  }
-
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
   /// may already have sent earlier slices.
@@ -152,7 +144,6 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   exchange_spec _spec;
   /// The workers that receive, in split order.
   std::vector<exchange::worker_t> _targets;
-  std::shared_ptr<exchange::probe_filters> _probe_filters;
   std::mutex _boundaries_mutex;
   std::shared_ptr<cudf::table const> _boundaries;
   mutable std::mutex _input_schema_mutex;

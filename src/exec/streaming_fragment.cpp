@@ -443,11 +443,6 @@ void streaming_fragment::build()
                    ? make_result_collector(std::move(subtree), std::move(bound.prepared))
                    : make_streaming_sink(std::move(subtree));
     register_sources();
-    _filter_exports = exchange::export_probe_filters(
-      *_plan_root,
-      _spec,
-      _exchange_sources,
-      *sirius_ctx.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
   } catch (...) {
     // The session keeps partial registrations, so the fragment is single-shot.
     _phase = phase::build_failed;
@@ -489,9 +484,7 @@ void streaming_fragment::run()
   std::optional<duckdb::SiriusContext::StandaloneQueryScope> window;
   try {
     // Before the window opens: a fragment that waits for its receivers holds no admission.
-    if (auto filters = exchange::wait_for_receivers(_spec)) {
-      _plan_root->Cast<op::sirius_physical_exchange_sink>().set_probe_filters(std::move(filters));
-    }
+    exchange::wait_for_receivers(_spec);
     window.emplace(sirius_ctx, _context, kFragmentQueryLabel);
     if (sirius_ctx.get_scan_manager().pin_registry_epoch() != _planned_pin_epoch) {
       throw sirius::invalid_input_exception(
@@ -503,7 +496,7 @@ void streaming_fragment::run()
     _engine->initialize(std::move(_plan_root));
     auto const abort_watch =
       exchange::fail_on_query_abort(_spec, sirius_ctx.window_completion(window->query_id()));
-    auto const opening = exchange::open_inputs(_spec, _exchange_sources, _filter_exports);
+    auto const opening = exchange::open_inputs(_spec, _exchange_sources);
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);

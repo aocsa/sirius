@@ -23,7 +23,6 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
 #include "exchange/loopback_fabric.hpp"
-#include "exchange/probe_filter.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/cudf_sort_order.hpp"
 #include "op/distributed/bloom_all_gather_merge.hpp"
@@ -48,7 +47,6 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -614,65 +612,6 @@ TEST_CASE("a worker missing from one key's merge costs the others one timeout, n
   stream.sync();
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::milliseconds{1800});
   CHECK(published_bloom(*channel) == nullptr);
-}
-
-TEST_CASE("a join's Bloom sent to its probe's senders keeps only the rows that may match",
-          "[exchange][collectives][dynamic_filter]")
-{
-  workers c(2);
-  auto const signal = sirius::exchange::make_stream_id(9, 77);
-  // What a sender on worker 1 hears on the signal stream.
-  struct heard : sirius::exchange::inbound {
-    sirius::exchange::probe_filters filters;
-    std::atomic<int> count{0};
-    void on_batch(worker_t from,
-                  std::uint64_t,
-                  std::shared_ptr<cucascade::data_batch> filter) override
-    {
-      filters.add(from, std::move(filter));
-      ++count;
-    }
-    void on_end(worker_t) override {}
-    void on_error(std::exception_ptr) override {}
-  };
-  auto const sender = std::make_shared<heard>();
-  c.all[1].service->attach(signal, sender);
-
-  auto const stream = utils::default_stream();
-  cudf::data_type const int64{cudf::type_id::INT64};
-  // Worker 0's join built the even keys below 4000, and probes column 1 of its input.
-  auto const build = numeric_column(int64, sequence(0, 2, 2000));
-  std::vector<std::shared_ptr<sirius::op::sirius_dynamic_filter>> membership;
-  membership.push_back(std::make_shared<sirius::op::sirius_dynamic_bloom_filter>(
-    build->view(), stream, env().gpu->get_default_allocator()));
-  sirius::exchange::probe_filter_export exported(
-    c.all[0].service, signal, {std::optional<cudf::size_type>{1}}, *env().gpu);
-  bool sent = false;
-  exported.on_done([&] { sent = true; });
-  exported.merge(membership, stream);
-  CHECK(sent);
-  CHECK(membership.front() != nullptr);  // the join keeps its own filter
-  auto const by = std::chrono::steady_clock::now() + std::chrono::seconds{30};
-  while (sender->count == 0 && std::chrono::steady_clock::now() < by) {
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
-  }
-  REQUIRE(sender->count == 1);
-
-  std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.push_back(numeric_column(int64, sequence(100, 1, 4000)));
-  columns.push_back(numeric_column(int64, sequence(0, 1, 4000)));
-  auto const slice = sirius::make_data_batch(
-    std::make_unique<cudf::table>(std::move(columns)), *env().gpu, stream, {});
-  auto const rows_to = [&](worker_t to) {
-    auto const kept = sender->filters.keep(slice, to, *env().gpu, stream);
-    return sirius::get_cudf_table_view(*kept).num_rows();
-  };
-  // Every even key, and few of the 2000 odd ones.
-  CHECK(rows_to(0) >= 2000);
-  CHECK(rows_to(0) < 2100);
-  // Worker 1 sent no filter, so its rows all go.
-  CHECK(rows_to(1) == 4000);
-  c.all[1].service->detach(signal);
 }
 
 TEST_CASE("an aborted query wakes an all-gather waiting on its peer", "[exchange][collectives]")
