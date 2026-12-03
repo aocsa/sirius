@@ -48,28 +48,23 @@ start_cluster() {
 }
 
 # fe_query <sql file> <result tsv>: runs the file's query in a session with SESSION, writes its
-# header and rows, and prints the query's milliseconds. NULL is written as NULL.
+# header and rows, and prints the milliseconds from the client's start to its last row written.
+# NULL is written as NULL, and a result without rows writes nothing. The client is the mysql
+# command line: a client that parses rows in Python takes 15 s for the 9 million rows of q11 at
+# SF10000, which the engine produces in 4 s.
 fe_query() {
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$PYMYSQL_DIR python3 -c '
-import sys, time, pymysql
-port, timeout, query, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
-try:
-    con = pymysql.connect(host="127.0.0.1", port=port, user="root", password="", autocommit=True, read_timeout=timeout)
-    with con.cursor() as cur:
-        for statement in sys.argv[5:]:
-            cur.execute(statement)
-        started = time.monotonic()
-        cur.execute(open(query).read())
-        rows = cur.fetchall()
-        elapsed = time.monotonic() - started
-        with open(out, "w") as f:
-            f.write("\t".join(d[0] for d in cur.description) + "\n")
-            for row in rows:
-                f.write("\t".join("NULL" if c is None else str(c) for c in row) + "\n")
-    print(round(elapsed * 1000))
-except (pymysql.MySQLError, OSError) as err:
-    sys.exit("ERROR %s" % ": ".join(str(a) for a in err.args[:2]))
-' "$FE_QUERY_PORT" $((QUERY_TIMEOUT_S + 30)) "$1" "$2" "${SESSION[@]}"
+    local started ended status wait_s=$((QUERY_TIMEOUT_S + 30))
+    started=$(date +%s%N)
+    { printf '%s;\n' "${SESSION[@]}"; cat "$1"; } |
+        timeout "$wait_s" "$MYSQL" --host 127.0.0.1 --port "$FE_QUERY_PORT" --user root \
+            --batch --quick >"$2"
+    status=$?
+    ended=$(date +%s%N)
+    if [[ $status -eq 124 ]]; then
+        echo "ERROR no answer from the FE in $wait_s s" >&2
+    fi
+    [[ $status -eq 0 ]] || return 1
+    echo $(((ended - started) / 1000000))
 }
 
 # run_query <qNN>: prints `PASS <ms>` or `FAIL <first error line>`. $RESULTS/<qNN> keeps the
@@ -128,6 +123,7 @@ fi
 for table in customer lineitem nation orders part partsupp region supplier; do
     compgen -G "$TPCH_DATA/$table/*.parquet" >/dev/null || { echo "no Parquet files under $TPCH_DATA/$table" >&2; exit 1; }
 done
+[[ -x $MYSQL ]] || (cd "$CN_DIR" && pixi install -e client) || { echo "no mysql client at $MYSQL" >&2; exit 1; }
 build_engine_cn
 rm -rf "$RESULTS"
 mkdir -p "$RESULTS" "$ORACLE"

@@ -12,6 +12,8 @@ SCRATCH=${SCRATCH:-/tmp/aocsa-integ-tools/weather-cluster}
 JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-21-openjdk-amd64}
 # A directory holding the pymysql package.
 PYMYSQL_DIR=${PYMYSQL_DIR:-/tmp/aocsa-plans/pylib}
+# The mysql command-line client, which the experimental/starrocks pixi environment `client` holds.
+MYSQL=${MYSQL:-$CN_DIR/.pixi/envs/client/bin/mysql}
 # Sourced when present: puts the x86_64 pixi on PATH on hosts whose default pixi is another arch.
 TOOL_ENV=${TOOL_ENV:-/tmp/aocsa-integ-tools/env.sh}
 CN_BIN=$CN_DIR/target/release/sirius-starrocks-cn
