@@ -279,9 +279,9 @@ frontend's fragments. The process still joins the world of `sirius_exchange_peer
 planner leaves its plans alone: a scan reads every file it is given instead of this worker's
 share, and `distribute_plan()`, with its plan-shape check, does not run. The host declares the
 exchanges. Through the FFI, `sirius::ffi::make_context_with_exchange(config, peers, worker)`
-creates such a context. That context also keeps the join order and each join's build side of
-each fragment's plan: the host chose them, and an exchange input has no row estimate for
-DuckDB's join-order and build-side passes to work with.
+creates such a context. That context also keeps the join order of each fragment's plan: the
+host chose it, and an exchange input has no row estimate for DuckDB's join-order pass to work
+with.
 
 Each of the host's fragments names the exchange an input arrives through and the exchange its
 output goes to, and every fragment of a query carries the host's number for it, which numbers
