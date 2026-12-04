@@ -140,6 +140,28 @@ FFI that the CN links today: `Context::execute_substrait` (`include/sirius/ffi.h
 `Fragment::build` / `run` / `result_to_arrow` (`include/sirius/ffi.hpp:472`, `:548`, `:554`), all
 of which take Substrait.
 
+**Rechecked on 2026-12-04** against upstream `main` at `f3773aeec` and the draft upstream PR 2843
+(`d26240b73`). B1 and B2 still hold:
+
+- The builder is on `main` now (PRs 2500, 2662, 2663 and 2671 are merged), and so is
+  `experimental/starrocks`. `include/sirius-c/plan/plan.h` still has two node kinds
+  (`sirius_plan_scan_parquet`, `sirius_plan_filter`), `include/sirius-c/schema.h` two types
+  (Boolean, Int64), and `include/sirius-c/context/context.h` create and destroy only.
+- PR 2843 adds the first converter from a StarRocks fragment to a libSirius `Plan`,
+  `build_sirius_plan` in `starrocks-plan-translator/src/native_plan.rs`. It covers a
+  single-fragment query: one complete local Parquet file, BIGINT and Boolean columns,
+  comparison filters and a MySQL result sink. It refuses everything else, which includes a
+  fragment that sends to an exchange (`check_result_sink`) and a scan of byte ranges or of
+  several files. Its tests build and inspect plans; none runs one.
+- Running a built plan is tracked upstream in issue 2839 (a CN option
+  `--plan-backend=substrait|libsirius`) and issue 2461 (the prepare and execute design). Both
+  are open.
+- The PR's two commits apply to this branch with conflicts in four files
+  (`experimental/starrocks/Cargo.toml`, `experimental/starrocks/pixi.toml`, `node_translator.rs`
+  and the translator's `tests/README.md`), tried with `git merge-tree` and not merged. The
+  converter would refuse every fragment of a multi-fragment query: each one either sends to
+  an exchange or reads from one.
+
 ### B3. How the StarRocks translator lowers a fragment today
 
 - **Entry.** `exec_plan_fragment` and `exec_batch_plan_fragments` hand each instance to
