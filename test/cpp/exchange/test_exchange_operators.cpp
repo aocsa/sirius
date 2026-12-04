@@ -627,12 +627,15 @@ TEST_CASE("an abort reaches the watches of its query on every worker, once, whil
   std::lock_guard lock{mutex};
   std::sort(seen.begin(), seen.end());
   REQUIRE(seen.size() == 3);
-  CHECK_THAT(seen[0], Catch::Matchers::StartsWith("here: ") &&
-                        Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
-  CHECK_THAT(seen[1], Catch::Matchers::StartsWith("late: ") &&
-                        Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
-  CHECK_THAT(seen[2], Catch::Matchers::StartsWith("there: ") &&
-                        Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
+  CHECK_THAT(seen[0],
+             Catch::Matchers::StartsWith("here: ") &&
+               Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
+  CHECK_THAT(seen[1],
+             Catch::Matchers::StartsWith("late: ") &&
+               Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
+  CHECK_THAT(seen[2],
+             Catch::Matchers::StartsWith("there: ") &&
+               Catch::Matchers::ContainsSubstring("failed on worker 0: injected failure"));
 }
 
 TEST_CASE("an aborted query fails its streams on every worker, and only its streams",

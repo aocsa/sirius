@@ -523,8 +523,9 @@ class SIRIUS_FFI_EXPORT Fragment {
 
   /// The fragment's output goes to other workers through exchange `exchange_id` of its query,
   /// instead of to output streams. kHash: by a hash of `key_columns`, part i of the split to
-  /// `target_workers[i]`. kBroadcast: every row to every worker of `target_workers`. For both, empty
-  /// `target_workers` means every worker. kGather: every row to the one worker in `target_workers`.
+  /// `target_workers[i]`. kBroadcast: every row to every worker of `target_workers`. For both,
+  /// empty `target_workers` means every worker. kGather: every row to the one worker in
+  /// `target_workers`.
   /// @throws after build(), on a second call, on a gather without exactly one target, or from
   /// build() itself when output streams are declared too, on key columns that do not fit the
   /// mode or the plan's output, or on targets that are not distinct workers.
@@ -689,10 +690,10 @@ SIRIUS_FFI_EXPORT std::unique_ptr<Context> make_context_with_ring(const std::str
                                                                   std::uint64_t host_landing_bytes,
                                                                   std::uint64_t disk_writers);
 
-/// Create a [`Context`] that is worker `worker` of a fixed world of engines, configured from the YAML
-/// file at `config_path` (empty = built-in defaults). `peers` is the "host:port" of every worker's
-/// exchange listener, comma-separated in worker order, the same on every worker. With two or more
-/// peers this connects to all of them before it returns, so start every worker's context
+/// Create a [`Context`] that is worker `worker` of a fixed world of engines, configured from the
+/// YAML file at `config_path` (empty = built-in defaults). `peers` is the "host:port" of every
+/// worker's exchange listener, comma-separated in worker order, the same on every worker. With two
+/// or more peers this connects to all of them before it returns, so start every worker's context
 /// together. The context is host-planned: a plan's scans read exactly the files it names, and the
 /// engine adds no exchange of its own.
 /// @throws std::invalid_argument when `worker` is not below the number of peers.

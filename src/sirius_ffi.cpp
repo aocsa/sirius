@@ -1002,7 +1002,7 @@ std::unique_ptr<Context> make_context_with_exchange(const std::string& config_pa
   auto options                  = duckdb::session_operator_params(*impl->conn->context);
   options.exchange_host_planned = true;
   options.exchange_peers        = duckdb::StringUtil::Split(peers, ',');
-  options.exchange_worker         = worker;
+  options.exchange_worker       = worker;
   // Connects to the peers, as SET sirius_exchange_worker does once the peers are set.
   if (options.distributed()) { static_cast<void>(impl->context->get_exchange_service(options)); }
   duckdb::session_operator_params(*impl->conn->context) = options;

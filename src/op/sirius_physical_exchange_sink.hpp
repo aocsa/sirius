@@ -132,8 +132,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
   void on_finalize_operator() override;
 
  private:
-  /// The slices of @p batch, one per receiving worker in _targets order; empty for a worker that gets
-  /// none of it.
+  /// The slices of @p batch, one per receiving worker in _targets order; empty for a worker that
+  /// gets none of it.
   std::vector<std::shared_ptr<cucascade::data_batch>> route(
     cucascade::read_only_data_batch const& batch,
     std::shared_ptr<cucascade::data_batch> const& handle,

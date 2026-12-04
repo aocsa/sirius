@@ -1298,9 +1298,10 @@ TEST_CASE_METHOD(fragment_fixture,
 // key's destination
 // ============================================================================
 
-TEST_CASE_METHOD(fragment_fixture,
-                 "FRAG-9c: DATE, TIMESTAMP and floating-point keys route each key to the same destination",
-                 "[integration][streaming_fragment]")
+TEST_CASE_METHOD(
+  fragment_fixture,
+  "FRAG-9c: DATE, TIMESTAMP and floating-point keys route each key to the same destination",
+  "[integration][streaming_fragment]")
 {
   // TPC-H q18's partial fragment hash-partitions on o_orderdate. Each temporal key keeps its
   // own cuDF type, so the senders (one listing the keys in reverse) must agree as they are.
@@ -1401,9 +1402,10 @@ TEST_CASE_METHOD(fragment_fixture,
   con->Rollback();
 }
 
-TEST_CASE_METHOD(fragment_fixture,
-                 "FRAG-9f: equal keys of DOUBLE, FLOAT and DECIMAL type route to the same destination",
-                 "[integration][streaming_fragment]")
+TEST_CASE_METHOD(
+  fragment_fixture,
+  "FRAG-9f: equal keys of DOUBLE, FLOAT and DECIMAL type route to the same destination",
+  "[integration][streaming_fragment]")
 {
   // 0.0 and -0.0 are equal keys too.
   con->BeginTransaction();

@@ -231,10 +231,10 @@ void validate_input_gates(exec::fragment_spec const& spec)
 void wait_for_receivers(exec::fragment_spec const& spec)
 {
   if (!spec.exchange_output || !spec.exchange_output->waits_for_receivers) { return; }
-  auto& service     = *spec.edges->service;
-  auto const stream = gate_stream(spec.edges->query, spec.exchange_output->exchange_id);
-  auto const workers  = receiving_workers(spec.exchange_output->routing, service.world_size());
-  auto const opened = std::make_shared<opened_by>();
+  auto& service      = *spec.edges->service;
+  auto const stream  = gate_stream(spec.edges->query, spec.exchange_output->exchange_id);
+  auto const workers = receiving_workers(spec.exchange_output->routing, service.world_size());
+  auto const opened  = std::make_shared<opened_by>();
   service.attach(stream, opened);
   struct detach {
     exchange_service& service;
@@ -243,8 +243,9 @@ void wait_for_receivers(exec::fragment_spec const& spec)
   } const detached{service, stream};
   std::unique_lock lock{opened->mutex};
   opened->changed.wait(lock, [&] {
-    return opened->error ||
-           std::ranges::all_of(workers, [&](auto worker) { return opened->workers.contains(worker); });
+    return opened->error || std::ranges::all_of(workers, [&](auto worker) {
+             return opened->workers.contains(worker);
+           });
   });
   if (opened->error) { std::rethrow_exception(opened->error); }
 }

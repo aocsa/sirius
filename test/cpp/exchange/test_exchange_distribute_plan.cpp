@@ -585,7 +585,7 @@ TEST_CASE("a host-planned worker of a world plans no exchange of its own", "[exc
   auto ctx = f.con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   REQUIRE(ctx);
   ctx->set_exchange_service_for_testing(c.all[0].service);
-  auto const sql      = std::string{"SELECT v, count(*) FROM big GROUP BY v"};
+  auto const sql        = std::string{"SELECT v, count(*) FROM big GROUP BY v"};
   auto const one_worker = f.lowered(sql);
   for (auto const* set : {"SET sirius_exchange_host_planned = true",
                           "SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'",
