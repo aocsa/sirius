@@ -898,3 +898,51 @@ expected rows.
   returns the expected rows, against 53.0 s in d-sirius
   (`~/starrocks-exchange-bench/tools-q21b-sf30k`; one run). With it all 22 queries have a
   passing form, and the sum of their best times is 1,452.6 s against 720.4 s, 2.02 times.
+
+**The engine keeps the FE's build sides (`ae2b972de`, jobs 29583 and 29596, 2026-12-04).** A
+host-planned context now also turns off DuckDB's `BUILD_SIDE_PROBE_SIDE` pass, next to
+`JOIN_ORDER`, so each join builds on the side the FE chose. FE's own plans at SF30000, seconds;
+"before" is the full run above (job 29478, `98b119133`), job 29583 ran each query once and job
+29596 twice:
+
+| Query | Before, run 1 / run 2 | Job 29583 | Job 29596, run 1 / run 2 |
+|---|---|---|---|
+| 3 | 45.4 / 48.5 | 158.5 | 46.6 / 45.0 |
+| 4 | 39.9 / 40.2 | 22.4 | 19.1 / 20.1 |
+| 5 | 63.0 / 56.8 | 54.5 |  |
+| 7 | 514.3 / 518.2 | timeout | timeout / timeout |
+| 8 | 84.7 / 84.0 | 83.7 |  |
+| 10 | 174.4 / 173.8 | 80.1 | 74.3 / 101.0 |
+| 13 | 48.7 / 45.3 | 43.0 | 43.6 / 42.1 |
+| 20 | 125.7 / 58.9 | 56.4 |  |
+| 22 | 57.1 / 41.5 | 13.0 | 14.5 / 13.7 |
+| 2 | out of memory / out of memory | out of memory |  |
+| 9, 17, 18, 21 | timeout / timeout | timeout |  |
+
+- **Faster: Q4, Q10 and Q22.** Q4 takes half the time and is 1.2 times d-sirius (19.1 s against
+  15.8 s). Q22 is 1.6 times d-sirius (13.0 s against 7.9 s) where it was 5.2 times. Q10 with
+  the FE's plan takes 74 to 101 s where it took 174 s; its rewritten form (38.9 s) is still
+  the faster one.
+- **The same: Q3, Q5, Q8, Q13 and Q20.** Q3's 158.5 s in job 29583 ran right after Q18 reached
+  the limit and did not repeat in job 29596.
+- **Worse: Q7 reaches the 600 s limit in three runs of three**, where it took 413 to 518 s in
+  five runs before. In both cases a Bloom filter is refused for one join's build because of its
+  size. Before, that build had 11.25 billion rows per CN, 45 billion in all, which is every
+  order. Now it has 13.67 billion per CN, 54.7 billion in all, which matches the `lineitem`
+  rows shipped in 1995 and 1996 (the tables are read from the row counts, not from a plan
+  dump). So the FE, without statistics, builds its `lineitem`-`orders` join on the larger and
+  wider side, and DuckDB's pass happened to pick the other one. At the limit the runs had
+  written 2,849 and 1,944 GiB to disk with 4,124 and 7,710 task retries (38 and 236 retries in
+  the two earlier runs with engine logs), and the scan stage that the gate starts last
+  ended at 350 to 573 s where it ended at 86 to 123 s. Neither choice has a row estimate
+  behind it. Q7 has no hinted form, so with this commit it has no passing run under the 600 s
+  limit.
+- **Q21 with the FE's plan still reaches the limit**, but its first join now builds on the
+  suppliers (3.0 million build rows per CN) and its stage ends at 35 s. What is left is its
+  anti and semi joins, which receive 113.8 and 180 billion `lineitem` rows through the
+  exchange with no filter; 3,783 GiB went to disk (job 29583).
+- **No full run was made on `ae2b972de`.** Composed from the two jobs: for the 20 queries
+  other than Q7 and Q21, replacing the best times of Q4 (19.1 s) and Q22 (13.0 s) in the full
+  run gives 815.3 s against d-sirius's 620.6 s, 1.31 times, where it was 1.39 times.
+- On `ae2b972de` all 22 queries return DuckDB's rows at SF100 on the x86 host, the CN's 223
+  tests pass and the full C++ suite passes.
