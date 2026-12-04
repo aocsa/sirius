@@ -42,7 +42,7 @@ struct function_signature {
 
 constexpr std::size_t kVariadic = std::numeric_limits<std::size_t>::max();
 
-constexpr std::array<function_signature, 48> kSignatures = {{
+constexpr std::array<function_signature, 49> kSignatures = {{
   {"+", function_id::add, 2, 2},
   {"add", function_id::add, 2, 2},
   {"-", function_id::sub, 2, 2},
@@ -85,6 +85,7 @@ constexpr std::array<function_signature, 48> kSignatures = {{
   {"lower", function_id::lower, 1, 1},
   {"round", function_id::round, 1, 2},
   {"abs", function_id::abs, 1, 1},
+  // dividend, divisor and the constant result scale.
   {"-", function_id::negate, 1, 1},
   {"subtract", function_id::negate, 1, 1},
   {"negate", function_id::negate, 1, 1},  // Substrait spelling
@@ -92,11 +93,12 @@ constexpr std::array<function_signature, 48> kSignatures = {{
   {"list_zip", function_id::list_zip, 1, kVariadic},
   {"list_transform", function_id::list_transform, 2, 2},
   {"array_extract", function_id::array_extract, 2, 2},
+  {"sirius_decimal_divide", function_id::decimal_divide, 3, 3},
 }};
 
 // Reverse table: Sirius function id -> canonical DuckDB function name.
 // Indexed directly by enum value; never searched.
-constexpr std::array<std::string_view, 39> kReverseTable = {"+",
+constexpr std::array<std::string_view, 40> kReverseTable = {"+",
                                                             "-",
                                                             "*",
                                                             "/",
@@ -134,11 +136,12 @@ constexpr std::array<std::string_view, 39> kReverseTable = {"+",
                                                             "list_aggr",
                                                             "list_zip",
                                                             "list_transform",
-                                                            "array_extract"};
+                                                            "array_extract",
+                                                            "sirius_decimal_divide"};
 
-static_assert(static_cast<std::size_t>(function_id::array_extract) + 1 == 39,
+static_assert(static_cast<std::size_t>(function_id::decimal_divide) + 1 == 40,
               "New function ids must be appended to preserve the existing ABI.");
-static_assert(kReverseTable.size() == 39,
+static_assert(kReverseTable.size() == 40,
               "kReverseTable must have one slot per function_id value.");
 
 // Each id has exactly one row named as in kReverseTable, and rows sharing a name have disjoint

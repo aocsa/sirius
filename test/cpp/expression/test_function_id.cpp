@@ -44,7 +44,7 @@ static_assert(sizeof(function_id) == 2,
               "sirius::function_id is uint16_t-backed (D-01 — locked ABI).");
 static_assert(static_cast<uint16_t>(function_id::negate) == 34,
               "Existing function id values remain ABI-stable.");
-static_assert(static_cast<uint16_t>(function_id::array_extract) + 1 == 39);
+static_assert(static_cast<uint16_t>(function_id::decimal_divide) + 1 == 40);
 
 // ============================================================================
 // Round-trip every function_id entry through the name mappers
@@ -439,7 +439,7 @@ TEST_CASE("ast_function_id - argument counts follow the GPU handlers", "[ast_fun
   REQUIRE_FALSE(sirius::accepts_argument_count(function_id::negate, 2));
   REQUIRE(sirius::accepts_argument_count(function_id::abs, 1));
   REQUIRE(sirius::accepts_argument_count(function_id::concat, 5));
-  for (uint16_t raw = 0; raw <= static_cast<uint16_t>(function_id::array_extract); ++raw) {
+  for (uint16_t raw = 0; raw <= static_cast<uint16_t>(function_id::decimal_divide); ++raw) {
     auto const id = static_cast<function_id>(raw);
     CAPTURE(to_duckdb_function_name(id));
     REQUIRE_FALSE(sirius::accepts_argument_count(id, 0));
@@ -450,6 +450,16 @@ TEST_CASE("ast_function_id - to_duckdb_function_name rejects an id outside the e
           "[ast_function_id]")
 {
   auto const past_end =
-    static_cast<function_id>(static_cast<uint16_t>(function_id::array_extract) + 1);
+    static_cast<function_id>(static_cast<uint16_t>(function_id::decimal_divide) + 1);
   REQUIRE_THROWS_AS(to_duckdb_function_name(past_end), sirius::internal_exception);
+}
+
+TEST_CASE("ast_function_id - sirius_decimal_divide round-trips through name mappers",
+          "[ast_function_id]")
+{
+  REQUIRE(to_duckdb_function_name(function_id::decimal_divide) == "sirius_decimal_divide");
+  REQUIRE(from_duckdb_function_name("sirius_decimal_divide", 3) == function_id::decimal_divide);
+  // dividend, divisor and the constant result scale; any other arity stays on the CPU.
+  REQUIRE_FALSE(from_duckdb_function_name("sirius_decimal_divide", 2).has_value());
+  REQUIRE(sirius::accepts_argument_count(function_id::decimal_divide, 3));
 }

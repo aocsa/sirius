@@ -31,6 +31,7 @@
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/worker_control.hpp"
+#include "exec/exchange_staging.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "exec/thread_util.hpp"
 #include "helper/transaction_utils.hpp"
@@ -844,6 +845,12 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   if (completion_->injections) ctx.record_certification_budget(false, false, 10);
   completion_->non_rollbackable_state =
     completion_->injections && completion_->injections->non_rollbackable_state;
+  // Lets the GPU executor stop this query's tasks once another thread interrupts the connection.
+  // Weak: the handler can outlive the client.
+  completion_->interrupt_check = [client = weak_ptr<ClientContext>(context.shared_from_this())] {
+    auto const locked = client.lock();
+    return locked && locked->IsInterrupted();
+  };
   connection_state_ = get_sirius_connection_state(context);
   if (connection_state_) {
     connection_state_->execution_window_active = true;
@@ -1524,6 +1531,16 @@ sirius::data::data_repository_manager_registry& SiriusContext::get_data_reposito
 {
   throw_if_not_initialized();
   return data_repository_registry_;
+}
+
+sirius::exec::exchange_staging& SiriusContext::get_exchange_staging()
+{
+  throw_if_not_initialized();
+  std::call_once(exchange_staging_once_, [this] {
+    exchange_staging_ = std::make_unique<sirius::exec::exchange_staging>(data_repository_registry_,
+                                                                         &query_lifecycle_);
+  });
+  return *exchange_staging_;
 }
 
 sirius::pipeline::task_scheduler& SiriusContext::get_task_scheduler()

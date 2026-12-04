@@ -5,6 +5,7 @@ target_sources(
           ast/node.cpp
           ast/to_string.cpp
           ast/utils.cpp
+          decimal_divide_function.cpp
           from_duckdb.cpp
           function_id.cpp
           join_condition.cpp

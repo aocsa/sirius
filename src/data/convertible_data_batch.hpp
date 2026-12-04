@@ -67,10 +67,22 @@ class convertible_data_batch : public convertible_data {
    *                     fail inside cuCascade ("stream belongs to CUDA device N but this
    *                     representation's memory lives on device M"). Leave null to allow
    *                     conversion from any space.
+   * @param skip_subscribed Give the batch up, once its mutable lock is held, if it was
+   *                     subscribed since it was picked: a spill candidate snapshotted from a
+   *                     repository may meanwhile have been taken by a consumer that holds it
+   *                     without a lock (an exchange job reading its buffers), and converting it
+   *                     then would free them under that consumer.
    */
   explicit convertible_data_batch(std::shared_ptr<cucascade::data_batch> batch,
-                                  cucascade::memory::memory_space const* source_space = nullptr)
-    : _batch(std::move(batch)), _source_space(source_space)
+                                  cucascade::memory::memory_space const* source_space = nullptr,
+                                  bool skip_subscribed                                = false)
+    : _batch(std::move(batch)), _source_space(source_space), _skip_subscribed(skip_subscribed)
+  {
+  }
+
+  /// Any-space form of the constructor above, with the subscription re-check chosen.
+  convertible_data_batch(std::shared_ptr<cucascade::data_batch> batch, bool skip_subscribed)
+    : convertible_data_batch(std::move(batch), nullptr, skip_subscribed)
   {
   }
 
@@ -119,12 +131,17 @@ class convertible_data_batch : public convertible_data {
       mut_opt.emplace(_batch->to_mutable());
     } else {
       mut_opt = _batch->try_to_mutable();
-      if (!mut_opt) { return std::nullopt; }
+      if (!mut_opt) { return skip(spill_skip::lock_busy); }
     }
     auto& mut = *mut_opt;
+    if (_skip_subscribed && _batch->get_subscriber_count() > 0) {
+      return skip(spill_skip::recheck);
+    }
 
     auto cur_space = mut.get_memory_space();
-    if (!should_convert(cur_space, _source_space, target_spaces)) { return std::nullopt; }
+    if (!should_convert(cur_space, _source_space, target_spaces)) {
+      return skip(spill_skip::wrong_tier);
+    }
 
     // A batch going to the GPU needs room for its decoded form, which for a compressed
     // batch is larger than what it occupies now.
@@ -200,8 +217,10 @@ class convertible_data_batch : public convertible_data {
       bytes_per_target[idx] = data_size;
       return bytes_per_target;
     }
-    return std::nullopt;
+    return skip(spill_skip::no_target);
   }
+
+  [[nodiscard]] std::optional<spill_skip> skipped() const noexcept override { return _skipped; }
 
   /**
    * @brief Get the size in bytes of this batch in the specified memory space.
@@ -223,6 +242,12 @@ class convertible_data_batch : public convertible_data {
   }
 
  private:
+  std::optional<std::vector<std::size_t>> skip(spill_skip why) noexcept
+  {
+    _skipped = why;
+    return std::nullopt;
+  }
+
   /**
    * @brief Spill a GPU batch in its Simpatico-compressed form, when spill compression
    *        applies to it.
@@ -255,6 +280,8 @@ class convertible_data_batch : public convertible_data {
   std::shared_ptr<cucascade::data_batch> _batch;
   /// Non-owning; null converts the batch from any space.
   cucascade::memory::memory_space const* _source_space{nullptr};
+  bool _skip_subscribed{false};
+  std::optional<spill_skip> _skipped;
 };
 
 /**
@@ -273,6 +300,9 @@ class convertible_data_batch_provider : public convertible_data_provider {
    * @param repo The repository to iterate (non-owning; caller ensures lifetime).
    */
   explicit convertible_data_batch_provider(cucascade::shared_data_repository* repo) : _repo(repo) {}
+
+  /// Counts the batches the provider passes over into @p skips (not owned; null counts none).
+  void count_skips(spill_skip_counts* skips) noexcept { _skips = skips; }
 
   /**
    * @brief Get the next convertible batch matching the given memory space.
@@ -407,20 +437,34 @@ class convertible_data_batch_provider : public convertible_data_provider {
 
     // A subscribed batch is being held by a task (queued or preparing); skip it so we don't
     // downgrade data a task is about to use.
-    if (ignore_subscribed && batch->get_subscriber_count() > 0) { return nullptr; }
-
-    if (batch->get_state() != cucascade::batch_state::idle) { return nullptr; }
-
-    auto ro = batch->try_to_read_only();
-    if (!ro) { return nullptr; }
-    if (ro->get_memory_space() == space) {
-      return std::make_unique<convertible_data_batch>(std::move(batch), space);
+    if (ignore_subscribed && batch->get_subscriber_count() > 0) {
+      if (_skips) {
+        auto ro = batch->try_to_read_only();
+        _skips->add(spill_skip::subscribed, ro ? ro->get_data()->get_size_in_bytes() : 0);
+      }
+      return nullptr;
     }
 
+    if (batch->get_state() != cucascade::batch_state::idle) {
+      if (_skips) { _skips->add(spill_skip::not_idle, 0); }
+      return nullptr;
+    }
+
+    auto ro = batch->try_to_read_only();
+    if (!ro) {
+      if (_skips) { _skips->add(spill_skip::not_idle, 0); }
+      return nullptr;
+    }
+    if (ro->get_memory_space() == space) {
+      return std::make_unique<convertible_data_batch>(std::move(batch), space, ignore_subscribed);
+    }
+
+    if (_skips) { _skips->add(spill_skip::wrong_tier, ro->get_data()->get_size_in_bytes()); }
     return nullptr;
   }
 
   cucascade::shared_data_repository* _repo;
+  spill_skip_counts* _skips{nullptr};
 };
 
 }  // namespace sirius

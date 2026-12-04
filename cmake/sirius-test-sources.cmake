@@ -83,6 +83,10 @@ set(TEST_SOURCES
     test/cpp/exec/test_arrow_result_stream.cpp
     test/cpp/exec/test_batch_stream.cpp
     test/cpp/exec/test_bounded_thread_pool.cpp
+    test/cpp/exec/test_exchange_inbox.cpp
+    test/cpp/exec/test_exchange_ring.cpp
+    test/cpp/exec/test_exchange_ring_ends.cpp
+    test/cpp/exec/test_exchange_ring_wire.cpp
     test/cpp/exec/test_inspectable_mpsc.cpp
     test/cpp/exec/test_query_lifecycle_registry.cpp
     test/cpp/exec/test_query_admission.cpp
@@ -116,6 +120,7 @@ set(TEST_SOURCES
     test/cpp/expression/test_value.cpp
     test/cpp/expression_evaluator/test_checked_division.cpp
     test/cpp/expression_evaluator/test_conditional_unselected_errors.cpp
+    test/cpp/expression_evaluator/test_decimal_divide.cpp
     test/cpp/expression_evaluator/test_expression_evaluator.cpp
     test/cpp/expression_evaluator/test_expression_evaluator_ast_equivalence.cpp
     test/cpp/expression_evaluator/test_gpu_expression_translator.cpp
@@ -124,6 +129,7 @@ set(TEST_SOURCES
     test/cpp/expression_evaluator/test_decimal_integer_cast.cpp
     test/cpp/expression_evaluator/test_nonduckdb_frontend_proof.cpp
     test/cpp/helper/test_cudf_utils.cpp
+    test/cpp/helper/test_decimal_divide.cpp
     test/cpp/helper/test_dictionary_carrier.cpp
     test/cpp/helper/test_logical_type.cpp
     test/cpp/helper/test_numeric_narrowing.cpp
@@ -142,6 +148,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_scalar_subquery.cpp
     test/cpp/integration/test_gpu_execution_cte.cpp
     test/cpp/integration/test_gpu_execution_decimal_avg.cpp
+    test/cpp/integration/test_gpu_execution_decimal_divide.cpp
     test/cpp/integration/test_gpu_execution_decimal_sum_overflow.cpp
     test/cpp/integration/test_gpu_execution_decimal_integer_cast.cpp
     test/cpp/integration/test_gpu_execution_dense_count_join.cpp
@@ -171,6 +178,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_multi_format.cpp
     test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
     test/cpp/integration/test_gpu_execution_null_safe_join.cpp
+    test/cpp/integration/test_gpu_execution_numeric_cast.cpp
     test/cpp/integration/test_gpu_execution_order_nulls.cpp
     test/cpp/integration/test_gpu_execution_regexp_replace.cpp
     test/cpp/integration/test_gpu_execution_size_estimation.cpp
@@ -265,6 +273,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_physical_union.cpp
     test/cpp/operator/test_physical_union_mgpu.cpp
     test/cpp/operator/test_partition_memspace_mgpu.cpp
+    test/cpp/memory/test_capped_async_pool.cpp
     test/cpp/memory/test_multiple_blocks_allocation_accessor.cpp
     test/cpp/memory/test_topology_index.cpp
     test/cpp/memory/test_resident_gpu_placement.cpp
@@ -365,6 +374,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_set_operation_lowering.cpp
     test/cpp/planner/test_sirius_read_parquet_scan.cpp
     test/cpp/planner/test_substrait_scan_ranges.cpp
+    test/cpp/planner/test_substrait_fetch.cpp
     test/cpp/planner/test_query_id.cpp
     test/cpp/planner/test_query_index.cpp
     test/cpp/planner/test_tier_narrowing_policy.cpp

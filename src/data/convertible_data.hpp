@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "data/spill_skips.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 
 #include <cuda/stream>
@@ -100,6 +101,9 @@ class convertible_data {
    * @return A lower bound on the bytes residing in the space; 0 when none could be seen there.
    */
   virtual std::size_t bytes_in_space(cucascade::memory::memory_space* space) const = 0;
+
+  /// Why the last convert() returned nullopt, when the implementation tracks it.
+  [[nodiscard]] virtual std::optional<spill_skip> skipped() const noexcept { return std::nullopt; }
 };
 
 /**

@@ -166,7 +166,8 @@ static bool is_hash_equality_key(sirius::comparison_type c, bool route_null_safe
   return false;
 }
 
-// Routed keys must be references or casts the cuDF AST translator accepts (ast_supports_cast).
+// Routed keys must be references or casts the cuDF AST translator accepts (ast_supports_cast, and
+// for a semantic cast lowers_to_cudf_ast).
 // The planner materializes other expressions into referenced columns before this check.
 static bool is_ast_translatable_key_side(sirius::ast::node const& side)
 {
@@ -174,6 +175,7 @@ static bool is_ast_translatable_key_side(sirius::ast::node const& side)
   if (side.holds<sirius::ast::cast>()) {
     auto const& c = side.get<sirius::ast::cast>();
     return sirius::ast_supports_cast(c.child->return_type(), c.target_type) &&
+           (c.kind != sirius::ast::cast_kind::semantic || c.lowers_to_cudf_ast()) &&
            is_ast_translatable_key_side(*c.child);
   }
   return false;

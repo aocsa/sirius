@@ -15,7 +15,7 @@
  */
 
 // sirius
-#include <expression_evaluator/ast_supported_types.hpp>
+#include <expression_evaluator/checked_cast.hpp>
 #include <expression_evaluator/date_cast.hpp>
 #include <expression_evaluator/decimal_integer_cast.hpp>
 #include <expression_evaluator/expression_evaluator.hpp>
@@ -117,18 +117,40 @@ void require_hugeint_cast_in_range(cudf::column_view const& input,
   }
 }
 
+/// Numeric casts to integer and DECIMAL types, which cudf::cast truncates and wraps where DuckDB
+/// rounds and range-checks.
+bool needs_checked_cast(cudf::data_type source, cudf::data_type target)
+{
+  auto const integer_or_decimal = [](cudf::data_type t) {
+    return cudf::is_integral_not_bool(t) || cudf::is_fixed_point(t);
+  };
+  return (integer_or_decimal(source) || cudf::is_floating_point(source)) &&
+         integer_or_decimal(target);
+}
+
+/// DECIMAL to a DECIMAL with at least as many integer and fractional digits, such as the operand
+/// widening DuckDB adds to decimal arithmetic. cudf::cast is exact here and no value can fail, so
+/// the range check and its stream sync are skipped.
+bool is_decimal_widening(sirius::logical_type const& source, sirius::logical_type const& target)
+{
+  return source.is_decimal() && target.is_decimal() &&
+         source.decimal_scale() <= target.decimal_scale() &&
+         source.decimal_precision() - source.decimal_scale() <=
+           target.decimal_precision() - target.decimal_scale();
+}
+
 }  // namespace
 
 evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, evaluation_mode mode)
 {
-  auto const ast_supported = ast_supports_cast(alt.child->return_type(), alt.target_type);
+  auto const ast_supported = alt.lowers_to_cudf_ast();
 
   auto const ast_op_count = alt.cudf_ast_op_count();
 
   // Carrier restores must reach the materialized branch, the only path authorized to use the
-  // physical representation tunnel. Semantic casts may use the cuDF AST path.
-  if (ast_supported && alt.kind == sirius::ast::cast_kind::semantic &&
-      _policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
+  // physical representation tunnel. Semantic casts that cannot round or overflow may use the cuDF
+  // AST path.
+  if (ast_supported && _policy.strategy != expression_evaluator_strategy::MATERIALIZE &&
       joins_ast(ast_op_count, mode)) {
     auto child            = evaluate(*alt.child, evaluation_mode::AST);
     auto const& cast_expr = _ast_tree.emplace<cudf::ast::operation>(
@@ -177,6 +199,25 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
   } else if (temporal::has_checked_timestamp_cast(input.type(), return_type)) {
     // Carrier restores were handled above; only semantic casts reach this branch.
     result_column = temporal::cast_timestamp_checked(input, return_type, _stream, _mr);
+  } else if (needs_checked_cast(input.type(), return_type) &&
+             !is_decimal_widening(alt.child->return_type(), alt.target_type) &&
+             alt.child->return_type().id() != type_id::HUGEINT &&
+             (alt.target_type.id() != type_id::HUGEINT || cudf::is_floating_point(input.type()))) {
+    // A HUGEINT source is range-checked below, and an integer always fits a HUGEINT target.
+    // UHUGEINT runs as UINT64, and a FLOAT or DOUBLE is rounded as INT64 before it widens to
+    // HUGEINT's DECIMAL128 carrier. A value outside those may still be valid in DuckDB: throw so
+    // the query replays on the CPU, even for TRY_CAST.
+    auto const to_hugeint  = alt.target_type.id() == type_id::HUGEINT;
+    auto const wide_target = to_hugeint || alt.target_type.id() == type_id::UHUGEINT;
+    result_column          = checked_cast(input,
+                                 to_hugeint ? cudf::data_type{cudf::type_id::INT64} : return_type,
+                                 alt.target_type.decimal_precision(),
+                                 alt.try_cast && !wide_target,
+                                 _stream,
+                                 _mr);
+    if (to_hugeint) {
+      result_column = cudf::cast(result_column->view(), return_type, _stream, _mr);
+    }
   } else {
     if (alt.child->return_type().id() == type_id::HUGEINT) {
       require_hugeint_cast_in_range(input, alt.target_type, _stream, _mr);

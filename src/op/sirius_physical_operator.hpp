@@ -816,6 +816,11 @@ class sirius_physical_operator {
             _parent_op->type == SiriusPhysicalOperatorType::DENSE_COUNT_JOIN);
   }
 
+  //! Whether sink() publishes nothing unless it returns: an OOM inside it leaves no output behind,
+  //! so its task may be rescheduled with the whole sink input, like an OOM in an operator. Sinks
+  //! that publish as they go (most) keep the default, and their OOM fails the task.
+  virtual bool sink_publishes_on_success_only() const { return false; }
+
  public:
   // Pipeline construction
   virtual duckdb::vector<duckdb::const_reference<sirius_physical_operator>> get_sources() const;

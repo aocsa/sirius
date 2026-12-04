@@ -42,9 +42,12 @@
 #include <utils/sirius_test_env.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <set>
@@ -1225,6 +1228,175 @@ TEST_CASE_METHOD(fragment_fixture,
 }
 
 // ============================================================================
+// FRAG-9e: DECIMAL keys of different widths route each value to the same destination
+// ============================================================================
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-9e: DECIMAL keys of different widths route each key to the same destination",
+                 "[integration][streaming_fragment]")
+{
+  // A DECIMAL key hashes as FLOAT64, so senders that bound it at different widths (TPC-H q10's
+  // c_acctbal, q18's o_totalprice) send each value to the same destination. The partition step
+  // must convert the key, not only restore a narrowed carrier.
+  auto values = [](char const* type) {
+    std::string query = "SELECT k FROM (VALUES ";
+    for (int i = 1; i <= 20; ++i) {
+      query += std::string(i > 1 ? ", (" : "(") + std::to_string(i * 37) + ".25::" + type + ")";
+    }
+    return query + ") t(k)";
+  };
+
+  con->BeginTransaction();
+  try {
+    auto make_sender = [&](char const* type) {
+      fragment_spec spec;
+      spec.plan_source  = sirius::test::sql_plan_source(values(type));
+      spec.outputs      = {0, 1};
+      spec.partitioning = sirius::op::partition_spec{{0}};
+      auto sender       = std::make_unique<streaming_fragment>(*con->context, std::move(spec));
+      sender->build();
+      sender->run();
+      return sender;
+    };
+    auto narrow = make_sender("DECIMAL(9, 2)");
+    auto wide   = make_sender("DECIMAL(18, 2)");
+    REQUIRE(narrow->sink_types()[0].id() == sirius::type_id::DECIMAL);
+    REQUIRE(wide->sink_types()[0].id() == sirius::type_id::DECIMAL);
+
+    auto drain_keys = [&](streaming_fragment& sender, stream_id_t destination) {
+      std::vector<double> keys;
+      while (auto batch = sender.pull(destination)) {
+        auto const column = sirius::get_cudf_table_view(**batch).column(0);
+        auto const values = cudf::cast(column, cudf::data_type{cudf::type_id::FLOAT64});
+        auto host = sirius::test::operator_utils::copy_column_to_host<double>(values->view());
+        keys.insert(keys.end(), host.begin(), host.end());
+      }
+      std::sort(keys.begin(), keys.end());
+      return keys;
+    };
+
+    std::size_t routed = 0;
+    for (stream_id_t destination : {0, 1}) {
+      auto const from_narrow = drain_keys(*narrow, destination);
+      auto const from_wide   = drain_keys(*wide, destination);
+      REQUIRE_FALSE(from_narrow.empty());
+      REQUIRE(from_narrow == from_wide);
+      routed += from_narrow.size();
+    }
+    REQUIRE(routed == 20);
+
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
+  }
+}
+
+// ============================================================================
+// FRAG-9c: DATE and TIMESTAMP keys hash-partition, and senders agree on each key's destination
+// ============================================================================
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-9c: DATE and TIMESTAMP keys route each key to the same destination",
+                 "[integration][streaming_fragment]")
+{
+  // TPC-H q18's partial fragment hash-partitions on o_orderdate. Each temporal key keeps its
+  // own cuDF type, so the senders (one listing the keys in reverse) must agree as they are.
+  struct temporal_case {
+    const char* name;
+    const char* literal;  // printf format for key k
+    sirius::type_id type;
+    cudf::type_id storage;  // the integer the cuDF timestamp stores
+  };
+  auto const kase = GENERATE(
+    temporal_case{"DATE", "DATE '1995-01-%02d'", sirius::type_id::DATE, cudf::type_id::INT32},
+    temporal_case{"TIMESTAMP",
+                  "TIMESTAMP '1995-01-01 00:00:%02d'",
+                  sirius::type_id::TIMESTAMP,
+                  cudf::type_id::INT64});
+  INFO(kase.name);
+
+  auto values = [&](bool reversed) {
+    std::string query = "SELECT k FROM (VALUES ";
+    for (int i = 1; i <= 20; ++i) {
+      int const k = reversed ? 21 - i : i;
+      char literal[64];
+      std::snprintf(literal, sizeof(literal), kase.literal, k);
+      query += std::string(i > 1 ? ", (" : "(") + literal + ")";
+    }
+    return query + ") t(k)";
+  };
+
+  con->BeginTransaction();
+  try {
+    auto make_sender = [&](bool reversed) {
+      fragment_spec spec;
+      spec.plan_source  = sirius::test::sql_plan_source(values(reversed));
+      spec.outputs      = {0, 1};
+      spec.partitioning = sirius::op::partition_spec{{0}};
+      auto sender       = std::make_unique<streaming_fragment>(*con->context, std::move(spec));
+      sender->build();
+      sender->run();
+      return sender;
+    };
+    auto forward  = make_sender(false);
+    auto backward = make_sender(true);
+    REQUIRE(forward->sink_types()[0].id() == kase.type);
+    REQUIRE(backward->sink_types()[0].id() == kase.type);
+
+    auto drain_keys = [&](streaming_fragment& sender, stream_id_t destination) {
+      std::vector<std::int64_t> keys;
+      while (auto batch = sender.pull(destination)) {
+        auto const column = sirius::get_cudf_table_view(**batch).column(0);
+        auto const stored = cudf::bit_cast(column, cudf::data_type{kase.storage});
+        if (kase.storage == cudf::type_id::INT32) {
+          auto host = sirius::test::operator_utils::copy_column_to_host<std::int32_t>(stored);
+          keys.insert(keys.end(), host.begin(), host.end());
+        } else {
+          auto host = sirius::test::operator_utils::copy_column_to_host<std::int64_t>(stored);
+          keys.insert(keys.end(), host.begin(), host.end());
+        }
+      }
+      std::sort(keys.begin(), keys.end());
+      return keys;
+    };
+
+    std::size_t routed = 0;
+    for (stream_id_t destination : {0, 1}) {
+      auto const from_forward  = drain_keys(*forward, destination);
+      auto const from_backward = drain_keys(*backward, destination);
+      // Both destinations get keys, so matching sets are not just "everything went to one".
+      REQUIRE_FALSE(from_forward.empty());
+      REQUIRE(from_forward == from_backward);
+      routed += from_forward.size();
+    }
+    REQUIRE(routed == 20);
+
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
+  }
+}
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-9d: a TIMESTAMP key in another unit is still refused",
+                 "[integration][streaming_fragment]")
+{
+  // TIMESTAMP_NS stores the same instant as a different integer than TIMESTAMP does, so a
+  // sender holding it would route matching keys elsewhere.
+  con->BeginTransaction();
+  fragment_spec spec;
+  spec.plan_source = sirius::test::sql_plan_source(
+    "SELECT k::TIMESTAMP_NS AS k FROM (VALUES (TIMESTAMP '1995-01-01 00:00:01')) t(k)");
+  spec.outputs      = {0, 1};
+  spec.partitioning = sirius::op::partition_spec{{0}};
+  streaming_fragment fragment(*con->context, std::move(spec));
+  REQUIRE_THROWS_WITH(fragment.build(), ContainsSubstring("unsupported partition key type"));
+  con->Rollback();
+}
+
+// ============================================================================
 // FRAG-10: build() holds no query window, so fragments build up front and run in any order
 // ============================================================================
 
@@ -1678,5 +1850,172 @@ TEST_CASE_METHOD(fragment_fixture,
       con->Rollback();
       throw;
     }
+  }
+}
+
+// ============================================================================
+// FRAG-STREAM: an output drained on its own thread while run() produces it
+// ============================================================================
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-STREAM: an output stream drains from another thread during run()",
+                 "[integration][streaming_fragment]")
+{
+  using availability = batch_stream::availability;
+  auto make_leaf     = [&] {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(kLeafQuery);
+    spec.outputs     = {0};
+    return std::make_unique<streaming_fragment>(*con->context, std::move(spec));
+  };
+  // Drains `stream` until it ends; rethrows the fragment's error.
+  auto drain = [](batch_stream& stream) {
+    std::vector<std::int32_t> values;
+    for (;;) {
+      switch (stream.wait_for(std::chrono::milliseconds(50))) {
+        case availability::END_OF_STREAM: std::sort(values.begin(), values.end()); return values;
+        case availability::WAITING: break;
+        case availability::HAS_DATA:
+          if (auto batch = stream.try_pull()) {
+            auto view = sirius::get_cudf_table_view(*batch);
+            auto col =
+              sirius::test::operator_utils::copy_column_to_host<std::int32_t>(view.column(0));
+            values.insert(values.end(), col.begin(), col.end());
+          }
+          break;
+      }
+    }
+  };
+
+  con->BeginTransaction();
+  try {
+    SECTION("a stream taken before run() waits, then delivers every batch and its end")
+    {
+      auto fragment = make_leaf();
+      REQUIRE_THROWS_WITH(fragment->output_stream(0), ContainsSubstring("requires build()"));
+      fragment->build();
+      REQUIRE_THROWS_WITH(fragment->output_stream(1), ContainsSubstring("no output stream"));
+      auto stream = fragment->output_stream(0);
+      REQUIRE(stream->classify() == availability::WAITING);
+      REQUIRE(stream->wait_for(std::chrono::milliseconds(1)) == availability::WAITING);
+
+      std::vector<std::int32_t> drained;
+      std::exception_ptr consumer_error;
+      std::thread consumer([&] {
+        try {
+          drained = drain(*stream);
+        } catch (...) {
+          consumer_error = std::current_exception();
+        }
+      });
+      fragment->run();
+      consumer.join();
+      REQUIRE_FALSE(consumer_error);
+      REQUIRE(drained == std::vector<std::int32_t>{1, 2, 3, 4, 5});
+      REQUIRE(fragment->drained(0));
+    }
+
+    SECTION("a failed run() releases the consumer with its cause")
+    {
+      auto fragment = make_leaf();
+      fragment->build();
+      auto stream = fragment->output_stream(0);
+      std::exception_ptr consumer_error;
+      std::thread consumer([&] {
+        try {
+          static_cast<void>(drain(*stream));
+        } catch (...) {
+          consumer_error = std::current_exception();
+        }
+      });
+      con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state")
+        ->get_scan_manager()
+        .bump_pin_registry_epoch_for_testing();
+      REQUIRE_THROWS_WITH(fragment->run(), ContainsSubstring("pinned or unpinned"));
+      consumer.join();
+      REQUIRE(consumer_error);
+      REQUIRE_THROWS_WITH(std::rethrow_exception(consumer_error),
+                          ContainsSubstring("pinned or unpinned"));
+    }
+
+    SECTION("a fragment destroyed without running fails a stream it handed out")
+    {
+      auto fragment = make_leaf();
+      fragment->build();
+      auto stream = fragment->output_stream(0);
+      fragment.reset();
+      REQUIRE(stream->classify() == availability::HAS_DATA);
+      REQUIRE_THROWS_WITH(stream->try_pull(), ContainsSubstring("destroyed without running"));
+    }
+
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
+  }
+}
+
+// ============================================================================
+// FRAG-17: an interrupt from another thread stops a run retrying out-of-memory
+// ============================================================================
+
+TEST_CASE_METHOD(fragment_fixture,
+                 "FRAG-17: an interrupt stops a run retrying out-of-memory, and the next run works",
+                 "[integration][streaming_fragment][interrupt]")
+{
+  auto set = [&](const std::string& sql) {
+    auto result = con->Query(sql);
+    REQUIRE_FALSE(result->HasError());
+  };
+  // Uninterrupted, the run would retry for about 20 s before giving up.
+  set("SET sirius_test_inject_gpu_task_oom=1000000");
+  set("SET sirius_test_gpu_task_retry_limit=2000");
+  set("SET sirius_test_gpu_task_retry_backoff_ms=10");
+  auto sirius_ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  REQUIRE(sirius_ctx != nullptr);
+  auto tasks_started = sirius_ctx->window_task_counter();
+
+  con->BeginTransaction();
+  try {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(kLeafQuery);
+    spec.outputs     = {0};
+    streaming_fragment stuck(*con->context, std::move(spec));
+    stuck.build();
+
+    auto const tasks_before = tasks_started->load();
+    auto run                = std::async(std::launch::async, [&] { stuck.run(); });
+    auto const deadline     = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (tasks_started->load() < tasks_before + 3 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(tasks_started->load() >= tasks_before + 3);  // retrying out-of-memory
+
+    auto const interrupted_at = std::chrono::steady_clock::now();
+    con->Interrupt();
+    REQUIRE(run.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+    CHECK(std::chrono::steady_clock::now() - interrupted_at < std::chrono::seconds(2));
+    REQUIRE_THROWS_AS(run.get(), duckdb::InterruptException);
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
+  }
+
+  set("SET sirius_test_inject_gpu_task_oom=0");
+  con->BeginTransaction();
+  try {
+    fragment_spec spec;
+    spec.plan_source = sirius::test::sql_plan_source(kLeafQuery);
+    spec.outputs     = {0};
+    streaming_fragment next(*con->context, std::move(spec));
+    next.build();
+    next.run();
+    REQUIRE(drain_row_count(next, 0) == kLeafRows);
+    con->Rollback();
+  } catch (...) {
+    con->Rollback();
+    throw;
   }
 }

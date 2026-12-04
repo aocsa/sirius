@@ -424,6 +424,47 @@ DuckDB's `Overflow in negation of numeric value!`; the check is a `cudf::contain
 `abs` (one stream sync). Unsigned, HUGEINT and INTERVAL negation, and a result type that differs
 from the operand's, stay on the CPU. `negate` is an AST breaker. Tests are tagged `[negate]`.
 
+### Numeric casts
+
+`cudf::cast` truncates toward zero and wraps values that do not fit, where DuckDB rounds and
+range-checks. Semantic casts from an integer, FLOAT, DOUBLE or DECIMAL to a DECIMAL or integer type
+therefore go through `checked_cast()` (`src/expression_evaluator/checked_cast.hpp`), which
+composes cuDF operations to follow DuckDB. DECIMAL to an integer and casts from HUGEINT keep the
+paths described under [DECIMAL to integer casts](#decimal-to-integer-casts) and
+[HUGEINT](#hugeint):
+
+- FLOAT and DOUBLE to DECIMAL compute `round(double(x) * 10^scale)` in FP64 with DuckDB's own
+  power-of-ten table, so each step is the same correctly rounded IEEE operation as on the CPU.
+  The rounded DOUBLE is converted exactly, for FLOAT input too: DuckDB 2.0 no longer narrows it
+  back to FLOAT, which lost digits beyond 2^24.
+- FLOAT and DOUBLE to an integer round to the nearest integer, ties to even (`RINT`, DuckDB's
+  `std::nearbyint`): `CAST(2.5 AS INTEGER)` is 2 and `CAST(-2.675 AS INTEGER)` is -3. As in DuckDB
+  2.0, the rounded value must fit: 127.6 fails for TINYINT, while -128.4 and -0.4 cast to TINYINT
+  -128 and UTINYINT 0.
+- DECIMAL to a smaller scale rounds half away from zero (`cudf::round_decimal` with `HALF_UP`).
+  Other integer and DECIMAL conversions are exact once the value fits: within the target's range,
+  or below `10^(precision - scale)` for a DECIMAL.
+- A non-NULL value that does not fit, NaN, or an infinity fails the cast: `CAST` throws
+  `sirius::invalid_input_exception`, so the query replays on the CPU and raises DuckDB's conversion
+  error, and `TRY_CAST` returns NULL. Checking for failed rows synchronizes the stream; casts that
+  cannot fail, such as integer widening, skip the check.
+- The GPU evaluates every conjunct of a filter on every row, so a `CAST` in a filter also sees rows
+  that another conjunct, or DuckDB's scan filter, would discard first. If one of those rows fails,
+  the query replays on the CPU and returns DuckDB's result.
+- UHUGEINT runs as UINT64, and a FLOAT or DOUBLE cast to HUGEINT is rounded as INT64 before it
+  widens to the DECIMAL128 carrier, so a value outside those types may be valid in DuckDB. Such a
+  cast throws for that value even under `TRY_CAST`, and the CPU replay decides. An integer cast to
+  HUGEINT always fits and uses `cudf::cast`.
+
+The cuDF AST `CAST_TO_INT64`, `CAST_TO_UINT64` and `CAST_TO_FLOAT64` ops convert like
+`static_cast`. `ast::cast::lowers_to_cudf_ast()` admits a semantic cast to the AST only when that
+matches DuckDB: any cast to DOUBLE, and casts to BIGINT or UBIGINT from BOOLEAN or integer types
+whose values all fit. HUGEINT is not among them: its DECIMAL128 carrier lowers only to DOUBLE
+(`ast_supports_cast`). The evaluator and the AST op counter use it, and `gpu_expression_translator`
+applies it on top of `ast_supports_cast`.
+
+The SQL comparisons against DuckDB are tagged `[decimal_cast]` and `[integer_cast]`.
+
 ### Rounding
 
 `round(x)` and `round(x, n)` on FLOAT and DOUBLE map to `function_id::round` and run in
@@ -449,6 +490,28 @@ with `cudf::contains` whether the input holds that value and throws. The query t
 CPU, which raises DuckDB's error. Unsigned integers have no such value and are returned as they are.
 HUGEINT falls back at plan time.
 
+### Exact decimal division
+
+DuckDB's `/` on DECIMAL returns DOUBLE, and cuDF's fixed-point DIV truncates. Sirius registers its
+own scalar function, `sirius_decimal_divide(dividend, divisor, result_scale)`
+(`src/expression/decimal_divide_function.cpp`), for the StarRocks compute node's DECIMAL `/` and AVG:
+
+- The operands are DECIMAL or integer values; `result_scale` is an integer constant from 0 to 38.
+  The bind returns `DECIMAL(38, result_scale)` and casts the operands so they are 32-, 64- or
+  128-bit (narrow integers to INTEGER, DECIMAL of precision 4 or less to precision 9).
+- The quotient is exact and rounded half away from zero. The dividend is scaled by
+  `10^(result_scale + divisor scale - dividend scale)` in 256 bits, so it never overflows where the
+  quotient fits.
+- A NULL operand or a zero divisor gives NULL. A quotient that needs more than 38 digits raises an
+  error: DuckDB's `OutOfRangeException` on the CPU, `sirius::invalid_input_exception` on the GPU.
+  The GPU call synchronizes its stream to read the null and overflow counts.
+
+The GPU dispatches it as `function_id::decimal_divide` to `sirius::decimal_divide()`
+(`src/cuda/decimal_divide.cu`), one row per thread, with the validity mask built from warp ballots.
+The CPU function and the kernel share the arithmetic in `src/helper/decimal_divide.hpp`. Both the
+extension and the FFI's embedded DuckDB register the function, so Substrait plans resolve it by
+name. The SQL tests are tagged `[decimal_divide]`.
+
 ### Logical AND/OR NULL semantics
 
 SQL `AND`/`OR` use Kleene three-valued logic (`TRUE OR NULL = TRUE`, `FALSE AND NULL = FALSE`), so SQL conjunctions map to cuDF's Kleene operators — `NULL_LOGICAL_AND`/`NULL_LOGICAL_OR` as AST operators and `cudf::binary_operator::NULL_LOGICAL_*` on the materialize path — rather than the strictly null-propagating `LOGICAL_*` variants.
@@ -467,7 +530,7 @@ The following translate directly into cuDF AST nodes:
 | Comparison | `=`, `!=`, `<`, `>`, `<=`, `>=`, `IS NOT DISTINCT FROM` (via `NULL_EQUALS`) |
 | Logical | `AND`, `OR` (Kleene `NULL_LOGICAL_AND`/`NULL_LOGICAL_OR`), `NOT` |
 | BETWEEN | Translated to `(val >= lower) AND (val <= upper)` |
-| Casting | Fixed-width types: `UBIGINT`, `BIGINT`, `DOUBLE` (see `supported_ast_cast_types`); from HUGEINT only `DOUBLE` (`ast_supports_cast`) |
+| Casting | To `DOUBLE`, and to `BIGINT`/`UBIGINT` from integers that fit (see `ast::cast::lowers_to_cudf_ast`); from DECIMAL and HUGEINT only `DOUBLE` (`ast_supports_cast`) |
 
 Anything outside this set is an AST breaker and forces materialization at that node.
 

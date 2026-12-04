@@ -87,6 +87,8 @@ enum class function_id : uint16_t {
   // Additional numeric functions
   round,
   abs,
+
+  // Unary arithmetic
   negate,  // unary minus: DuckDB's one-argument "-"
 
   // List operations
@@ -94,6 +96,9 @@ enum class function_id : uint16_t {
   list_zip,
   list_transform,
   array_extract,
+
+  // Decimal functions
+  decimal_divide,  // sirius_decimal_divide(): exact quotient as DECIMAL(38, s), half away from 0
 };
 
 /**

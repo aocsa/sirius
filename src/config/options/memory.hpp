@@ -50,11 +50,20 @@ struct gpu_memory_options : block_base<gpu_memory_options> {
       .mark_production()
       .describe("GPU memory usage at which spilling stops")
       .build();
+  /// `async_capped` holds the pool at the space's capacity; `async` is cuCascade's default pool.
+  config_option<std::string> allocator = option<std::string>("allocator")
+                                           .validate(gpu_allocator_name{})
+                                           .fallback(std::string{"async"})
+                                           .describe("GPU pool allocator: async or async_capped")
+                                           .build();
 
   auto fields()
   {
-    return field_list(
-      usage_limit, reservation_limit, downgrade_trigger_fraction, downgrade_stop_fraction);
+    return field_list(usage_limit,
+                      reservation_limit,
+                      downgrade_trigger_fraction,
+                      downgrade_stop_fraction,
+                      allocator);
   }
 
   void validate(std::string_view path) const

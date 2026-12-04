@@ -25,6 +25,18 @@ struct fraction {
   }
 };
 
+/// Accepts the names of the GPU pool allocators.
+struct gpu_allocator_name {
+  [[nodiscard]] bool operator()(std::string const& value) const
+  {
+    return value == "async" || value == "async_capped";
+  }
+  [[nodiscard]] static constexpr const char* description() noexcept
+  {
+    return "must be one of async, async_capped";
+  }
+};
+
 /// Accepts (0, 1] (NaN fails).
 struct positive_fraction {
   [[nodiscard]] bool operator()(double value) const noexcept { return value > 0.0 && value <= 1.0; }

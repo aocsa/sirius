@@ -68,6 +68,12 @@ struct gpu_space_options : block_base<gpu_space_options> {
       .fallback(ubytes(detail::gpu_space_defaults().memory_capacity))
       .describe("capacity of the GPU memory space")
       .build();
+  /// The space's GPU pool; see `sirius.memory.gpu.allocator`.
+  config_option<std::string> allocator = option<std::string>("allocator")
+                                           .validate(gpu_allocator_name{})
+                                           .fallback(std::string{"async"})
+                                           .describe("GPU pool allocator: async or async_capped")
+                                           .build();
 
   auto fields()
   {
@@ -76,7 +82,8 @@ struct gpu_space_options : block_base<gpu_space_options> {
                       reservation_limit_fraction,
                       downgrade_trigger_fraction,
                       downgrade_stop_fraction,
-                      memory_capacity);
+                      memory_capacity,
+                      allocator);
   }
 
   void validate(std::string_view path) const

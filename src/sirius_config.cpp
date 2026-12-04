@@ -23,6 +23,7 @@
 #include "exec/thread_defaults.hpp"
 #include "exec/thread_util.hpp"
 #include "log/logging.hpp"
+#include "memory/capped_async_memory_resource.hpp"
 #include "memory/size_arithmetic.hpp"
 
 #include <cuda_runtime_api.h>
@@ -215,6 +216,7 @@ struct gpu_mem_config {
   std::variant<double, std::uint64_t> reservation_limit{1.0};
   double downgrade_trigger_fraction{0.8};
   double downgrade_stop_fraction{0.6};
+  cucascade::memory::DeviceMemoryResourceFactoryFn allocator_factory;
 
   void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
   {
@@ -235,6 +237,7 @@ struct gpu_mem_config {
       builder.set_reservation_limit_per_gpu(std::get<std::uint64_t>(reservation_limit));
     }
     builder.set_downgrade_fractions_per_gpu(downgrade_trigger_fraction, downgrade_stop_fraction);
+    if (allocator_factory) { builder.set_gpu_memory_resource_factory(allocator_factory); }
     // Keep the high-level path on Sirius's default. The low-level
     // space.gpu[] replacement surface retains the diagnostic per-stream control.
     builder.track_reservation_per_stream(false);
@@ -494,11 +497,14 @@ try {
   settings._gpus_per_query  = impl->topo.gpus_per_query;
 
   // -- memory tiers
-  auto const& gpu                           = user.memory.gpu;
-  impl->gpu_cfg.usage_limit                 = bytes_or_fraction(gpu.usage_limit);
-  impl->gpu_cfg.reservation_limit           = bytes_or_fraction(gpu.reservation_limit);
-  impl->gpu_cfg.downgrade_trigger_fraction  = gpu.downgrade_trigger_fraction.get();
-  impl->gpu_cfg.downgrade_stop_fraction     = gpu.downgrade_stop_fraction.get();
+  auto const& gpu                          = user.memory.gpu;
+  impl->gpu_cfg.usage_limit                = bytes_or_fraction(gpu.usage_limit);
+  impl->gpu_cfg.reservation_limit          = bytes_or_fraction(gpu.reservation_limit);
+  impl->gpu_cfg.downgrade_trigger_fraction = gpu.downgrade_trigger_fraction.get();
+  impl->gpu_cfg.downgrade_stop_fraction    = gpu.downgrade_stop_fraction.get();
+  if (gpu.allocator.get() == "async_capped") {
+    impl->gpu_cfg.allocator_factory = memory::make_capped_async_pool_factory();
+  }
   auto const& host                          = user.memory.host;
   impl->host_cfg.capacity                   = bytes_or_fraction(host.capacity);
   impl->host_cfg.reservation_limit          = bytes_or_fraction(host.reservation_limit);
@@ -767,6 +773,9 @@ try {
     cfg.downgrade_trigger_fraction = space.downgrade_trigger_fraction.get();
     cfg.downgrade_stop_fraction    = space.downgrade_stop_fraction.get();
     cfg.memory_capacity            = space.memory_capacity.get().count();
+    if (space.allocator.get() == "async_capped") {
+      cfg.mr_factory_fn = memory::make_capped_async_pool_factory();
+    }
     settings._memory_space_configs.emplace_back(std::move(cfg));
   }
   for (auto const& space : user.space.host) {

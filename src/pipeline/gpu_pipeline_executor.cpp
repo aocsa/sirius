@@ -21,6 +21,7 @@
 #include "cuda/device_health.hpp"
 #include "cuda_runtime_api.h"
 #include "downgrade/downgrade_executor.hpp"
+#include "duckdb/common/exception.hpp"
 #include "exec/leased_callable.hpp"
 #include "log/logging.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -45,6 +46,23 @@
 #include <utility>
 namespace sirius {
 namespace pipeline {
+
+namespace {
+
+// True when the task's query was interrupted, and the caller must drop the task instead of
+// running or retrying it. The query fails with DuckDB's InterruptException, so its thread drains
+// and releases it like any other failure.
+bool fail_if_interrupted(completion_handler* completion, uint64_t task_id)
+{
+  if (!completion || !completion->is_interrupted()) { return false; }
+  if (!completion->has_error()) {
+    SIRIUS_LOG_INFO("GPU Pipeline Executor: query interrupted, dropping task {}", task_id);
+  }
+  completion->report_error(std::make_exception_ptr(duckdb::InterruptException()));
+  return true;
+}
+
+}  // namespace
 
 gpu_pipeline_executor::gpu_pipeline_executor(
   sirius::exec::query_lifecycle_registry& lifecycle,
@@ -177,6 +195,8 @@ void gpu_pipeline_executor::process_task(
     auto const query_id = pipe ? pipe->get_query_id() : make_query_id(0);
     iteration_query     = query_id;
     if (!_query_lifecycle.accepts_work(query_id)) { return; }
+    // Before the reservation: an interrupted query must not wait for memory or force a downgrade.
+    if (fail_if_interrupted(iteration_completion.get(), gpu_task->get_task_id())) { return; }
     // Pass this executor's memory space so cross-space inputs (host/disk tiers and GPU data on
     // another device, which prepare clones into this space) are counted in the reservation.
     auto reservation_info = gpu_task->get_estimated_reservation_size_info(_memory_space);
@@ -427,6 +447,8 @@ void gpu_pipeline_executor::process_task(
         // The enclosing leased callable retains all captures through this error boundary.
         try {
           try {
+            // The reservation may have waited long enough for the query to be interrupted.
+            if (fail_if_interrupted(completion.get(), task->get_task_id())) { return; }
             if (completion) completion->record_task_started();
             task->execute(::cuda::stream_ref{exc_stream.get()});
             _tasks_executed.fetch_add(1, std::memory_order_relaxed);
@@ -434,6 +456,8 @@ void gpu_pipeline_executor::process_task(
             // Only THIS query's error state suppresses the reschedule. Previously one query's
             // failure silently stopped every other query's tasks from rescheduling.
             if (completion && completion->has_error()) { return; }
+            // Without this an interrupted query keeps retrying until the retry cap.
+            if (fail_if_interrupted(completion.get(), task->get_task_id())) { return; }
             auto* gpu_task = cast_to_gpu_pipeline_task(task.get());
             if (!gpu_task) {
               SIRIUS_LOG_ERROR("GPU Pipeline Executor: Failed to cast task for reschedule");
