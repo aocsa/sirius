@@ -7,7 +7,7 @@ process and no merge of `experimental/starrocks`.
 
 Reference: [starrocks-libsirius-plan.md](starrocks-libsirius-plan.md) (gap report, first step
 plan, and section D for what is built on `integration/starrocks-libsirius`). Line references
-below are to that branch at `ed4de5613` unless a `pr-2663:` prefix says otherwise.
+below are to that branch at `06d27513b` unless a `pr-2663:` prefix says otherwise.
 
 ## Is it possible?
 
@@ -25,9 +25,9 @@ Yes, with one caveat about what "on top of #2663" gives.
   for C and C++ only, with no Rust wrapper.** That is the one decision of the first plan it
   changes.
 - **What carries over.** The engine work already done is `main`-based and ports. A probe
-  cherry-pick onto `pr-2663` (no build): `061fd13c3` applies clean; `e4e9de764` conflicts in 4
+  cherry-pick onto `pr-2663` (no build): `3903d2e74` applies clean; `620232f75` conflicts in 4
   files, 5 hunks (3 of the files are the FFI and Rust bridge, which this track does not need);
-  `ed4de5613`, tried alone, conflicts in 7 files, about 10 hunks, again mostly FFI, Rust bridge
+  `06d27513b`, tried alone, conflicts in 7 files, about 10 hunks, again mostly FFI, Rust bridge
   and docs.
 
 Nothing here needs a change under `experimental/starrocks`. The 7 recorded fragments are copied
@@ -69,7 +69,7 @@ Per step, run the tags named; run the whole suite once per commit batch with
 
 | # | Step | Files | Verified by | Needs |
 |---|---|---|---|---|
-| 1 | New branch `integration/starrocks-cpp` from `pr-2663`. Cherry-pick the engine commits: `061fd13c3` (sink target list, source sender count), `e4e9de764` (host-planned ranks; drop its FFI and Rust hunks), `ed4de5613` (fragment exchange edges; drop its FFI and Rust hunks and the FFI test) | `src/op/sirius_physical_exchange_{sink,source}.*`, `src/sirius_config.hpp`, `src/planner/*`, `src/exec/streaming_fragment.*`, `src/exec/stream_bind_catalog.*`, `src/exchange/fragment_edges.*`, `src/pipeline/sirius_pipeline.*`, `src/planner/query.cpp`, their tests | `[exchange]`, `[streaming_fragment]`, `[fragment_edges]`, `[plan]` pass | none |
+| 1 | New branch `integration/starrocks-cpp` from `pr-2663`. Cherry-pick the engine commits: `3903d2e74` (sink target list, source sender count), `620232f75` (host-planned ranks; drop its FFI and Rust hunks), `06d27513b` (fragment exchange edges; drop its FFI and Rust hunks and the FFI test) | `src/op/sirius_physical_exchange_{sink,source}.*`, `src/sirius_config.hpp`, `src/planner/*`, `src/exec/streaming_fragment.*`, `src/exec/stream_bind_catalog.*`, `src/exchange/fragment_edges.*`, `src/pipeline/sirius_pipeline.*`, `src/planner/query.cpp`, their tests | `[exchange]`, `[streaming_fragment]`, `[fragment_edges]`, `[plan]` pass | none |
 | 2 | Fixtures: the 7 weather fragments as JSON, and the script that made them. Copy `leaf-{0..3}.bin`, `merge-{0,1}.bin`, `gather.bin` and their README from `experimental/starrocks/crates/starrocks-plan-translator/tests/fixtures/weather-4cn/` on `integration/starrocks-libsirius`; write `thrift_to_json.py` (Python bindings from the StarRocks 4.1.3 IDL, as `debug_to_thrift.py` there does, then a JSON protocol with field names) | new `test/cpp/starrocks/fixtures/weather-4cn/{*.bin,*.json,README.md,thrift_to_json.py}` | the JSON of each file names its plan nodes, `destinations`, `per_exch_num_senders` and scan ranges; spot-check against the Debug dumps in `/tmp/aocsa-integ-tools/weather-cluster/dumps` | none |
 | 3 | `fe_fragment`: a C++ reader for exactly the fields the query uses: plan nodes (type, id, `num_children`, aggregation keys, functions and phase flags, file scan, exchange), descriptor slots (name, type), the output sink (`dest_node_id`, partition type and expressions, or result sink), `destinations`, `per_exch_num_senders`, `sender_id`, `fragment_instance_id`, scan ranges (path, offset, length). An unknown node type is an error, not a skip | new `test/cpp/starrocks/fe_fragment.{hpp,cpp}`, `test/cpp/starrocks/test_fe_fragment.cpp`, `cmake/sirius-test-sources.cmake` | test: 7 files load; 4 leaves, 2 merges, 1 gather; exchange ids 2 and 4; sender counts 4 and 2; 31 scan ranges in total | 2 |
 | 4 | Plan construction, part 1: a string type; a Parquet scan over a list of splits (path, offset, length) with a column projection | `include/sirius-c/schema.h`, `include/sirius-c/plan/plan.h`, `src/c_api/plan.cpp`, `src/c_api/plan_internal.hpp`, `include/sirius/schema.hpp`, `include/sirius/plan/plan.hpp`, `test/cpp/plan/` | `[plan]`: `describe()` prints `Scan FILES [RainToday]  shards=explicit_splits` | 1 |

@@ -1,7 +1,7 @@
 # StarRocks fragments as one libsirius plan: gap report and step plan
 
 Branch `integration/starrocks-libsirius`. The `path:line` references in sections
-A and B are to commit `510c65fe9`, before any step was built. Section D records the decisions
+A and B are to commit `e38c6342f`, before any step was built. Section D records the decisions
 taken on the plan and what is built.
 
 Target, for `SELECT RainToday, count(*) FROM weather GROUP BY RainToday` on 4 compute nodes (CNs):
@@ -24,6 +24,28 @@ Output "result"
 ```
 
 ## A. Integration branch
+
+**Rebased on 2026-12-04.** The base is now `upstream/main` at `f3773aeec` with one merge,
+`experimental/starrocks` (`c82cf5342`), as commit `a069692ca`: #2671, #2662 and #2663 are on
+`main`. The rest of this section describes the base as it was first built, on `ebdd42360`; the
+new base's tree is that base merged with `main`, so its resolutions are kept. What changed:
+
+- **Names.** `main` calls a rank a worker throughout the engine (`worker_t`,
+  `exchange_service::worker()`, the setting `sirius_exchange_worker`). The 53 commits of this
+  branch were replayed with that rename applied to their side of every file except this
+  document and the other `starrocks-*` documents at the repository root, which keep "rank" in
+  their text. Commit ids cited here are the rebased ones; job records outside the repository
+  name the old ids.
+- **Conflicts.** 20 files in the base (11 taken from `main`, where its merged form of the
+  three PRs differs from the heads merged earlier; 9 merged by hand) and four of the 53
+  commits (the sink's target list, the host-planned setting, the fragment edges' CMake entry,
+  the abort watchers).
+- **Function ids.** `function_id::decimal_divide` moved to the end of the enum, after the list
+  ids `main` added, so `main`'s id values are kept.
+- **cuCascade.** `main`'s cuCascade (`683344b92`) serves DISK through io contexts and has no
+  disk backend. The ring exchange of `experimental/starrocks` now writes its landed frames
+  through the space's io context (`src/exec/exchange_ring_ends.cpp`).
+- The branch before the rebase is `ae619f766`, on base `c91291f72`.
 
 **Base and order.** Base is `upstream/main` at `ebdd42360`. `main` already has both things the
 result must contain: #2500's plan construction (`26b5caba3`) and the d-sirius exchange under
@@ -388,10 +410,10 @@ Decisions on the plan page (`starrocks-libsirius-plan.html`):
 | 3 to 5 | Not started (upstream) | |
 | 6 | Done | `exchange_spec::targets`; `[exchange][operators]`: world of 4, targets {2, 1}, ranks 0 and 3 get neither rows nor an end |
 | 7 | Done except the connect of two or more peers through the FFI, which no test covers | `sirius_exchange_host_planned`, `operator_params::plans_exchanges()` at three planner sites, `sirius::ffi::make_context_with_exchange`, `SiriusContext::with_exchange` in `sirius-ffi`; tests in `[exchange][planner]`, `[planner][distributed]`, and an FFI test on a world of one |
-| 8 | Done (`ed4de5613`). A fragment declares exchange inputs and an exchange output; the lowering is in `src/exchange/fragment_edges.{hpp,cpp}`; the host ends or aborts the query (`Context::end_exchange_query`, `abort_exchange_query`). Not covered: two contexts or a real network; the Rust wrapper is compiled only | `[exchange][fragment_edges]` (7 cases over the loopback fabric), one FFI test in a world of one, full suite passes |
-| 9 | Done (`2d9faf925`). Each `Fragment` has its own connection; `build()` plans under planning admission; stream views are temporary; `Context::interrupt()` cancels every run in flight. N fragments at once need `sirius.max_concurrent_queries >= N` | 7 new tests in `[sirius_ffi]` and `[fragment_edges]`; full suite passes |
-| 10, 11 | Done (`ed2360894`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
-| 12 | Done (`7a43a0605`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
+| 8 | Done (`06d27513b`). A fragment declares exchange inputs and an exchange output; the lowering is in `src/exchange/fragment_edges.{hpp,cpp}`; the host ends or aborts the query (`Context::end_exchange_query`, `abort_exchange_query`). Not covered: two contexts or a real network; the Rust wrapper is compiled only | `[exchange][fragment_edges]` (7 cases over the loopback fabric), one FFI test in a world of one, full suite passes |
+| 9 | Done (`f3061e1f1`). Each `Fragment` has its own connection; `build()` plans under planning admission; stream views are temporary; `Context::interrupt()` cancels every run in flight. N fragments at once need `sirius.max_concurrent_queries >= N` | 7 new tests in `[sirius_ffi]` and `[fragment_edges]`; full suite passes |
+| 10, 11 | Done (`fa7c5fe3c`). `--exchange-peers` and `--brpc-peers` put a CN in exchange mode; its rank is the index of its own brpc address; senders declare an exchange output to their destinations' ranks, receivers declare exchange inputs with the FE's sender counts and start on arrival; the query number is 44 bits of the FE query id. The old ring and parking path stays for a CN started without the flags, and runtime filters are off in exchange mode | 219 CN tests without the engine, 31 recorded-fragment tests |
+| 12 | Done (`bdff19f06`). Exchange-mode runs are built on the engine thread and run on worker threads. The parking path is not removed, only unused in exchange mode | 222 engine-linked CN tests; a test that hangs without the change |
 | 13 | Done. In exchange mode a CN logs each fragment instance it accepts as a stage (`stage_plan::describe_instance`), and a CN started with `SIRIUS_CN_DUMP_FRAGMENTS` also writes each instance in thrift binary. The translator's `stage_view` example joins what all CNs wrote into the plan of stages and fails if two ends of an exchange disagree. `weather-4cn-run.sh` compares the joined stages of its run with the recorded fixtures' stages, bindings left out; `tpch-4cn-run.sh` joins each query's instances and fails the query if they do not join | 13 stage-plan tests; a CN test of the binary dump; the weather run's stages equal the recorded ones; the 22 TPC-H queries each join into one plan at SF1 and SF10 |
 | 14 | Partly done. What each of the three rewrites does in d-sirius, what exchange mode does instead and the smallest change for each are under "Step 14: plan rewrites across fragments". One runtime-filter case is in: a fragment's stream input counts as an opaque build, so the engine arms its own dynamic filter for a join whose build arrives from another fragment (`build_filter_evidence.cpp`). The aggregate split, filters that reach the scan of another fragment and sort boundaries are not built | On TPC-H SF10000 on a GB200 node, hinted Q8 goes from 160 s to 20 s, Q5 from 119 s to 19 s and Q9 from 257 s to 27 s; the 22 queries at SF100 and SF10000 return the expected rows; the C++ suite passes except one NIXL connect test that timed out in 3 runs on a shared host and passed in 2 earlier runs, one of them with this change |
 
@@ -425,7 +447,7 @@ What it took beyond the planned steps:
 
 - An engine fix: `make_context_with_exchange` used `SET sirius_exchange_*`, but the FFI's
   embedded database loads no Sirius extension, so those settings do not exist there
-  (`src/sirius_ffi.cpp`, in `7a43a0605`).
+  (`src/sirius_ffi.cpp`, in `bdff19f06`).
 - The engine config needs explicit memory limits when 4 engines share a host
   (`memory.gpu.usage_limit_bytes`, `memory.host.capacity_bytes`); the defaults take 99% of a GPU
   and 90% of a NUMA node per engine.
@@ -628,7 +650,7 @@ rows). Slurm jobs 28768 and 28827.
   were killed (`Killed`, most likely the kernel's out-of-memory killer). With that step fixed,
   job 28827 ran Q9, Q17 and Q18 again with no CN lost; their times above are from it.
 
-**Final run.** Slurm job 29062 on `presto-gb200-gcn-01`, on `9700c32a3` (the dynamic filter,
+**Final run.** Slurm job 29062 on `presto-gb200-gcn-01`, on `f8b3b66e0` (the dynamic filter,
 the FE's join order kept, and an abort that stops running fragments): the 22 queries with the
 FE's own plans, then the 9 hinted or rewritten forms, each twice, in one job. The 22 queries
 also ran once at SF100 on the node against DuckDB first, and all 22 passed.
@@ -672,27 +694,27 @@ also ran once at SF100 on the node against DuckDB first, and all 22 passed.
   input has no row estimate (the optimizer plans it as 1 row), and at SF100 the engine's
   join-order pass joined the five inputs with each other first and `lineitem` last. One of
   those joins had only `c_nationkey = s_nationkey` between its sides and asked for 481 GB. A
-  context made by `make_context_with_exchange` now turns that pass off (`b265facf2`). Q5 with
+  context made by `make_context_with_exchange` now turns that pass off (`1ed8fecdd`). Q5 with
   the FE's own plan then passes at SF100 and at SF10000.
 - **Q5 with the FE's own plan at SF10000.** The FE shuffles all of `lineitem` and the year's
   `orders` on the order key into one join stage (at SF100 it broadcasts `orders` instead). It
-  passes in 83 to 137 s: 5 of 5 runs on `b265facf2` and 8 of 8 on `9700c32a3`, in a fresh
+  passes in 83 to 137 s: 5 of 5 runs on `1ed8fecdd` and 8 of 8 on `f8b3b66e0`, in a fresh
   cluster and after Q3 and Q4 (jobs 29059, 29062, 29096, 29097). The abort fix does not change
   it. The time is that of moving GPU memory to host: in three logged runs each CN moved 530 to
   760 GiB during the query, on a 189 GB GPU with a 180 GiB host pool, because the probe rows
   arrive before the join's build side is complete.
-  It reached the timeout once, in job 28984 on `b265facf2`, and again in the run right after
+  It reached the timeout once, in job 28984 on `1ed8fecdd`, and again in the run right after
   it in the same cluster, which on that commit was still running the first one's fragments.
   That run was not reproduced. In it the build side reached two CNs after 62 s and 163 s,
   against 33 to 48 s in the runs that pass; there is no engine log of it, so what slowed it is
   not known.
 - **A failed query and the ones after it.** A fragment learned that its query was aborted
   only when it next read from or sent to the exchange. One with no exchange input, or whose
-  inputs had ended, went on scanning and joining and kept its GPU memory. On `b265facf2`, the
+  inputs had ended, went on scanning and joining and kept its GPU memory. On `1ed8fecdd`, the
   two Q6 runs right after Q2's out-of-memory failure failed at once with `not enough capacity
   to allocate memory`, Q3 to Q7 failed the same way in the benchmark, and Q22 took 67 s right
   after Q21's timeouts. The exchange service now tells a running fragment of the abort, and
-  the fragment fails its run (`9700c32a3`). With it the Q6 runs after Q2's failure take 12 s,
+  the fragment fails its run (`f8b3b66e0`). With it the Q6 runs after Q2's failure take 12 s,
   Q22 after Q21's timeouts takes 8 s, and the whole benchmark runs in sequence in one job.
   On the x86 host the same sequence shows no gain: the cancelled fragments' scan reads
   already in flight keep the local disk busy for about 5 s, and that disk is the host's limit.
@@ -723,7 +745,7 @@ of it in the benchmark's client (job 29102 for the client times):
   client to matter: the next largest result is Q20's 380,400 rows.
 
 **With the `mysql` client (current).** `tpch-4cn-run.sh` now reads each result with the `mysql`
-command-line client instead of pymysql (`3f908c339`), and a query's time runs from the client's
+command-line client instead of pymysql (`163b7b371`), and a query's time runs from the client's
 start to its last row written. Slurm job 29149 on `presto-gb200-gcn-01` ran the whole benchmark
 with it; the last column is job 29098, the same engine with the Python client.
 
@@ -774,7 +796,7 @@ the GPU, then on host, then on disk. In Q3 with the FE's plan the stage that pro
 ended after 126 to 136 s, and only then did the final join run.
 
 A receiving fragment now opens each exchange input for its senders, and a sending fragment
-waits for that (`d56bcc6c9`, `src/exchange/input_gate.*`; "Host-planned ranks" in
+waits for that (`b2c503bdf`, `src/exchange/input_gate.*`; "Host-planned ranks" in
 `docs/super-sirius/distributed-sirius.md`). The CN reads from the FE's plan which exchange a
 join probes and which exchanges its builds read (`stage_plan::probe_inputs`): the probe input
 opens once those have ended on the rank, every other input when the fragment starts.
@@ -799,9 +821,9 @@ on `presto-gb200-gcn-01`. GiB are summed over the 4 CNs.
   (`GPU_SCAN -> DYNAMIC_FILTER -> EXCHANGE_SINK`); here the engine wires it after the exchange
   source. Sending the filter to the senders is the open part of step 14's runtime filters.
 - All 22 queries return DuckDB's rows at SF100 on the x86 host with the change.
-- The full C++ suite passes on `d56bcc6c9`, and the CN's 223 tests pass.
+- The full C++ suite passes on `b2c503bdf`, and the CN's 223 tests pass.
 
-**The filter before the exchange was built and taken out again.** `726e4a791` had an inner join
+**The filter before the exchange was built and taken out again.** `dcb8a9c25` had an inner join
 send its Bloom filters with the start signal, and a sender drop, from the rows it routes to a
 rank, those that rank's filter rejects. It returned the right rows at SF100, and at SF30000 the
 Blooms reached the senders (2.2 GB each for Q3's `lineitem`). One run of each query with it
@@ -830,7 +852,7 @@ and writes 1,088 GiB to disk: the `lineitem` scan and its first join run before 
 join's build has arrived. The gate held a probe input that comes through an exchange, not a
 scan in the join's own fragment.
 
-**A scan that a join probes now waits too (`98b119133`).** A fragment finds, in its own plan,
+**A scan that a join probes now waits too (`5b66fbed5`).** A fragment finds, in its own plan,
 each scan that a hash join probes while an exchange input feeds the build side of that join or
 of a join above it, and creates no task for the scan until those inputs have ended on the rank
 (`exchange_edges::holds_probe_scans`, which the CN sets for every exchange-mode fragment).
@@ -860,7 +882,7 @@ At SF30000 (jobs 29443, 29444 and 29447):
 
 **The full run at SF30000 (job 29478, 2026-12-03).** The 22 queries, each twice, with the FE's
 own plans, and the 9 hinted or rewritten forms, each twice, on `presto-gb200-gcn-01` with the
-gate and the scan hold (`98b119133`), against d-sirius's `v2-sf30k-n1-nogds-gcn02`. Q5's hinted
+gate and the scan hold (`5b66fbed5`), against d-sirius's `v2-sf30k-n1-nogds-gcn02`. Q5's hinted
 form is the one with d-sirius's builds and the reduced `orders` side broadcast. Times in
 seconds; "Best" is the fastest passing run of either form, and every passing run returned the
 expected rows.
@@ -921,12 +943,12 @@ expected rows.
   (`~/starrocks-exchange-bench/tools-q21b-sf30k`; one run). With it all 22 queries have a
   passing form, and the sum of their best times is 1,452.6 s against 720.4 s, 2.02 times.
 
-**Keeping the FE's build sides: tried and reverted (`ae2b972de`, reverted in `06fe1fedf`; jobs
-29583 and 29596, 2026-12-04).** With `ae2b972de` a host-planned context also turned off DuckDB's
+**Keeping the FE's build sides: tried and reverted (`2794bdb23`, reverted in `6637b2fee`; jobs
+29583 and 29596, 2026-12-04).** With `2794bdb23` a host-planned context also turned off DuckDB's
 `BUILD_SIDE_PROBE_SIDE` pass, next to `JOIN_ORDER`, so each join built on the side the FE
 chose. It was reverted because of Q7 below, so the pass runs again and the "before" column is
 the branch's state. FE's own plans at SF30000, seconds;
-"before" is the full run above (job 29478, `98b119133`), job 29583 ran each query once and job
+"before" is the full run above (job 29478, `5b66fbed5`), job 29583 ran each query once and job
 29596 twice:
 
 | Query | Before, run 1 / run 2 | Job 29583 | Job 29596, run 1 / run 2 |
@@ -959,18 +981,18 @@ the branch's state. FE's own plans at SF30000, seconds;
   written 2,849 and 1,944 GiB to disk with 4,124 and 7,710 task retries (38 and 236 retries in
   the two earlier runs with engine logs), and the scan stage that the gate starts last
   ended at 350 to 573 s where it ended at 86 to 123 s. Neither choice has a row estimate
-  behind it. Q7 has no hinted form, so with `ae2b972de` it had no passing run under the 600 s
+  behind it. Q7 has no hinted form, so with `2794bdb23` it had no passing run under the 600 s
   limit.
 - **Q21 with the FE's plan still reaches the limit**, but its first join now builds on the
   suppliers (3.0 million build rows per CN) and its stage ends at 35 s. What is left is its
   anti and semi joins, which receive 113.8 and 180 billion `lineitem` rows through the
   exchange with no filter; 3,783 GiB went to disk (job 29583).
-- **No full run was made on `ae2b972de`.** Composed from the two jobs: for the 20 queries
+- **No full run was made on `2794bdb23`.** Composed from the two jobs: for the 20 queries
   other than Q7 and Q21, replacing the best times of Q4 (19.1 s) and Q22 (13.0 s) in the full
   run gives 815.3 s against d-sirius's 620.6 s, 1.31 times, where it was 1.39 times.
-- On `ae2b972de` all 22 queries return DuckDB's rows at SF100 on the x86 host, the CN's 223
+- On `2794bdb23` all 22 queries return DuckDB's rows at SF100 on the x86 host, the CN's 223
   tests pass and the full C++ suite passes.
-- After the revert the code is that of `5d8b78aa1`, which the full run above measured (the
+- After the revert the code is that of `5a6039581`, which the full run above measured (the
   only difference between the two trees is this document). Nothing was run again.
 - What the two results say together: inside a fragment neither the FE nor DuckDB has a row
   count for an exchange input, so either rule for the build side is right for some joins and
