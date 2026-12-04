@@ -899,9 +899,11 @@ expected rows.
   (`~/starrocks-exchange-bench/tools-q21b-sf30k`; one run). With it all 22 queries have a
   passing form, and the sum of their best times is 1,452.6 s against 720.4 s, 2.02 times.
 
-**The engine keeps the FE's build sides (`ae2b972de`, jobs 29583 and 29596, 2026-12-04).** A
-host-planned context now also turns off DuckDB's `BUILD_SIDE_PROBE_SIDE` pass, next to
-`JOIN_ORDER`, so each join builds on the side the FE chose. FE's own plans at SF30000, seconds;
+**Keeping the FE's build sides: tried and reverted (`ae2b972de`, reverted in `06fe1fedf`; jobs
+29583 and 29596, 2026-12-04).** With `ae2b972de` a host-planned context also turned off DuckDB's
+`BUILD_SIDE_PROBE_SIDE` pass, next to `JOIN_ORDER`, so each join built on the side the FE
+chose. It was reverted because of Q7 below, so the pass runs again and the "before" column is
+the branch's state. FE's own plans at SF30000, seconds;
 "before" is the full run above (job 29478, `98b119133`), job 29583 ran each query once and job
 29596 twice:
 
@@ -935,7 +937,7 @@ host-planned context now also turns off DuckDB's `BUILD_SIDE_PROBE_SIDE` pass, n
   written 2,849 and 1,944 GiB to disk with 4,124 and 7,710 task retries (38 and 236 retries in
   the two earlier runs with engine logs), and the scan stage that the gate starts last
   ended at 350 to 573 s where it ended at 86 to 123 s. Neither choice has a row estimate
-  behind it. Q7 has no hinted form, so with this commit it has no passing run under the 600 s
+  behind it. Q7 has no hinted form, so with `ae2b972de` it had no passing run under the 600 s
   limit.
 - **Q21 with the FE's plan still reaches the limit**, but its first join now builds on the
   suppliers (3.0 million build rows per CN) and its stage ends at 35 s. What is left is its
@@ -946,3 +948,8 @@ host-planned context now also turns off DuckDB's `BUILD_SIDE_PROBE_SIDE` pass, n
   run gives 815.3 s against d-sirius's 620.6 s, 1.31 times, where it was 1.39 times.
 - On `ae2b972de` all 22 queries return DuckDB's rows at SF100 on the x86 host, the CN's 223
   tests pass and the full C++ suite passes.
+- After the revert the code is that of `5d8b78aa1`, which the full run above measured (the
+  only difference between the two trees is this document). Nothing was run again.
+- What the two results say together: inside a fragment neither the FE nor DuckDB has a row
+  count for an exchange input, so either rule for the build side is right for some joins and
+  wrong for others.
