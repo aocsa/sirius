@@ -577,6 +577,7 @@ try {
   cufile.async_copies         = f.async_copies.get();
   cufile.copy_poll_us         = static_cast<std::size_t>(f.copy_poll.get().count());
   cufile.devices              = f.devices.get();
+
   auto const& r = sm.rest;
   auto& rest    = sm_cfg.rest;
   if (auto const* scans = r.n_max_concurrent_scans.get_if()) {
