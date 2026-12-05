@@ -116,14 +116,12 @@ class physical_planner : public sirius::planner::sirius_physical_plan_generator 
 };
 
 /// Tables `big` and `big2` (100,000 rows each), `huge` (1,000,000) and `small` (10 rows), with
-/// columns k and v, as Parquet files planned through read_parquet, and one-process plans of SQL
-/// over them.
-struct fixture {
+/// columns k and v, as Parquet files behind views of one Sirius database.
+struct tables {
   sirius::test::scratch_dir scratch{"distribute_plan"};
   std::unique_ptr<sirius::test::shared_test_env> env;
-  std::unique_ptr<duckdb::Connection> con;
 
-  fixture()
+  tables()
   {
     pause_shared_envs();
     auto const config = scratch.path() / "sirius.yaml";
@@ -139,15 +137,58 @@ struct fixture {
         REQUIRE_FALSE(r->HasError());
       }
     }
-    env = std::make_unique<sirius::test::shared_test_env>(config);
-    con = std::make_unique<duckdb::Connection>(env->make_connection());
-    REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
+    env      = std::make_unique<sirius::test::shared_test_env>(config);
+    auto con = env->make_connection();
     for (auto const* name : {"big", "big2", "huge", "small"}) {
       REQUIRE_FALSE(con
-                      ->Query(std::string{"CREATE VIEW "} + name +
-                              " AS SELECT * FROM read_parquet(" + path(name) + ")")
+                      .Query(std::string{"CREATE VIEW "} + name +
+                             " AS SELECT * FROM read_parquet(" + path(name) + ")")
                       ->HasError());
     }
+  }
+
+  [[nodiscard]] std::string path(std::string const& name) const
+  {
+    return sirius::test::sql_literal((scratch.path() / (name + ".parquet")).string());
+  }
+};
+
+/// The tables of the running test case. Its sections only plan over them, so they are built for
+/// the first section and kept for the others; they go when the case ends, before any other test
+/// opens a database.
+std::unique_ptr<tables> case_tables;
+
+struct drop_case_tables : Catch::EventListenerBase {
+  using EventListenerBase::EventListenerBase;
+  void testCaseEnded(Catch::TestCaseStats const&) override { case_tables.reset(); }
+};
+CATCH_REGISTER_LISTENER(drop_case_tables)
+
+tables& tables_of_this_case()
+{
+  if (!case_tables) { case_tables = std::make_unique<tables>(); }
+  return *case_tables;
+}
+
+/// A connection of its own to the test case's tables, so what a section sets ends with the
+/// section, and one-process plans of SQL over them.
+struct fixture {
+  tables& shared;
+  std::unique_ptr<duckdb::Connection> con;
+
+  fixture() : shared(tables_of_this_case())
+  {
+    con = std::make_unique<duckdb::Connection>(shared.env->make_connection());
+    REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
+  }
+
+  plan lowered(std::string const& sql)
+  {
+    REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
+    physical_planner planner(*con->context);
+    auto p = planner.lowered(con->ExtractPlan(sql));
+    REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
+    return p;
   }
 
   /// Adds table @p name, the rows of @p select written to Parquet in row groups of
@@ -159,13 +200,14 @@ struct fixture {
       duckdb::DuckDB db(nullptr);
       duckdb::Connection gen(db);
       auto r =
-        gen.Query("COPY (" + select + ") TO " + path(name) + " (FORMAT PARQUET, ROW_GROUP_SIZE " +
-                  std::to_string(row_group_size) + ")");
+        gen.Query("COPY (" + select + ") TO " + shared.path(name) +
+                  " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) + ")");
       REQUIRE_FALSE(r->HasError());
     }
-    REQUIRE_FALSE(
-      con->Query("CREATE VIEW " + name + " AS SELECT * FROM read_parquet(" + path(name) + ")")
-        ->HasError());
+    REQUIRE_FALSE(con
+                    ->Query("CREATE OR REPLACE VIEW " + name + " AS SELECT * FROM read_parquet(" +
+                            shared.path(name) + ")")
+                    ->HasError());
   }
 
   /// Reads Parquet footers through the scan manager, as the plan generator does.
@@ -173,20 +215,6 @@ struct fixture {
   {
     auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
     return [ctx](std::string const& file) { return ctx->get_scan_manager().parquet_footer(file); };
-  }
-
-  [[nodiscard]] std::string path(std::string const& name) const
-  {
-    return sirius::test::sql_literal((scratch.path() / (name + ".parquet")).string());
-  }
-
-  plan lowered(std::string const& sql)
-  {
-    REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
-    physical_planner planner(*con->context);
-    auto p = planner.lowered(con->ExtractPlan(sql));
-    REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
-    return p;
   }
 
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
@@ -447,6 +475,31 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
     }
   }
 
+  SECTION("a join whose smallest Blooms are over the Bloom budget merges no filters")
+  {
+    // 256 KiB hold 2^15 keys a Bloom, under the floor.
+    REQUIRE_FALSE(f.con->Query("SET scan_task_batch_size = 65536")->HasError());
+    workers c(3, f.gpu());
+    auto plans = plan_on_every_worker(
+      f, "SELECT b.v, c.v FROM huge b JOIN huge c ON b.k = c.k WHERE b.v < 5 AND c.v < 5", 3);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(3));
+    for (auto& p : plans) {
+      auto* join = find(*p, T::HASH_JOIN);
+      REQUIRE(join);
+      auto const& filters =
+        join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan();
+      CHECK(filters.cross_worker_merge() == nullptr);
+      // Nor does a worker publish the Bloom of its own share of the build.
+      REQUIRE_FALSE(filters.probe_targets().empty());
+      for (auto const& target : filters.probe_targets()) {
+        target.filter_set->freeze_registration();
+        auto const snapshot = target.filter_set->snapshot();
+        CHECK(snapshot.terminal());
+        CHECK(snapshot.empty());
+      }
+    }
+  }
+
   SECTION("a broadcast join, and a plan for one process, wait for the join's own finalize")
   {
     workers c(2, f.gpu());
@@ -556,7 +609,7 @@ TEST_CASE("distribute_plan range-exchanges an ORDER BY on the sample's order",
   CHECK(distributed->types == planned.types);
   CHECK(distributed->estimated_cardinality == planned.estimated_cardinality);
   REQUIRE(distributed->children.size() == 1);
-  // The key rows are still taken where the rank sorts, before the exchange.
+  // The key rows are still taken where the worker sorts, before the exchange.
   CHECK(distributed->children[0]->type == T::SORT_KEY_SAMPLE);
 }
 
@@ -575,7 +628,7 @@ TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample e
   // As one process plans it, the sort waits for all its input.
   REQUIRE(sample_bytes() == 0);
   REQUIRE(distribute(plans, c, f, {}, 7, early_bytes) == std::vector<std::string>(2));
-  // The ranks weight their samples by this budget.
+  // The workers weight their samples by this budget.
   CHECK(sample_bytes() == early_bytes);
 }
 

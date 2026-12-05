@@ -861,10 +861,9 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      parquet_footer_reader footers,
                      deferred_scan_policy deferred)
 {
-  rewriter r{service, &gpu, query, &lifecycle};
-  r.sort_sample_bytes = sort_sample_bytes;
-  r.footers           = std::move(footers);
-  r.deferred          = std::move(deferred);
+  rewriter r{service, &gpu, query, &lifecycle, sort_sample_bytes};
+  r.footers  = std::move(footers);
+  r.deferred = std::move(deferred);
   try {
     auto const where = r.visit(plan);
     if (where != placement::worker0) {

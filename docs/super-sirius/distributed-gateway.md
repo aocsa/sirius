@@ -51,9 +51,11 @@ SELECT l_shipmode, count(*) FROM lineitem GROUP BY ALL;   -- every worker runs i
 ```
 
 The gateway is a CPU-only DuckDB with `httpfs`, `quack` and `sirius_gateway`
-(`make -C gateway release`, which `build-distributed` runs). `scripts/sirius_gateway.sh` writes
-its address, token and TLS fingerprint to `~/.sirius/gateways/<cluster>/gateway.conf`, and
-`sirius-client` attaches with them. Any DuckDB with `quack` can do the same:
+(`make -C gateway release`, which `build-distributed` runs). A worker runs the same DuckDB and
+loads Sirius as an extension, so the Sirius build itself links neither `httpfs` nor `quack`.
+`scripts/sirius_gateway.sh` writes its address, token and TLS fingerprint to
+`~/.sirius/gateways/<cluster>/gateway.conf`, and `sirius-client` attaches with them. Any DuckDB
+with `quack` can do the same:
 
 ```sql
 SET GLOBAL http_timeout = 86400;   -- Quack's TLS client stops every call at http_timeout
@@ -69,7 +71,7 @@ exits. Once the worker listens, it registers it with the gateway, as one of its 
 (`sirius_gateway_add_worker`), after every start of the worker, and again whenever `gateway.conf`
 names a new `gateway_id`. Without a gateway, it prints the `sirius_gateway_add_worker` call (also
 in `<dir>/add_worker.sql`) for the gateway's console. To run one worker yourself (systemd, tmux),
-give `sirius_worker.sh` a config file; see `scripts/sirius_worker.conf.example`.
+give `sirius_worker.sh` a config file; the head of the script lists what it may set.
 
 **Listen addresses.** The gateway listens on `SIRIUS_GATEWAY_HOST`, or on this host's first address in
 `SIRIUS_GATEWAY_PRIORITY_NETWORKS` (CIDRs, as StarRocks' `priority_networks`). Otherwise it
@@ -341,8 +343,8 @@ when they are used, so a change applies from the next statement.
 - **A cancel during planning** (the shape all-gather ignores interrupts) can escalate to killing
   the workers.
 - **CI:** nothing builds or tests `gateway/` automatically. `pixi run test-gateway` runs its SQL
-  tests on CPU workers, and `pixi run test-scripts` the tests of the launch and answer-check
-  scripts.
+  tests on CPU workers, `pixi run test-distributed-sql` those on GPU workers, and
+  `pixi run test-scripts` the tests of the launch scripts.
 
 ## Tests
 
@@ -362,8 +364,25 @@ build/release/test/unittest "test/sql/*"
 | `sirius_gateway_replay.test` | A saved entry that fails on replay skipped and dropped; `replay_saved := true`; a state dir the gateway cannot write |
 | `sirius_gateway_autostart.test` | The first statement starting the registered workers, `sirius_gateway_min_workers` and `sirius_gateway_join_wait`, a worker registered by a client while a statement waits, no start after a stop |
 
+On two GPU workers that the gateway starts on GPU 0, the files of `gateway/test/sql/distributed/`,
+with `pixi run test-distributed-sql` (it needs `pixi run build-distributed` and one GPU; the command
+above and `pixi run test-gateway` skip these files):
+
+| File | Covers |
+|---|---|
+| `distributed/aggregate.test` | Grouped, global and filtered aggregates |
+| `distributed/join.test` | A small build side, both sides exchanged by the key, a filtered build side |
+| `distributed/sort.test` | A full sort, a limit above a sort, a sort of an aggregate |
+
+Each file writes its Parquet files, runs a query through `sirius_gateway_run` and again on the
+runner's own DuckDB, and the two answers must be equal. A new behaviour that shows in a query's
+answer gets a file there: it needs no compile. Wire formats, credits, failed writes and the shape of
+a plan stay C++ unit tests.
+
 The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are unit-tested in
-`test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`. GPU runs are manual.
+`test/cpp/exchange/test_exchange_query_windows.cpp` and `test_exchange_plan_reuse.cpp`.
+`pixi run build-distributed-tests` builds the unit tests of distributed execution, and
+`pixi run test-distributed` runs them with the SQL tests above on CPU workers and the script tests.
 
 ## Files
 
@@ -380,6 +399,5 @@ The query-number rules, and `sirius_worker_info`'s boot id and `joined`, are uni
 | `scripts/sirius_distributed_config.py` | Reads `sirius.distributed` from `sirius.yaml` for the scripts |
 | `scripts/sirius_worker_cpus.py` | Picks the CPUs a worker runs on, for `sirius_worker.sh` |
 | `scripts/sirius_worker.sh` | Runs a registered worker, restarts it when it exits, and registers it with the gateway by feeding `<dir>/register.sql` (mode 600, with both tokens) to DuckDB on stdin |
-| `scripts/sirius_worker.conf.example` | A config file for one worker; `sirius_node.sh` writes these |
 | `scripts/sirius_net.sh` | Picks this host's address and interface in `priority_networks` |
 | `src/exchange/worker_control.cpp` | `sirius_worker_info` (pid, boot id, joined), `sirius_worker_exit` |
