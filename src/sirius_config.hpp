@@ -137,6 +137,10 @@ constexpr bool DEFAULT_ENABLE_DENSE_COUNT_JOIN = true;
 
 constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 
+/// Compute two equal inner-join regions under one operator once, as a materialized CTE read in
+/// both places (TPC-H q11).
+constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
+
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
 constexpr bool DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE = true;
@@ -201,10 +205,13 @@ struct operator_params {
   bool like_swar_fastpath                           = false;
   expression_evaluator_strategy expression_strategy = expression_query_policy{}.strategy;
   bool enable_regex_jit                             = expression_query_policy{}.regex_jit;
+  bool nvrtc_jit_fuse_multiply_add = expression_query_policy{}.nvrtc_jit_fuse_multiply_add;
 
   [[nodiscard]] expression_query_policy expression_policy() const noexcept
   {
-    return {expression_strategy, enable_regex_jit};
+    return {.strategy                    = expression_strategy,
+            .regex_jit                   = enable_regex_jit,
+            .nvrtc_jit_fuse_multiply_add = nvrtc_jit_fuse_multiply_add};
   }
 
   /// Target batch size (bytes) for DuckDB scan tasks.
@@ -415,6 +422,10 @@ struct operator_params {
   /// Size RIGHT hash joins from their build side so a build that fits runs BUILD_PROBE, streaming
   /// the probe instead of folding each probe partition whole.
   bool stream_right_joins = true;
+
+  /// Compute two inner-join regions that hold the same rows under one operator once, as a
+  /// materialized CTE read in both places. See `share_equal_joins`.
+  bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
 
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See

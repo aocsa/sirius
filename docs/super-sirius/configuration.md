@@ -1104,6 +1104,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `use_hw_decompression` | false | Startup-only opt-in to cuDF hardware (on-GPU) decompression for compressed Parquet scans. When set and every GPU reports support, Sirius exports `LIBCUDF_HW_DECOMPRESSION=ON` for the lifetime of the context. Enable only on GPUs known to support it: the support probe is also true on some GPUs (e.g. T4) where the runtime path fails. |
 | `enable_dense_count_join` | true | Fuse `COUNT(col \| *) GROUP BY <preserved-side join key>` over a LEFT/RIGHT integer equi-join into the `DENSE_COUNT_JOIN` operator (TPC-H q13 shape): a direct-address count histogram over the preserved key domain replaces the join build, output materialization, and re-aggregation. |
 | `enable_delim_aggregate_reuse` | true | Compute a decorrelated subquery's MIN/MAX/AVG from the delim CTE's outer rows instead of rescanning the subquery's tables, when the outer rows provably hold every subquery row for their key (TPC-H q2 and q17 shapes). See [Subquery Aggregates from the Delim CTE's Rows](optimizations.md#subquery-aggregates-from-the-delim-ctes-rows). |
+| `enable_equal_join_sharing` | true | Compute two inner joins that hold the same rows under one operator once, as a materialized CTE read in both places (TPC-H q11 shape), when one of them outputs every column of the other. See [Equal Joins Computed Once](optimizations.md#equal-joins-computed-once). |
 | `enable_partial_aggregate_below_join` | true | Compute `SUM`/`MIN`/`MAX` per join key below a join whose other side only adds variable-width columns the aggregate groups by, and combine the partial results above it (TPC-H q10 shape). The join is an inner join, or an outer join that keeps every row of the aggregated side. See [Partial Aggregate Below a Payload Join](optimizations.md#partial-aggregate-below-a-payload-join). |
 | `enable_subquery_key_carry` | true | Restrict every table a correlated subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins (TPC-Havoc Q05 shape). See [Subquery Keys Carried Across an Equality](optimizations.md#subquery-keys-carried-across-an-equality). |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group. See [EXISTS Answered from an Aggregate Subquery](optimizations.md#exists-answered-from-an-aggregate-subquery). |
@@ -1201,7 +1202,7 @@ For TPC-H Parquet runs, the helper script runs queries and labels each
 `(query, iteration)` pair before executing it:
 
 ```bash
-pixi run -- ./test/tpch_performance/run_tpch_parquet_and_generate_telemetry.sh \
+pixi run -- ./test/performance/run_tpch_parquet_and_generate_telemetry.sh \
   --iterations 1 \
   --parquet-dir /data/tpch/sf100/p16/zstd-8/ \
   100
@@ -1329,11 +1330,12 @@ leaving the previous sink active.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `expression_evaluator_strategy` | `ast_interpret` | Expression evaluator strategy: `materialize`, `ast_interpret`, or `ast_jit` |
+| `expression_evaluator_strategy` | `ast_interpret` | Expression evaluator strategy: `materialize`, `ast_interpret`, `ast_jit`, or `nvrtc_jit` (compiles each expression tree into one fused CUDA kernel with NVRTC; see [expression-executor.md](expression-executor.md)) |
 | `enable_regex_jit_impl` | true | Enable the specialized JIT implementation for supported regex patterns |
+| `nvrtc_jit_fuse_multiply_add` | false | Let `nvrtc_jit` kernels fuse a DOUBLE or FLOAT multiplication with an addition or subtraction of its product. Multiply-add chains run faster. The product is no longer rounded before the addition, so the sum can differ from DuckDB and from the other strategies, and where its terms cancel so can its sign, whether it is zero, and whatever is computed from it: comparisons and filter results, CASE branches, casts, join and group keys (see [expression-executor.md](expression-executor.md#setting-the-strategy)). Ignored by the other strategies |
 
 These settings are connection-local: use `SET` or `SET SESSION`; `SET GLOBAL` is
-rejected. `RESET` restores the registered default. Query initialization captures both
+rejected. `RESET` restores the registered default. Query initialization captures these
 settings in an immutable snapshot, so later changes do not affect an existing query.
 Evaluators retain their own policy values rather than reading mutable global defaults.
 
@@ -1358,16 +1360,14 @@ such as `can_have_nan` change the bounds a footer reads as). They are reused whi
 size, inode and modification time are unchanged, but never while that time is less than 10 seconds
 old (the rule DuckDB's own file caches use), and while an S3 object's size and strong ETag are
 unchanged; an object without a strong ETag counts as a miss on each eligible scan. The glob's
-listing supplies
-these, so checking costs no request; a local file listed without them (an explicit file list) costs
-one `stat`. A scan's merged statistics are kept with the ids of the per-file statistics they were
-made from and reused while the cache still answers every file with those statistics,
-one entry per set of paths a scan is given (at most 128),
-so a glob that gains files replaces its entry; footers that must be read are read in parallel on DuckDB's
-worker threads. Scans with
-`union_by_name`, explicit `column_statistics` or a `schema` are left alone. At TPC-H SF1000 this makes the
-`delim_join_as_cte = true` plan of Q21 build its `NOT EXISTS` anti join on the small side (1.34 s
-to 0.50 s).
+listing supplies these, so checking costs no request; a local file listed without them (an explicit
+file list) costs one `stat`. A scan's merged statistics are kept with the ids of the per-file
+statistics they were made from and reused while the cache still answers every file with those
+statistics, one entry per set of paths a scan is given (at most 128), so a glob that gains files
+replaces its entry; footers that must be read are read in parallel on DuckDB's worker threads.
+Scans with `union_by_name`, explicit `column_statistics` or a `schema` are left alone. At TPC-H
+SF1000 this makes the `delim_join_as_cte = true` plan of Q21 build its `NOT EXISTS` anti join on
+the small side (1.34 s to 0.50 s).
 
 The footers are read when a query scans files whose statistics are not cached, unless they were
 read ahead or a read limit skips the scan:
@@ -1379,32 +1379,29 @@ with those options reuse them; other reader options need their own records, subj
 
 Reading the footers costs planning time in proportion to the number of files, and remote footer
 work can require network requests. The two read limits bound it: by default one scan reads at most
-1,024 remote and 16,384 local footers. Before reading, the pass counts
-the footers a scan needs that are not cached for the file's current version, remote and local
-files apart. If either count is over its limit the scan is planned as DuckDB bound it: no footer is
-read and the scan gets neither statistics nor a footer row count. For local files the count stops
-at the first miss that exceeds the local limit: the admission pass does not check the remaining
-files of such a scan. It is all or nothing because the
-statistics of some files are not statistics of the scan. A remote file named in an explicit list,
-which the listing did not describe, counts as a read even when cached, since checking it takes a
-request. Explicit analysis and pin-time footer warming are exempt from the two limits. An eligible
-later scan can reuse warmed records in the same process when its reader options and the files'
-validated versions match. The
-two SQL settings are per connection; `SET GLOBAL` and `RESET GLOBAL` are refused, and the
-engine-wide values come from the YAML.
+1,024 remote and 16,384 local footers. Before reading, the pass counts the footers a scan needs
+that are not cached for the file's current version, remote and local files apart. If either count
+is over its limit the scan is planned as DuckDB bound it: no footer is read and the scan gets
+neither statistics nor a footer row count. For local files the count stops at the first miss that
+exceeds the local limit: the admission pass does not check the remaining files of such a scan. It
+is all or nothing because the statistics of some files are not statistics of the scan. A remote
+file named in an explicit list, which the listing did not describe, counts as a read even when
+cached, since checking it takes a request. Explicit analysis and pin-time footer warming are exempt
+from the two limits. An eligible later scan can reuse warmed records in the same process when its
+reader options and the files' validated versions match. The two SQL settings are per connection;
+`SET GLOBAL` and `RESET GLOBAL` are refused, and the engine-wide values come from the YAML.
 
 The statistics of every file read stay cached, for each set of reader options, so the cache grows
 with the number of distinct files scanned. The per-file cache has no capacity limit. A bounded
 cache could turn a previously warmed file into a miss; that miss counts toward admission, and an
 admitted scan may need to read the footer again. A read limit bounds misses, not the total scan
-size. A scan's
-footer row count belongs to the plan whose planning
-covered the scan, and to the copies Sirius makes of that plan; another statement over the same
-paths does not supply it. It is unknown when `parquet_footer_statistics` is off, when a limit is
-exceeded, when a footer cannot be read, and when DuckDB replaces the scan's file list while
-optimizing, as partition pruning does. A collected count is kept, without a capacity limit, while
-the plan or a Sirius copy holding the scan's file list exists; it is also missing when DuckDB
-copies a scan while optimizing. Entries of file lists that are gone are dropped lazily.
+size. A scan's footer row count belongs to the plan whose planning covered the scan, and to the
+copies Sirius makes of that plan; another statement over the same paths does not supply it. It is
+unknown when `parquet_footer_statistics` is off, when a limit is exceeded, when a footer cannot be
+read, and when DuckDB replaces the scan's file list while optimizing, as partition pruning does. A
+collected count is kept, without a capacity limit, while the plan or a Sirius copy holding the
+scan's file list exists; it is also missing when DuckDB copies a scan while optimizing. Entries of
+file lists that are gone are dropped lazily.
 
 ```sql
 SELECT files FROM sirius_analyze_parquet('/data/tpch_sf1000/lineitem/*.parquet');
@@ -1459,6 +1456,7 @@ also accept connection-level `SET` overrides using the same names.
 | `mark_join_build_switch_ratio` | 8.0 | STANDARD MARK join build-side switch ratio (0 disables) |
 | `enable_dense_count_join` | true | Enable the fused count-over-outer-join operator; accepted only as a strict boolean under `sirius.operator_params`. |
 | `enable_delim_aggregate_reuse` | true | Compute decorrelated subquery aggregates from the delim CTE's outer rows |
+| `enable_equal_join_sharing` | true | Compute two equal inner joins under one operator once, as a materialized CTE; see [Optimizations](optimizations.md#equal-joins-computed-once). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_equal_join_sharing` in YAML. |
 | `enable_exists_minmax_rewrite` | true | Rewrite sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same table into one scan and a per-key `MIN`/`MAX` aggregate; see [Optimizations](optimizations.md#correlated-exists-minmax-rewrite). |
 | `enable_partial_aggregate_below_join` | true | Aggregate below a join that only adds group-by payload: an inner join, or an outer join that keeps every row of the aggregated side; see [Optimizations](optimizations.md#partial-aggregate-below-a-payload-join). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_partial_aggregate_below_join` in YAML. |
 | `partial_aggregate_min_kept_share` | 0.7 | The share of its unfiltered rows a scan joined to the aggregated input must be estimated to keep for the partial aggregate pushdown to apply; 0 accepts any other side. Test-only: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`, and has no YAML key. |
@@ -1624,7 +1622,7 @@ Sirius).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `meld_units` | false | Hand an ungrouped aggregate whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators. Takes effect when a plan is built. Meld does not support decimals, integer sums, or columns in other physical carriers; what it refuses runs as before, with the reason logged at debug level. |
+| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer or date keys. It does not support floating point or string keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, decimals, integer sums, or columns in other physical carriers; what it refuses runs as before, with the reason logged at debug level. |
 
 ### Fused Scan Filtering
 
