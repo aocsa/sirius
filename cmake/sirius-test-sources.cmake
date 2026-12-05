@@ -73,6 +73,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_byte_ranges.cpp
     test/cpp/exchange/test_exchange_collectives.cpp
     test/cpp/exchange/test_exchange_distribute_plan.cpp
+    test/cpp/exchange/test_exchange_fragment_edges.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
     test/cpp/exchange/test_exchange_operators.cpp
     test/cpp/exchange/test_exchange_path.cpp
@@ -364,6 +365,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_projection_fold.cpp
     test/cpp/planner/test_set_operation_lowering.cpp
     test/cpp/planner/test_sirius_read_parquet_scan.cpp
+    test/cpp/planner/test_substrait_fetch.cpp
     test/cpp/planner/test_substrait_scan_ranges.cpp
     test/cpp/planner/test_query_id.cpp
     test/cpp/planner/test_query_index.cpp
