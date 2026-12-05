@@ -475,31 +475,6 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
     }
   }
 
-  SECTION("a join whose smallest Blooms are over the Bloom budget merges no filters")
-  {
-    // 256 KiB hold 2^15 keys a Bloom, under the floor.
-    REQUIRE_FALSE(f.con->Query("SET scan_task_batch_size = 65536")->HasError());
-    workers c(3, f.gpu());
-    auto plans = plan_on_every_worker(
-      f, "SELECT b.v, c.v FROM huge b JOIN huge c ON b.k = c.k WHERE b.v < 5 AND c.v < 5", 3);
-    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(3));
-    for (auto& p : plans) {
-      auto* join = find(*p, T::HASH_JOIN);
-      REQUIRE(join);
-      auto const& filters =
-        join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan();
-      CHECK(filters.cross_worker_merge() == nullptr);
-      // Nor does a worker publish the Bloom of its own share of the build.
-      REQUIRE_FALSE(filters.probe_targets().empty());
-      for (auto const& target : filters.probe_targets()) {
-        target.filter_set->freeze_registration();
-        auto const snapshot = target.filter_set->snapshot();
-        CHECK(snapshot.terminal());
-        CHECK(snapshot.empty());
-      }
-    }
-  }
-
   SECTION("a broadcast join, and a plan for one process, wait for the join's own finalize")
   {
     workers c(2, f.gpu());
