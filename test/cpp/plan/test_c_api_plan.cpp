@@ -956,6 +956,7 @@ TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[pu
 
   // Refusals: a worker outside its set, a node that is not a terminal, a terminal as an input,
   // a gather to two workers or with a key, a hash without a key or on a column out of range,
+  // a broadcast with a key,
   // and an empty set or name.
   CHECK(instance(result.get(), "S3", frag0.get(), 1).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(instance(merges.get(), "S3", frag0.get(), 0).first == SIRIUS_INVALID_ARGUMENT);
@@ -966,13 +967,16 @@ TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[pu
   CHECK(sirius_plan_aggregate(
           gathered.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, nullptr, 0, &out, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
-  const sirius_exchange wide_gather  = {SIRIUS_EXCHANGE_GATHER, nullptr, 0, frag1.get()};
-  const sirius_exchange keyed_gather = {SIRIUS_EXCHANGE_GATHER, &key, 1, frag0.get()};
-  const sirius_exchange keyless_hash = {SIRIUS_EXCHANGE_HASH, nullptr, 0, frag1.get()};
-  const size_t missing               = 2;
-  const sirius_exchange wrong_hash   = {SIRIUS_EXCHANGE_HASH, &missing, 1, frag1.get()};
-  const sirius_exchange unknown      = {9, &key, 1, frag1.get()};
-  const sirius_exchange untargeted   = {SIRIUS_EXCHANGE_HASH, &key, 1, nullptr};
+  const sirius_exchange wide_gather     = {SIRIUS_EXCHANGE_GATHER, nullptr, 0, frag1.get()};
+  const sirius_exchange keyed_gather    = {SIRIUS_EXCHANGE_GATHER, &key, 1, frag0.get()};
+  const sirius_exchange keyless_hash    = {SIRIUS_EXCHANGE_HASH, nullptr, 0, frag1.get()};
+  const sirius_exchange keyed_broadcast = {SIRIUS_EXCHANGE_BROADCAST, &key, 1, frag1.get()};
+  CHECK(sirius_plan_exchange_sink(merges.get(), 3, &keyed_broadcast, "S3", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  const size_t missing             = 2;
+  const sirius_exchange wrong_hash = {SIRIUS_EXCHANGE_HASH, &missing, 1, frag1.get()};
+  const sirius_exchange unknown    = {9, &key, 1, frag1.get()};
+  const sirius_exchange untargeted = {SIRIUS_EXCHANGE_HASH, &key, 1, nullptr};
   for (const auto* refused :
        {&wide_gather, &keyed_gather, &keyless_hash, &wrong_hash, &unknown, &untargeted}) {
     CHECK(sirius_plan_exchange_sink(final_aggregate.get(), 2, refused, "S3", 2, &out, nullptr) ==

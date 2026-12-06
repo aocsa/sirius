@@ -362,12 +362,12 @@ SIRIUS_EXPORT sirius_status sirius_worker_set_create(const char* name,
 SIRIUS_EXPORT size_t sirius_worker_set_size(const sirius_worker_set* set) SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of how an exchange routes rows to its target workers. */
 typedef uint32_t sirius_exchange_mode;
-enum { SIRIUS_EXCHANGE_HASH = 1, SIRIUS_EXCHANGE_GATHER = 2 };
+enum { SIRIUS_EXCHANGE_HASH = 1, SIRIUS_EXCHANGE_GATHER = 2, SIRIUS_EXCHANGE_BROADCAST = 3 };
 /** Borrowed description of an exchange's routing. HASH sends each row to the worker of targets
  * chosen by a hash of the key columns, which are one or more distinct zero-based positions in
  * the sink's input, so equal keys reach the same worker. GATHER sends every row to the one
- * worker of targets, which must have size 1, and takes no keys. Factories copy the keys and
- * retain targets.
+ * worker of targets, which must have size 1, and takes no keys. BROADCAST sends every row to
+ * every worker of targets and takes no keys. Factories copy the keys and retain targets.
  */
 typedef struct sirius_exchange {
   sirius_exchange_mode mode;

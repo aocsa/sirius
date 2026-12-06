@@ -206,6 +206,14 @@ class Exchange {
   {
     return Exchange(SIRIUS_EXCHANGE_GATHER, {}, std::move(target));
   }
+  /// Send every row to every worker of `targets`.
+  /// @code{.cpp}
+  /// auto to_every_join = sirius::Exchange::broadcast(*joins);
+  /// @endcode
+  [[nodiscard]] static Exchange broadcast(WorkerSet targets) noexcept
+  {
+    return Exchange(SIRIUS_EXCHANGE_BROADCAST, {}, std::move(targets));
+  }
 
  private:
   Exchange(sirius_exchange_mode mode, std::vector<std::size_t> keys, WorkerSet targets) noexcept
@@ -656,8 +664,8 @@ class PlanNode {
   /// End a stage by sending this node's rows through exchange `exchange_id`, the number
   /// both ends of the exchange share. `stage` is a display name of the stage that receives.
   /// The result is a terminal and cannot be the input of another node. A key out of range
-  /// or repeated, a hash without keys, a gather to a set of more than one worker, or a
-  /// terminal input returns ErrorCode::invalid_argument.
+  /// or repeated, a hash without keys, a gather to a set of more than one worker, a
+  /// broadcast with keys, or a terminal input returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// auto sink = partial->exchange_sink(2, sirius::Exchange::hash({0}, *merges), "S2");
   /// if (!sink) return std::unexpected(sink.error());

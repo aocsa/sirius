@@ -470,6 +470,9 @@ op::exchange_spec routing(const ir::exchange_sink& sink, const instance_bindings
   if (sink.mode == SIRIUS_EXCHANGE_GATHER) {
     spec.routing = op::exchange_spec::mode::gather;
     spec.target  = ranks->second.front();
+  } else if (sink.mode == SIRIUS_EXCHANGE_BROADCAST) {
+    spec.routing = op::exchange_spec::mode::broadcast;
+    spec.targets = ranks->second;
   } else {
     spec.key_columns.assign(sink.keys.begin(), sink.keys.end());
     spec.targets = ranks->second;

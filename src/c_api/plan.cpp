@@ -205,8 +205,9 @@ std::string node_text(const sirius_plan_node& node,
            "]  shards=explicit_splits";
   }
   if (auto sink = std::get_if<exchange_sink>(&node.value)) {
-    auto routing = sink->mode == SIRIUS_EXCHANGE_GATHER
-                     ? std::string("gather")
+    auto routing = sink->mode == SIRIUS_EXCHANGE_GATHER ? std::string("gather")
+                   : sink->mode == SIRIUS_EXCHANGE_BROADCAST
+                     ? std::string("broadcast")
                      : "hash(" + column_names(*node.schema, &sink->keys) + ")";
     return "ExchangeSink x" + std::to_string(sink->exchange_id) + " " + routing + " -> " +
            absl::CHexEscape(sink->stage) + " [" + workers_text(*sink->targets) + "]";
@@ -782,6 +783,8 @@ sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
     if (exchange->mode == SIRIUS_EXCHANGE_GATHER) {
       require(exchange->key_count == 0, "A gather exchange takes no keys");
       require(exchange->targets->size == 1, "A gather exchange has one target worker");
+    } else if (exchange->mode == SIRIUS_EXCHANGE_BROADCAST) {
+      require(exchange->key_count == 0, "A broadcast exchange takes no keys");
     } else {
       require(exchange->mode == SIRIUS_EXCHANGE_HASH, "Unknown exchange mode");
       require(exchange->keys && exchange->key_count, "A hash exchange needs a key");
