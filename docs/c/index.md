@@ -192,6 +192,18 @@ construction accepts: object-store prefix matching currently cannot serve a key 
 `sirius_plan_describe()` shows `s3://<redacted>` only for a location accepted as S3; it does
 not print that location's bucket or key.
 
+Beyond the filtered file scan, a plan can hold String fields, a scan over a list of
+byte-range splits (sirius_plan_scan_parquet_splits()), Float64 and Date fields, typed literals,
+AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmetic()), a project
+node (sirius_plan_project()), a CASE between two expressions (sirius_expression_case()), an
+inner hash join with a stated build side (sirius_plan_hash_join()), a sort (sirius_plan_sort()), one phase of an aggregation with or
+without keys (sirius_plan_aggregate(): count, sum and avg), and the edges of one stage of a distributed query: a
+sirius_worker_set names the workers a stage runs on, sirius_plan_exchange_sink() and
+sirius_plan_exchange_source() are the two ends of an exchange, which share a number,
+sirius_plan_output() returns rows to the caller, and sirius_plan_create_instance() makes the
+plan one worker of a stage runs. Each plan is checked on its own; where the workers run and
+whether the two ends of an exchange agree belong to future preparation.
+
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
 construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a

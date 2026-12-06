@@ -114,3 +114,305 @@ TEST_CASE("A sole owning C++ schema survives self-assignment", "[cpp_plan]")
   schema             = same;
   CHECK(schema.field(0).value().name == "id");
 }
+
+TEST_CASE("A C++ split scan reads named string columns from byte ranges", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"RainToday", DataType::string, true}};
+  auto schema        = Schema::create(fields).value();
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}, {"part-1.parquet", 4096, 100}};
+  auto scan          = PlanNode::scan_parquet_splits("FILES", splits, schema).value();
+  CHECK(scan.kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(scan.schema().field(0).value().type == DataType::string);
+  CHECK(Plan::from_root(scan).value().describe().value() ==
+        "Scan FILES [RainToday]  shards=explicit_splits\n");
+
+  ScanSplit overlapping[] = {{"part-0.parquet", 0, 100}, {"part-0.parquet", 50, 100}};
+  auto refused            = PlanNode::scan_parquet_splits("FILES", overlapping, schema);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(PlanNode::scan_parquet_splits("FILES", {}, schema).has_value());
+}
+
+TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]       = {{"RainToday", DataType::string, true}};
+  auto schema          = Schema::create(fields).value();
+  ScanSplit splits[]   = {{"part-0.parquet", 0, 100}};
+  auto scan            = PlanNode::scan_parquet_splits("FILES", splits, schema).value();
+  std::size_t keys[]   = {0};
+  Measure count[]      = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto partial         = scan.aggregate(AggregatePhase::partial, keys, count).value();
+  Measure merged[]     = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto final_aggregate = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  CHECK(final_aggregate.kind() == PlanNodeKind::aggregate);
+  CHECK(final_aggregate.input().value().kind() == PlanNodeKind::aggregate);
+  CHECK(final_aggregate.schema().size() == 2);
+  CHECK(final_aggregate.schema().field(1).value().type == DataType::int64);
+  CHECK(Plan::from_root(final_aggregate).value().describe().value() ==
+        "Aggregate final keys=[RainToday] measures=[count(*)]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*)]\n"
+        "   └─ Scan FILES [RainToday]  shards=explicit_splits\n");
+
+  // The key column holds strings, so it is not a state a final count can merge.
+  Measure wrong[] = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto refused    = partial.aggregate(AggregatePhase::final, keys, wrong);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+}
+
+TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  auto frag2 = WorkerSet::create("frag2", 4).value();
+  auto frag1 = WorkerSet::create("frag1", 2).value();
+  auto frag0 = WorkerSet::create("frag0", 1).value();
+  CHECK(frag2.size() == 4);
+
+  Field fields[]     = {{"RainToday", DataType::string, true}};
+  auto schema        = Schema::create(fields).value();
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}};
+  std::size_t keys[] = {0};
+
+  Measure count[] = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto partial    = PlanNode::scan_parquet_splits("weather", splits, schema)
+                   .value()
+                   .aggregate(AggregatePhase::partial, keys, count)
+                   .value();
+  auto s1 = Plan::create_instance(
+              "S1", frag2.at(2), partial.exchange_sink(1, Exchange::hash({0}, frag1), "S2").value())
+              .value();
+  CHECK(s1.worker() == 2);
+  CHECK(s1.root().kind() == PlanNodeKind::exchange_sink);
+
+  Measure merged[]     = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto final_aggregate = PlanNode::exchange_source(1, partial.schema(), frag2, "S1")
+                           .value()
+                           .aggregate(AggregatePhase::final, keys, merged)
+                           .value();
+  auto s2 =
+    Plan::create_instance(
+      "S2", frag1.at(1), final_aggregate.exchange_sink(2, Exchange::gather(frag0), "S3").value())
+      .value();
+
+  auto source = PlanNode::exchange_source(2, final_aggregate.schema(), frag1, "S2").value();
+  CHECK(source.kind() == PlanNodeKind::exchange_source);
+  CHECK_FALSE(source.input().has_value());
+  auto s3 = Plan::create_instance("S3", frag0.at(0), source.output("result").value()).value();
+  CHECK(s3.root().kind() == PlanNodeKind::output);
+
+  // The stage lines of the target plan, in the notation of the joined view.
+  CHECK(s1.describe().value() + s2.describe().value() + s3.describe().value() ==
+        "Stage S1 on frag2[4]\n"
+        "ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*)]\n"
+        "   └─ Scan weather [RainToday]  shards=explicit_splits\n"
+        "Stage S2 on frag1[2]\n"
+        "ExchangeSink x2 gather -> S3 [frag0#0]\n"
+        "└─ Aggregate final keys=[RainToday] measures=[count(*)]\n"
+        "   └─ ExchangeSource x1 <- S1 senders=[frag2#0..3]\n"
+        "Stage S3 on frag0[1]\n"
+        "Output \"result\"\n"
+        "└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]\n");
+
+  CHECK_FALSE(Plan::from_root(source).value().worker().has_value());
+  auto outside = Plan::create_instance("S3", frag0.at(1), source.output("result").value());
+  REQUIRE_FALSE(outside.has_value());
+  CHECK(outside.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(Plan::create_instance("S3", frag0.at(0), source).has_value());
+  CHECK_FALSE(final_aggregate.exchange_sink(2, Exchange::gather(frag1), "S3").has_value());
+  CHECK_FALSE(WorkerSet::create("frag9", 0).has_value());
+}
+
+TEST_CASE("C++ expressions and a project node state the leaf of TPC-H query 6", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"l_extendedprice", DataType::float64, false},
+                        {"l_discount", DataType::float64, true},
+                        {"l_shipdate", DataType::date, false},
+                        {"l_shipmode", DataType::string, false}};
+  ScanSplit splits[] = {{"lineitem.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  auto shipdate = scan.column(2).value();
+  auto in_1994 =
+    shipdate.compare(Comparison::greater_equal, Expression::literal_date(8766).value())
+      .value()
+      .and_(shipdate.compare(Comparison::less, Expression::literal_date(9131).value()).value())
+      .value();
+  auto by_mail = scan.column(3)
+                   .value()
+                   .compare(Comparison::equal, Expression::literal_string("MAIL").value())
+                   .value();
+  auto rows = scan.filter(in_1994.or_(by_mail).value()).value();
+
+  auto one     = Expression::literal_float64(1).value();
+  auto revenue = rows.column(0)
+                   .value()
+                   .multiply(one.subtract(rows.column(1).value()).value())
+                   .value()
+                   .add(one)
+                   .value();
+  CHECK(revenue.type() == DataType::float64);
+  CHECK(revenue.nullable());
+  NamedExpression columns[] = {{"revenue", revenue}, {"l_shipmode", rows.column(3).value()}};
+  auto projected            = rows.project(columns).value();
+  CHECK(projected.kind() == PlanNodeKind::project);
+  CHECK(projected.input().value().kind() == PlanNodeKind::filter);
+  CHECK(projected.schema().size() == 2);
+  CHECK(projected.schema().field(0).value().name == "revenue");
+  CHECK(projected.schema().field(0).value().type == DataType::float64);
+  CHECK(projected.schema().field(0).value().nullable);
+  CHECK(projected.schema().field(1).value().type == DataType::string);
+
+  // A sum of Float64 is Float64, and an aggregate needs no key.
+  Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
+  auto partial  = projected.aggregate(AggregatePhase::partial, {}, sum).value();
+  CHECK(partial.schema().field(0).value().type == DataType::float64);
+  CHECK(Plan::from_root(partial).value().describe().value() ==
+        "e2 = $0\n"
+        "e4 = 1\n"
+        "e5 = $1\n"
+        "e3 = e4 - e5\n"
+        "e1 = e2 * e3\n"
+        "e0 = e1 + e4\n"
+        "e6 = $3\n"
+        "e10 = $2\n"
+        "e11 = date '1994-01-01'\n"
+        "e9 = e10 >= e11\n"
+        "e13 = date '1995-01-01'\n"
+        "e12 = e10 < e13\n"
+        "e8 = e9 AND e12\n"
+        "e15 = $3\n"
+        "e16 = \"MAIL\"\n"
+        "e14 = e15 = e16\n"
+        "e7 = e8 OR e14\n"
+        "Aggregate partial keys=[] measures=[sum(revenue)]\n"
+        "└─ Project [revenue := e0, l_shipmode := e6]\n"
+        "   └─ Filter(e7)\n"
+        "      └─ Scan lineitem [l_extendedprice, l_discount, l_shipdate, l_shipmode]  "
+        "shards=explicit_splits\n");
+
+  // Operands are not coerced, a connective takes Booleans, and an expression belongs to one node.
+  auto refused = rows.column(0).value().multiply(rows.column(2).value());
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(rows.column(0).value().add(Expression::literal_int64(1).value()).has_value());
+  CHECK_FALSE(shipdate.and_(shipdate).has_value());
+  CHECK_FALSE(scan.project(columns).has_value());
+  CHECK_FALSE(rows.project({}).has_value());
+  NamedExpression twice[] = {{"a", rows.column(0).value()}, {"a", rows.column(1).value()}};
+  CHECK_FALSE(rows.project(twice).has_value());
+  CHECK_FALSE(Expression::literal_float64(std::numeric_limits<double>::infinity()).has_value());
+  CHECK_FALSE(Expression::literal_string(std::string_view("a\0b", 3)).has_value());
+  Measure count[] = {{AggregateFunction::count_star, 0, "cnt"}};
+  CHECK_FALSE(projected.aggregate(AggregatePhase::final, {}, count).has_value());
+}
+
+TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort keeps the schema",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"flag", DataType::string, true}, {"price", DataType::float64, true}};
+  ScanSplit splits[] = {{"lineitem.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::avg, 1, "avg_price"},
+                        {AggregateFunction::count_star, 0, "rows"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, measures).value();
+  REQUIRE(partial.schema().size() == 4);
+  CHECK(partial.schema().field(1).value().name == "avg_price");
+  CHECK(partial.schema().field(1).value().type == DataType::float64);
+  CHECK(partial.schema().field(2).value().name == "avg_price.count");
+  CHECK(partial.schema().field(2).value().type == DataType::int64);
+  CHECK(partial.schema().field(3).value().name == "rows");
+
+  // The final phase reads the sum at its column and the count after it, and gives one column.
+  Measure merged[] = {{AggregateFunction::avg, 1, "avg_price"},
+                      {AggregateFunction::count_star, 3, "rows"}};
+  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  REQUIRE(final_rows.schema().size() == 3);
+  CHECK(final_rows.schema().field(1).value().type == DataType::float64);
+  Measure no_count[] = {{AggregateFunction::avg, 3, "avg_price"}};
+  CHECK_FALSE(partial.aggregate(AggregatePhase::final, keys, no_count).has_value());
+  Measure of_string[] = {{AggregateFunction::avg, 0, "avg_flag"}};
+  CHECK_FALSE(scan.aggregate(AggregatePhase::partial, {}, of_string).has_value());
+
+  SortKey order[] = {{0}, {1, true, true}};
+  auto sorted     = final_rows.sort(order).value();
+  CHECK(sorted.kind() == PlanNodeKind::sort);
+  CHECK(sorted.schema().size() == 3);
+  CHECK(Plan::from_root(sorted).value().describe().value() ==
+        "Sort [flag asc, avg_price desc nulls first]\n"
+        "└─ Aggregate final keys=[flag] measures=[avg(avg_price), count(*)]\n"
+        "   └─ Aggregate partial keys=[flag] measures=[avg(price), count(*)]\n"
+        "      └─ Scan lineitem [flag, price]  shards=explicit_splits\n");
+  CHECK_FALSE(final_rows.sort({}).has_value());
+  SortKey twice[] = {{0}, {0, true}};
+  CHECK_FALSE(final_rows.sort(twice).has_value());
+  SortKey outside[] = {{3}};
+  CHECK_FALSE(final_rows.sort(outside).has_value());
+}
+
+TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks by a condition",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, false},
+                              {"o_orderpriority", DataType::string, true}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, false},
+                              {"l_shipmode", DataType::string, true}};
+  ScanSplit order_splits[] = {{"orders.parquet", 0, 100}};
+  ScanSplit line_splits[]  = {{"lineitem.parquet", 0, 100}};
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  auto lines =
+    PlanNode::scan_parquet_splits("lineitem", line_splits, Schema::create(line_fields).value())
+      .value();
+  std::size_t key[] = {0};
+  auto joined       = orders.hash_join(lines, key, key).value();
+  CHECK(joined.kind() == PlanNodeKind::hash_join);
+  REQUIRE(joined.schema().size() == 4);
+  CHECK(joined.schema().field(1).value().name == "o_orderpriority");
+  CHECK(joined.schema().field(2).value().name == "l_orderkey");
+  CHECK(joined.input().value().schema().field(0).value().name == "o_orderkey");
+  CHECK(joined.build_input().value().schema().field(0).value().name == "l_orderkey");
+  CHECK_FALSE(orders.build_input().has_value());
+
+  auto urgent = joined.column(1)
+                  .value()
+                  .compare(Comparison::equal, Expression::literal_string("1-URGENT").value())
+                  .value();
+  auto counted =
+    urgent.choose(Expression::literal_int64(1).value(), Expression::literal_int64(0).value())
+      .value();
+  CHECK(counted.type() == DataType::int64);
+  CHECK_FALSE(counted.nullable());
+  NamedExpression columns[] = {{"l_shipmode", joined.column(3).value()}, {"high", counted}};
+  CHECK(Plan::from_root(joined.project(columns).value()).value().describe().value() ==
+        "e0 = $3\n"
+        "e3 = $1\n"
+        "e4 = \"1-URGENT\"\n"
+        "e2 = e3 = e4\n"
+        "e5 = 1\n"
+        "e6 = 0\n"
+        "e1 = CASE WHEN e2 THEN e5 ELSE e6 END\n"
+        "Project [l_shipmode := e0, high := e1]\n"
+        "└─ HashJoin inner [o_orderkey] = build [l_orderkey]\n"
+        "   ├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "   └─ Scan lineitem [l_orderkey, l_shipmode]  shards=explicit_splits\n");
+
+  // Keys pair up by position and type, and a column name belongs to one side.
+  std::size_t text_key[] = {1};
+  CHECK_FALSE(orders.hash_join(lines, key, {}).has_value());
+  CHECK_FALSE(orders.hash_join(lines, {}, {}).has_value());
+  CHECK_FALSE(orders.hash_join(lines, key, text_key).has_value());
+  CHECK_FALSE(orders.hash_join(orders, key, key).has_value());
+  CHECK_FALSE(
+    urgent.choose(Expression::literal_int64(1).value(), Expression::literal_float64(0).value())
+      .has_value());
+  CHECK_FALSE(counted.choose(counted, counted).has_value());
+}
