@@ -20,6 +20,7 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 "mode": "broadcast" (one destination is "gather").
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
+A SELECT_NODE is a filter over its child.
 """
 
 import copy
@@ -647,6 +648,7 @@ class Translator:
             "AGGREGATION_NODE": ("agg_node", self.aggregate, 1),
             "HASH_JOIN_NODE": ("hash_join_node", self.join, 2),
             "SORT_NODE": ("sort_node", self.sort, 1),
+            "SELECT_NODE": ("select_node", self.select, 1),
             "EXCHANGE_NODE": ("exchange_node", self.exchange, 0),
         }
         if kind not in handlers:
@@ -1132,6 +1134,11 @@ class Translator:
             "probe_keys": probe_keys,
             "build_keys": build_keys,
         }, copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+
+    def select(self, node, select, inputs, where):
+        """A carrier of conjuncts: its child, which node() then filters."""
+        only(select, where, set())
+        return inputs[0]
 
     def sort(self, node, sort, inputs, where):
         ((child, cols),) = inputs

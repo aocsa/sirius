@@ -74,7 +74,7 @@ struct tpch_files {
       (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
     auto con          = cpu_connection();
     auto const copied = con.Query(
-      "COPY (SELECT l_orderkey, l_partkey, l_quantity::DOUBLE AS l_quantity, "
+      "COPY (SELECT l_orderkey, l_partkey, l_suppkey, l_quantity::DOUBLE AS l_quantity, "
       "l_extendedprice::DOUBLE AS l_extendedprice, l_discount::DOUBLE AS l_discount, "
       "l_tax::DOUBLE AS l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, "
       "l_receiptdate, l_shipmode FROM read_parquet('" +
@@ -98,6 +98,15 @@ struct tpch_files {
                 "/part.parquet')) TO '" + part() + "' (FORMAT parquet, ROW_GROUP_SIZE 4000)");
     INFO(part_copied->GetError());
     REQUIRE_FALSE(part_copied->HasError());
+    // supplier's 1000 rows are one row group whatever ROW_GROUP_SIZE says, so it is 4 files.
+    for (int file = 0; file < 4; ++file) {
+      auto const supplier_copied =
+        con.Query("COPY (SELECT s_suppkey, s_name, s_address, s_phone FROM read_parquet('" +
+                  source + "/supplier.parquet') WHERE s_suppkey % 4 = " + std::to_string(file) +
+                  ") TO '" + supplier(file) + "' (FORMAT parquet)");
+      INFO(supplier_copied->GetError());
+      REQUIRE_FALSE(supplier_copied->HasError());
+    }
   }
   ~tpch_files()
   {
@@ -111,6 +120,15 @@ struct tpch_files {
   [[nodiscard]] std::string orders() const { return (directory / "orders.parquet").string(); }
   [[nodiscard]] std::string part() const { return (directory / "part.parquet").string(); }
   [[nodiscard]] std::string customer() const { return (directory / "customer.parquet").string(); }
+  /// File @p file of supplier's 4, or all of them.
+  [[nodiscard]] std::string supplier(int file) const
+  {
+    return (directory / ("supplier_" + std::to_string(file) + ".parquet")).string();
+  }
+  [[nodiscard]] std::string suppliers() const
+  {
+    return (directory / "supplier_*.parquet").string();
+  }
 };
 
 const tpch_files& tpch()
@@ -540,6 +558,107 @@ double q14_expected()
     "') WHERE l_partkey = p_partkey AND l_shipdate >= DATE '1995-09-01' AND "
     "l_shipdate < DATE '1995-10-01'");
   return rows_of(*result).at(0).at(0).GetValue<double>();
+}
+
+// ---- Query 15: the supplier with the largest revenue of a quarter.
+
+constexpr std::int32_t kQ15FirstShipdate = 9496;  // 1996-01-01
+constexpr std::int32_t kQ15EndShipdate   = 9587;  // 1996-04-01
+
+/// What every scan worker of query 15 computes: the partial sum of the revenue by supplier, of
+/// its share of lineitem.
+sirius::PlanNode q15_partial(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_suppkey", DataType::int64, true},
+                     {"l_extendedprice", DataType::float64, true},
+                     {"l_discount", DataType::float64, true},
+                     {"l_shipdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto date     = [](std::int32_t days) { return Expression::literal_date(days).value(); };
+  auto shipdate = scan.column(3).value();
+  auto kept     = shipdate.compare(Comparison::greater_equal, date(kQ15FirstShipdate))
+                .value()
+                .and_(shipdate.compare(Comparison::less, date(kQ15EndShipdate)).value())
+                .value();
+  auto rows                 = scan.filter(kept).value();
+  auto one                  = Expression::literal_float64(1).value();
+  NamedExpression revenue[] = {
+    {"l_suppkey", rows.column(0).value()},
+    {"revenue",
+     rows.column(1).value().multiply(one.subtract(rows.column(2).value()).value()).value()}};
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "total_revenue"}};
+  return rows.project(revenue).value().aggregate(AggregatePhase::partial, keys, sum).value();
+}
+
+/// The row with the largest revenue of rows that are (l_suppkey, total_revenue).
+sirius::PlanNode q15_first(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{1, true}};
+  return rows.top_n(keys, 1).value();
+}
+
+/// The final sums over the partial states, and the largest of them.
+sirius::PlanNode q15_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "total_revenue"}};
+  return q15_first(states.aggregate(AggregatePhase::final, keys, sum).value());
+}
+
+/// The largest of the workers' largest sums. The frontend filters the join key's NULLs out
+/// above it.
+sirius::PlanNode q15_largest(const sirius::PlanNode& firsts)
+{
+  auto const first = q15_first(firsts);
+  return first.filter(first.column(0).value().is_not_null().value()).value();
+}
+
+sirius::PlanNode q15_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{0, false, true}};
+  return rows.sort(keys).value();
+}
+
+/// supplier, scanned by the join's own worker, probes a hash table of the one largest sum, as
+/// (s_suppkey, s_name, s_address, s_phone, total_revenue) in key order.
+sirius::PlanNode q15_supplier(std::vector<sirius::ScanSplit> splits,
+                              const sirius::PlanNode& largest)
+{
+  using namespace sirius;
+  Field columns[] = {{"s_suppkey", DataType::int64, true},
+                     {"s_name", DataType::string, true},
+                     {"s_address", DataType::string, true},
+                     {"s_phone", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("supplier", splits, Schema::create(columns).value()).value();
+  auto rows         = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t key[] = {0};
+  auto joined       = rows.hash_join(largest, key, key).value();
+  NamedExpression kept_columns[] = {{"s_suppkey", joined.column(0).value()},
+                                    {"s_name", joined.column(1).value()},
+                                    {"s_address", joined.column(2).value()},
+                                    {"s_phone", joined.column(3).value()},
+                                    {"total_revenue", joined.column(5).value()}};
+  return q15_sorted(joined.project(kept_columns).value());
+}
+
+/// The form of the query the recorded plan is of: the one supplier with the largest revenue.
+std::vector<std::vector<duckdb::Value>> q15_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query(
+    "SELECT s_suppkey, s_name, s_address, s_phone, total_revenue FROM read_parquet('" +
+    tpch().suppliers() +
+    "') JOIN (SELECT l_suppkey AS supplier_no, sum(l_extendedprice * (1 - l_discount)) AS "
+    "total_revenue FROM read_parquet('" +
+    tpch().lineitem() +
+    "') WHERE l_shipdate >= DATE '1996-01-01' AND l_shipdate < DATE '1996-04-01' "
+    "GROUP BY l_suppkey ORDER BY total_revenue DESC LIMIT 1) ON s_suppkey = supplier_no "
+    "ORDER BY s_suppkey"));
 }
 
 // ---- Query 18: the orders of a large total quantity with their customers, the first 100 by
@@ -1086,6 +1205,92 @@ TEST_CASE("TPC-H query 14 as stages on 4 workers returns DuckDB's row", "[plan][
     142);
   REQUIRE(rows.size() == 1);
   CHECK(rows[0][0].GetValue<double>() == Catch::Approx(q14_expected()).epsilon(1e-9));
+}
+
+TEST_CASE("TPC-H query 15 as stages on 4 workers returns DuckDB's row", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it that returns one supplier: 4
+  // scans of lineitem with the partial sums of the revenue by supplier, hashed on the supplier
+  // key to 4 final sums that each keep their largest; gathered to one worker that keeps the
+  // largest of them, and broadcast from it to 4 joins that each scan supplier and sort;
+  // gathered to the root, which sorts again (the frontend merges ordered streams at both
+  // gathers; see query 1).
+  auto const line_scans = WorkerSet::create("lineitem", 4).value();
+  auto const finals     = WorkerSet::create("final", 4).value();
+  auto const top        = WorkerSet::create("top", 1).value();
+  auto const joins      = WorkerSet::create("join", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial = q15_partial({share_of(tpch().lineitem(), worker, 4)});
+    states             = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             line_scans.at(worker),
+                             partial.exchange_sink(1, Exchange::hash({0}, finals), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> sums;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const first = q15_final(PlanNode::exchange_source(1, *states, line_scans, "S1").value());
+    sums             = first.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S2", finals.at(worker), first.exchange_sink(2, Exchange::gather(top), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const largest = q15_largest(PlanNode::exchange_source(2, *sums, finals, "S2").value());
+  stages.push_back(
+    {Plan::create_instance(
+       "S3", top.at(0), largest.exchange_sink(3, Exchange::broadcast(joins), "S4").value())
+       .value(),
+     3,
+     true});
+  std::optional<Schema> suppliers;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q15_supplier({share_of(tpch().supplier(worker), 0, 1)},
+                   PlanNode::exchange_source(3, largest.schema(), top, "S3").value());
+    suppliers = rows.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S4", joins.at(worker), rows.exchange_sink(4, Exchange::gather(root), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const sorted = q15_sorted(PlanNode::exchange_source(4, *suppliers, joins, "S4").value());
+  stages.push_back(
+    {Plan::create_instance("S5", root.at(0), sorted.output("result").value()).value(), 0, true});
+
+  auto const top_text = stages[8].plan.describe().value();
+  INFO(top_text);
+  CHECK(
+    top_text.contains("Stage S3 on top[1]\n"
+                      "ExchangeSink x3 broadcast -> S4 [join#0..3]\n"
+                      "└─ Filter(e0)\n"
+                      "   └─ TopN 1 [total_revenue desc]\n"
+                      "      └─ ExchangeSource x2 <- S2 senders=[final#0..3]\n"));
+  CHECK(stages[9].plan.describe().value().contains(
+    "         └─ ExchangeSource x3 <- S3 senders=[top#0]\n"));
+
+  auto const expected = q15_expected();
+  REQUIRE(expected.size() == 1);
+  check_rows(run_stages(stages,
+                        4,
+                        {{"lineitem", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"top", {3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"root", {0}}},
+                        152),
+             expected);
 }
 
 TEST_CASE("TPC-H query 18 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
