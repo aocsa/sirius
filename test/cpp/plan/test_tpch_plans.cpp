@@ -1752,6 +1752,115 @@ std::vector<std::vector<duckdb::Value>> q15_expected()
     "ORDER BY s_suppkey"));
 }
 
+// ---- Query 17: a seventh of the price of the lines of a brand's parts in one container whose
+// ---- quantity is less than a fifth of their part's average.
+
+/// The keys of the parts of query 17. The frontend filters the key's NULLs out at the scan of
+/// the left semi join's build side (@p keys_present), and not of the inner join's.
+sirius::PlanNode q17_part(std::vector<sirius::ScanSplit> splits, bool keys_present)
+{
+  using namespace sirius;
+  Field columns[] = {{"p_partkey", DataType::int64, true},
+                     {"p_brand", DataType::string, true},
+                     {"p_container", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
+  auto text = [](std::string_view value) { return Expression::literal_string(value).value(); };
+  auto kept = scan.column(1)
+                .value()
+                .compare(Comparison::equal, text("Brand#23"))
+                .value()
+                .and_(scan.column(2).value().compare(Comparison::equal, text("MED BOX")).value())
+                .value();
+  if (keys_present) { kept = scan.column(0).value().is_not_null().value().and_(kept).value(); }
+  auto rows             = scan.filter(kept).value();
+  NamedExpression key[] = {{"p_partkey", rows.column(0).value()}};
+  return rows.project(key).value();
+}
+
+/// The lines of the parts of query 17, as (l_partkey, l_quantity, l_extendedprice): each worker
+/// scans lineitem, which probes a hash table of the part keys, @p parts.
+sirius::PlanNode q17_lineitem(std::vector<sirius::ScanSplit> splits, const sirius::PlanNode& parts)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_partkey", DataType::int64, true},
+                     {"l_quantity", DataType::float64, true},
+                     {"l_extendedprice", DataType::float64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto rows              = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t key[]      = {0};
+  auto joined            = rows.hash_join(parts, key, key).value();
+  NamedExpression line[] = {{"l_partkey", joined.column(0).value()},
+                            {"l_quantity", joined.column(1).value()},
+                            {"l_extendedprice", joined.column(2).value()}};
+  return joined.project(line).value();
+}
+
+/// The partial average quantity by part of the lines of the parts of query 17: each worker scans
+/// lineitem again, and a left semi join keeps the lines whose part key is in @p parts.
+sirius::PlanNode q17_partial_averages(std::vector<sirius::ScanSplit> splits,
+                                      const sirius::PlanNode& parts)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_partkey", DataType::int64, true}, {"l_quantity", DataType::float64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto rows              = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t key[]      = {0};
+  auto joined            = rows.hash_join(parts, key, key, JoinType::left_semi).value();
+  NamedExpression line[] = {{"l_partkey", joined.column(0).value()},
+                            {"l_quantity", joined.column(1).value()}};
+  Measure average[]      = {{AggregateFunction::avg, 1, "avg_quantity"}};
+  return joined.project(line).value().aggregate(AggregatePhase::partial, key, average).value();
+}
+
+/// The lines (l_partkey, l_quantity, l_extendedprice) probe a hash table of the final averages,
+/// as (partkey, threshold), a fifth of each part's average. The join's condition beyond the part
+/// key, the quantity under the threshold, is a filter over the joined rows; each row it keeps
+/// adds its price to the sum.
+sirius::PlanNode q17_partial(const sirius::PlanNode& lines, const sirius::PlanNode& averages)
+{
+  using namespace sirius;
+  std::size_t key[]            = {0};
+  Measure average[]            = {{AggregateFunction::avg, 1, "avg_quantity"}};
+  auto final_averages          = averages.aggregate(AggregatePhase::final, key, average).value();
+  NamedExpression thresholds[] = {
+    {"partkey", final_averages.column(0).value()},
+    {"threshold",
+     Expression::literal_float64(0.2).value().multiply(final_averages.column(1).value()).value()}};
+  auto joined = lines.hash_join(final_averages.project(thresholds).value(), key, key).value();
+  auto rows =
+    joined
+      .filter(joined.column(1).value().compare(Comparison::less, joined.column(4).value()).value())
+      .value();
+  NamedExpression price[] = {{"l_extendedprice", rows.column(2).value()}};
+  Measure sum[]           = {{AggregateFunction::sum, 0, "sum_price"}};
+  return rows.project(price).value().aggregate(AggregatePhase::partial, {}, sum).value();
+}
+
+/// The final sum over the partial states, divided by the 7 years.
+sirius::PlanNode q17_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  Measure sum[]            = {{AggregateFunction::sum, 0, "sum_price"}};
+  auto total               = states.aggregate(AggregatePhase::final, {}, sum).value();
+  NamedExpression yearly[] = {
+    {"avg_yearly", total.column(0).value().divide(Expression::literal_float64(7).value()).value()}};
+  return total.project(yearly).value();
+}
+
+std::vector<std::vector<duckdb::Value>> q17_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query(
+    "SELECT sum(l_extendedprice) / 7.0 AS avg_yearly FROM read_parquet('" + tpch().lineitem() +
+    "'), read_parquet('" + tpch().part() +
+    "') WHERE p_partkey = l_partkey AND p_brand = 'Brand#23' AND p_container = 'MED BOX' AND "
+    "l_quantity < (SELECT 0.2 * avg(l_quantity) FROM read_parquet('" +
+    tpch().lineitem() + "') WHERE l_partkey = p_partkey)"));
+}
+
 // ---- Query 18: the orders of a large total quantity with their customers, the first 100 by
 // ---- price.
 
@@ -3671,6 +3780,128 @@ TEST_CASE("TPC-H query 7 as stages on 4 workers returns DuckDB's rows", "[plan][
                          {"root", {2}}},
                         72),
              q7_expected());
+}
+
+TEST_CASE("TPC-H query 17 as stages on 4 workers returns DuckDB's row", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it: 4 scans of the keys of the
+  // brand's parts in the container, broadcast to 4 joins that each scan lineitem, whose rows are
+  // hashed on the part key. 4 workers scan the same part keys again, broadcast to 4 left semi
+  // joins that each scan lineitem again; their partial averages of the quantity by part are
+  // hashed on the part key too. 4 joins have the final averages as their build side, and their
+  // condition beyond the part key, the quantity under a fifth of the average, is a filter above
+  // the join, under the partial sum; gathered to the root, which has the final sum and divides
+  // it.
+  auto const part_scans    = WorkerSet::create("part", 4).value();
+  auto const line_joins    = WorkerSet::create("lineitem", 4).value();
+  auto const average_parts = WorkerSet::create("average_part", 4).value();
+  auto const averages      = WorkerSet::create("average", 4).value();
+  auto const joins         = WorkerSet::create("join", 4).value();
+  auto const root          = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> parts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_part({share_of(tpch().part(), worker, 4)}, false);
+    parts           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             part_scans.at(worker),
+                             rows.exchange_sink(3, Exchange::broadcast(line_joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_lineitem({share_of(tpch().lineitem(), worker, 4)},
+                                   PlanNode::exchange_source(3, *parts, part_scans, "S1").value());
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             line_joins.at(worker),
+                             rows.exchange_sink(6, Exchange::hash({0}, joins), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_part({share_of(tpch().part(), worker, 4)}, true);
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             average_parts.at(worker),
+                             rows.exchange_sink(10, Exchange::broadcast(averages), "S4").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> average_states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q17_partial_averages({share_of(tpch().lineitem(), worker, 4)},
+                           PlanNode::exchange_source(10, *parts, average_parts, "S3").value());
+    average_states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S4",
+                             averages.at(worker),
+                             partial.exchange_sink(14, Exchange::hash({0}, joins), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  // The part key, and the two columns a partial average is: its sum and its count.
+  REQUIRE(average_states->size() == 3);
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q17_partial(PlanNode::exchange_source(6, *lines, line_joins, "S2").value(),
+                  PlanNode::exchange_source(14, *average_states, averages, "S4").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S5", joins.at(worker), partial.exchange_sink(20, Exchange::gather(root), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q17_final(PlanNode::exchange_source(20, *states, joins, "S5").value());
+  stages.push_back(
+    {Plan::create_instance("S6", root.at(0), result.output("result").value()).value(), 1, true});
+
+  REQUIRE(stages.size() == 21);
+  CHECK(stages[4].plan.describe().value().contains(
+    "   └─ HashJoin inner [l_partkey] = build [p_partkey]\n"));
+  auto const average_text = stages[12].plan.describe().value();
+  INFO(average_text);
+  CHECK(
+    average_text.contains("ExchangeSink x14 hash(l_partkey) -> S5 [join#0..3]\n"
+                          "└─ Aggregate partial keys=[l_partkey] measures=[avg(l_quantity)]\n"
+                          "   └─ Project ["));
+  CHECK(average_text.contains("      └─ HashJoin left_semi [l_partkey] = build [p_partkey]\n"));
+  auto const join_text = stages[16].plan.describe().value();
+  INFO(join_text);
+  CHECK(join_text.contains("      └─ Filter(e"));
+  CHECK(
+    join_text.contains("         └─ HashJoin inner [l_partkey] = build [partkey]\n"
+                       "            ├─ ExchangeSource x6 <- S2 senders=[lineitem#0..3]\n"
+                       "            └─ Project [partkey := "));
+  CHECK(join_text.contains(
+    "               └─ Aggregate final keys=[l_partkey] measures=[avg(avg_quantity)]\n"
+    "                  └─ ExchangeSource x14 <- S4 senders=[average#0..3]\n"));
+
+  auto const expected = q17_expected();
+  REQUIRE(expected.size() == 1);
+  REQUIRE_FALSE(expected[0][0].IsNull());
+  check_rows(run_stages(stages,
+                        4,
+                        {{"part", {0, 1, 2, 3}},
+                         {"lineitem", {0, 1, 2, 3}},
+                         {"average_part", {0, 1, 2, 3}},
+                         {"average", {0, 1, 2, 3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"root", {1}}},
+                        172),
+             expected);
 }
 
 TEST_CASE("a lowered year of a date is an Int64 that is grouped by and sorted by",
