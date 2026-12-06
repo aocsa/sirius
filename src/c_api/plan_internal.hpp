@@ -110,6 +110,11 @@ struct sort {
   owner<sirius_plan_node> input;
   std::vector<sort_key> keys;
 };
+struct top_n {
+  owner<sirius_plan_node> input;
+  std::vector<sort_key> keys;
+  uint64_t limit;
+};
 struct hash_join {
   owner<sirius_plan_node> probe;
   owner<sirius_plan_node> build;
@@ -202,7 +207,8 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::output,
                                   sirius::c_api::plan::project,
                                   sirius::c_api::plan::sort,
-                                  sirius::c_api::plan::hash_join>;
+                                  sirius::c_api::plan::hash_join,
+                                  sirius::c_api::plan::top_n>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

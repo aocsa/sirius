@@ -42,7 +42,8 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   output             = SIRIUS_NODE_OUTPUT,
   project            = SIRIUS_NODE_PROJECT,
   sort               = SIRIUS_NODE_SORT,
-  hash_join          = SIRIUS_NODE_HASH_JOIN
+  hash_join          = SIRIUS_NODE_HASH_JOIN,
+  top_n              = SIRIUS_NODE_TOP_N
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -76,7 +77,8 @@ struct Measure {
   std::size_t column{};                                       ///< Zero-based input column.
   std::string name;                                           ///< Output column name.
 };
-/// One key of PlanNode::sort(): an input column, its direction, and where its NULLs go.
+/// One key of PlanNode::sort() or PlanNode::top_n(): an input column, its direction, and where
+/// its NULLs go.
 /// @code{.cpp}
 /// sirius::SortKey key{0};
 /// @endcode
@@ -809,6 +811,34 @@ class PlanNode {
       sirius_error* diagnostic = nullptr;
       const auto status =
         sirius_plan_sort(handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
+  }
+
+  /// Keep the first `limit` of this node's rows in the order of the keys, the first key most
+  /// significant. The result keeps this node's schema. No key, a key column out of range, a
+  /// repeated key column or a limit of 0 returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::SortKey keys[] = {{0, true}, {1}};
+  /// auto first = merged->top_n(keys, 100);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> top_n(std::span<const SortKey> keys,
+                                                     std::uint64_t limit) const noexcept
+  {
+    try {
+      std::vector<sirius_sort_key> descriptors;
+      descriptors.reserve(keys.size());
+      for (const auto& key : keys)
+        descriptors.push_back({key.column, key.descending, key.nulls_first});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_top_n(
+        handle_, descriptors.data(), descriptors.size(), limit, &result, &diagnostic);
       if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
       return PlanNode(result);
     } catch (const std::bad_alloc&) {

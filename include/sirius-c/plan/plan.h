@@ -60,7 +60,8 @@ enum {
   SIRIUS_NODE_OUTPUT             = 7,
   SIRIUS_NODE_PROJECT            = 8,
   SIRIUS_NODE_SORT               = 9,
-  SIRIUS_NODE_HASH_JOIN          = 10
+  SIRIUS_NODE_HASH_JOIN          = 10,
+  SIRIUS_NODE_TOP_N              = 11
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -489,6 +490,21 @@ SIRIUS_EXPORT sirius_status sirius_plan_sort(const sirius_plan_node* input,
                                              size_t key_count,
                                              sirius_plan_node** out_node,
                                              sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Keep the first limit rows of the input in the order of the keys, the first key most
+ * significant. The node keeps its input's schema. key_count and limit are at least 1, and a
+ * column is a key at most once.
+ * @code{.c}
+ * sirius_sort_key keys[] = {{0, 1, 0}, {1, 0, 0}};
+ * sirius_plan_node *first = NULL;
+ * sirius_status status = sirius_plan_top_n(merged, keys, 2, 100, &first, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_top_n(const sirius_plan_node* input,
+                                              const sirius_sort_key* keys,
+                                              size_t key_count,
+                                              uint64_t limit,
+                                              sirius_plan_node** out_node,
+                                              sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** End a stage by returning its rows to the caller under a nonempty UTF-8 name. The node is a
  * terminal: it keeps its input's schema and cannot be the input of another node. input and
  * out_node must not be NULL.

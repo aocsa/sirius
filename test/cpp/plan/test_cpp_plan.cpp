@@ -356,6 +356,31 @@ TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort 
   CHECK_FALSE(final_rows.sort(outside).has_value());
 }
 
+TEST_CASE("A C++ top-N keeps the schema and states its limit and keys", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"flag", DataType::string, true}, {"price", DataType::float64, true}};
+  ScanSplit splits[] = {{"lineitem.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  SortKey order[] = {{1, true}, {0, false, true}};
+  auto first      = scan.top_n(order, 100).value();
+  CHECK(first.kind() == PlanNodeKind::top_n);
+  CHECK(first.schema().size() == 2);
+  CHECK(first.input().value().kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(Plan::from_root(first).value().describe().value() ==
+        "TopN 100 [price desc, flag asc nulls first]\n"
+        "└─ Scan lineitem [flag, price]  shards=explicit_splits\n");
+
+  CHECK_FALSE(scan.top_n(order, 0).has_value());
+  CHECK_FALSE(scan.top_n({}, 100).has_value());
+  SortKey twice[] = {{0}, {0, true}};
+  CHECK_FALSE(scan.top_n(twice, 100).has_value());
+  SortKey outside[] = {{2}};
+  CHECK_FALSE(scan.top_n(outside, 100).has_value());
+  CHECK_FALSE(first.output("result").value().top_n(order, 100).has_value());
+}
+
 TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks by a condition",
           "[cpp_plan][plan]")
 {

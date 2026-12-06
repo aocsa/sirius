@@ -16,6 +16,8 @@
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_top_n.hpp"
+#include "op/sirius_physical_top_n_merge.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
@@ -149,7 +151,8 @@ const char* node_name(const sirius_plan_node& node)
                              "Output",
                              "Project",
                              "Sort",
-                             "HashJoin"};
+                             "HashJoin",
+                             "TopN"};
   return names[node.value.index()];
 }
 
@@ -222,6 +225,9 @@ void check_node(const sirius_plan_node& node,
   }
   if (auto sort = std::get_if<ir::sort>(&node.value)) {
     return check_node(*sort->input, bindings, inputs);
+  }
+  if (auto top_n = std::get_if<ir::top_n>(&node.value)) {
+    return check_node(*top_n->input, bindings, inputs);
   }
   if (auto join = std::get_if<ir::hash_join>(&node.value)) {
     check_node(*join->probe, bindings, inputs);
@@ -378,6 +384,21 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
   return merge;
 }
 
+/// The keys of a sort or a top-N over @p schema, as references to its columns.
+duckdb::vector<duckdb::BoundOrderByNode> order_keys(const sirius_schema& schema,
+                                                    const std::vector<ir::sort_key>& keys)
+{
+  duckdb::vector<duckdb::BoundOrderByNode> orders;
+  for (const auto& key : keys) {
+    orders.emplace_back(
+      key.descending ? duckdb::OrderType::DESCENDING : duckdb::OrderType::ASCENDING,
+      key.nulls_first ? duckdb::OrderByNullType::NULLS_FIRST : duckdb::OrderByNullType::NULLS_LAST,
+      duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+        sirius::to_duckdb(logical_type(schema.fields[key.column].type)), key.column));
+  }
+  return orders;
+}
+
 operator_ptr node_operator(const sirius_plan_node& node, build_state& build);
 
 /// The source of exchange @p id. Where a stage of this worker sends on that exchange, its sink
@@ -422,22 +443,29 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     return projected;
   }
   if (auto sort = std::get_if<ir::sort>(&node.value)) {
-    duckdb::vector<duckdb::BoundOrderByNode> orders;
-    for (const auto& key : sort->keys) {
-      orders.emplace_back(
-        key.descending ? duckdb::OrderType::DESCENDING : duckdb::OrderType::ASCENDING,
-        key.nulls_first ? duckdb::OrderByNullType::NULLS_FIRST
-                        : duckdb::OrderByNullType::NULLS_LAST,
-        duckdb::make_uniq<duckdb::BoundReferenceExpression>(
-          sirius::to_duckdb(logical_type(node.schema->fields[key.column].type)), key.column));
-    }
     duckdb::vector<std::size_t> every_column(node.schema->fields.size());
     std::iota(every_column.begin(), every_column.end(), std::size_t{0});
-    auto order = duckdb::make_uniq<op::sirius_physical_order>(
-      logical_types(*node.schema), std::move(orders), std::move(every_column), 0);
+    auto order = duckdb::make_uniq<op::sirius_physical_order>(logical_types(*node.schema),
+                                                              order_keys(*node.schema, sort->keys),
+                                                              std::move(every_column),
+                                                              0);
     order->children.push_back(node_operator(*sort->input, build));
     return planner::make_total_sort(std::move(order),
                                     build.sirius.get_config().get_operator_params());
+  }
+  if (auto top_n = std::get_if<ir::top_n>(&node.value)) {
+    // TOP_N keeps the first rows of each batch and MERGE_TOP_N the first of them all, as the
+    // planner wraps a top-N.
+    auto first = duckdb::make_uniq<op::sirius_physical_top_n>(logical_types(*node.schema),
+                                                              order_keys(*node.schema, top_n->keys),
+                                                              top_n->limit,
+                                                              0,
+                                                              nullptr,
+                                                              0);
+    first->children.push_back(node_operator(*top_n->input, build));
+    auto merge = duckdb::make_uniq<op::sirius_physical_top_n_merge>(first.get());
+    merge->children.push_back(std::move(first));
+    return merge;
   }
   if (auto join = std::get_if<ir::hash_join>(&node.value)) {
     // The join takes its output types from a logical operator and nothing else from it.

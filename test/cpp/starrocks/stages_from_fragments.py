@@ -509,12 +509,14 @@ IGNORED_JOIN = {
     "output_columns",
     "enable_partition_hash_join",
 }
+# per_pipeline lets each pipeline keep its own first rows; a top-N that keeps the first rows of
+# them all returns no row that this one would drop from the query's result.
 IGNORED_SORT = {
     "sql_sort_keys",
-    "topn_type",
     "late_materialization",
     "enable_parallel_merge",
     "parallel_merge_late_materialize_mode",
+    "per_pipeline",
 }
 IGNORED_EXCHANGE = {"enable_parallel_merge", "parallel_merge_late_materialize_mode"}
 # The fragment's own input partitioning; the sinks that feed it say the same.
@@ -664,7 +666,8 @@ class Translator:
             },
             IGNORED_PLAN_NODE,
         )
-        if node["limit"] != -1:
+        # A limit is the row count of a top-N; sort() and exchange() read it.
+        if node["limit"] != -1 and kind not in ("SORT_NODE", "EXCHANGE_NODE"):
             die(f"{where}: limit {node['limit']} is not supported")
         if any(node["nullable_tuples"]):
             die(f"{where}: nullable tuples (an outer join) are not supported")
@@ -1137,15 +1140,24 @@ class Translator:
             where,
             {
                 "sort_info",
+                "use_top_n",
                 "offset",
                 "ordering_exprs",
                 "is_asc_order",
                 "nulls_first",
                 "sort_tuple_slot_exprs",
                 "partition_limit",
+                "topn_type",
             },
             IGNORED_SORT,
         )
+        top_n = bool(sort.get("use_top_n"))
+        if top_n != (node["limit"] != -1):
+            die(
+                f"{where}: limit {node['limit']} with use_top_n={top_n} is not supported"
+            )
+        if top_n and enum_name(sort["topn_type"], "TTopNType", where) != "ROW_NUMBER":
+            die(f"{where}: a top-N by rank is not supported")
         if sort.get("offset") not in (None, 0) or sort.get("partition_limit") not in (
             None,
             -1,
@@ -1180,11 +1192,10 @@ class Translator:
                 if target["slot"] is not None:
                     die(f"{where}: input slot {source} fills two sort tuple slots")
                 target["slot"] = sort_slot["id"]
-        return {
-            "op": "sort",
-            "input": child,
-            "keys": sort_keys(info, out_cols, where),
-        }, out_cols
+        out = {"op": "sort", "input": child, "keys": sort_keys(info, out_cols, where)}
+        if top_n:
+            out.update(op="top_n", limit=node["limit"])
+        return out, out_cols
 
     def exchange(self, node, exchange, _, where):
         inst = self.inst
@@ -1229,12 +1240,17 @@ class Translator:
             "columns": public(cols),
         }
         if exchange.get("sort_info") is not None:
-            # The engine has no ordered exchange, so the receiver sorts again.
+            # The engine has no ordered exchange, so the receiver sorts again, or takes the
+            # first rows again where the exchange has a limit.
             out = {
                 "op": "sort",
                 "input": out,
                 "keys": sort_keys(exchange["sort_info"], cols, where),
             }
+            if node["limit"] != -1:
+                out.update(op="top_n", limit=node["limit"])
+        elif node["limit"] != -1:
+            die(f"{where}: limit {node['limit']} is not supported")
         return out, cols
 
 
@@ -1575,13 +1591,14 @@ def show_node(node):
             for c in node["columns"]
         )
         return f"project[{columns}]({child})", [c["name"] for c in node["columns"]]
-    if op == "sort":
+    if op in ("sort", "top_n"):
         keys = ", ".join(
             f"{names[k['column']]} {'desc' if k['desc'] else 'asc'} "
             f"nulls {'first' if k['nulls_first'] else 'last'}"
             for k in node["keys"]
         )
-        return f"sort[{keys}]({child})", names
+        limit = f"{node['limit']}; " if op == "top_n" else ""
+        return f"{op}[{limit}{keys}]({child})", names
     if op == "aggregate":
         out = [names[k] for k in node["keys"]]
         measures = []

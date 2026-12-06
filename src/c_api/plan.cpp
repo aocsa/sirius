@@ -160,6 +160,7 @@ const sirius_plan_node* input_of(const sirius_plan_node& node)
   if (auto value = std::get_if<output>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<project>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<top_n>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<hash_join>(&node.value)) { return value->probe.get(); }
   return nullptr;
 }
@@ -182,6 +183,17 @@ std::string column_names(const sirius_schema& schema, const std::vector<size_t>*
   for (size_t i = 0; i < count; ++i) {
     if (i) { result += ", "; }
     result += absl::CHexEscape(schema.fields[columns ? (*columns)[i] : i].name);
+  }
+  return result;
+}
+/// The keys of a sort or a top-N over @p schema, as `a asc, b desc nulls first`.
+std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_key>& keys)
+{
+  std::string result;
+  for (const auto& key : keys) {
+    if (!result.empty()) { result += ", "; }
+    result += absl::CHexEscape(schema.fields[key.column].name) +
+              (key.descending ? " desc" : " asc") + (key.nulls_first ? " nulls first" : "");
   }
   return result;
 }
@@ -232,13 +244,11 @@ std::string node_text(const sirius_plan_node& node,
     return "Project [" + columns + "]";
   }
   if (auto value = std::get_if<sort>(&node.value)) {
-    std::string keys;
-    for (const auto& key : value->keys) {
-      if (!keys.empty()) { keys += ", "; }
-      keys += absl::CHexEscape(node.schema->fields[key.column].name) +
-              (key.descending ? " desc" : " asc") + (key.nulls_first ? " nulls first" : "");
-    }
-    return "Sort [" + keys + "]";
+    return "Sort [" + sort_keys_text(*node.schema, value->keys) + "]";
+  }
+  if (auto value = std::get_if<top_n>(&node.value)) {
+    return "TopN " + std::to_string(value->limit) + " [" +
+           sort_keys_text(*node.schema, value->keys) + "]";
   }
   if (auto value = std::get_if<hash_join>(&node.value)) {
     return "HashJoin inner [" + column_names(*value->probe->schema, &value->probe_keys) +
@@ -274,6 +284,23 @@ void tree_text(const sirius_plan_node& node,
   } else if (auto* input = input_of(node)) {
     tree_text(*input, rest + "└─ ", rest + "   ", result, expressions, definitions);
   }
+}
+/// The keys of a sort or a top-N over @p input.
+std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
+                                   const sirius_sort_key* keys,
+                                   size_t key_count)
+{
+  require(keys && key_count, "Expected at least one sort key");
+  std::vector<sort_key> result;
+  std::set<size_t> columns;
+  for (size_t i = 0; i < key_count; ++i) {
+    require(keys[i].column < input.schema->fields.size(), "Sort key column is out of range");
+    require(columns.insert(keys[i].column).second, "Duplicate sort key column");
+    require(keys[i].descending <= 1 && keys[i].nulls_first <= 1,
+            "Sort key direction and NULL placement must be 0 or 1");
+    result.push_back({keys[i].column, keys[i].descending != 0, keys[i].nulls_first != 0});
+  }
+  return result;
 }
 const char* type_name(sirius_data_type type)
 {
@@ -779,17 +806,24 @@ sirius_status sirius_plan_sort(const sirius_plan_node* input,
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Sort input is NULL");
     require(!is_terminal(*input), "A terminal node cannot be an input");
-    require(keys && key_count, "Expected at least one sort key");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
-    sort value{acquire(input), {}};
-    std::set<size_t> columns;
-    for (size_t i = 0; i < key_count; ++i) {
-      require(keys[i].column < input->schema->fields.size(), "Sort key column is out of range");
-      require(columns.insert(keys[i].column).second, "Duplicate sort key column");
-      require(keys[i].descending <= 1 && keys[i].nulls_first <= 1,
-              "Sort key direction and NULL placement must be 0 or 1");
-      value.keys.push_back({keys[i].column, keys[i].descending != 0, keys[i].nulls_first != 0});
-    }
+    sort value{acquire(input), sort_keys_of(*input, keys, key_count)};
+    return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_top_n(const sirius_plan_node* input,
+                                const sirius_sort_key* keys,
+                                size_t key_count,
+                                uint64_t limit,
+                                sirius_plan_node** out_node,
+                                sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Top-N input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
+    require(limit != 0, "A top-N keeps at least one row");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    top_n value{acquire(input), sort_keys_of(*input, keys, key_count), limit};
     return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
   });
 }
@@ -890,7 +924,7 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 10> kinds{SIRIUS_NODE_PARQUET_SCAN,
+  constexpr std::array<sirius_plan_node_kind, 11> kinds{SIRIUS_NODE_PARQUET_SCAN,
                                                         SIRIUS_NODE_FILTER,
                                                         SIRIUS_NODE_PARQUET_SPLIT_SCAN,
                                                         SIRIUS_NODE_AGGREGATE,
@@ -899,7 +933,8 @@ sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) no
                                                         SIRIUS_NODE_OUTPUT,
                                                         SIRIUS_NODE_PROJECT,
                                                         SIRIUS_NODE_SORT,
-                                                        SIRIUS_NODE_HASH_JOIN};
+                                                        SIRIUS_NODE_HASH_JOIN,
+                                                        SIRIUS_NODE_TOP_N};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept

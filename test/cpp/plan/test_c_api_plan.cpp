@@ -1064,3 +1064,40 @@ TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[pu
   sirius_worker_set_retain(nullptr);
   sirius_worker_set_release(nullptr);
 }
+
+TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
+          "[public_plan][plan]")
+{
+  auto fields                  = schema();
+  auto leaf                    = scan(fields.get());
+  const sirius_sort_key keys[] = {{0, 1, 0}, {1, 0, 1}};
+  sirius_plan_node* out        = nullptr;
+  REQUIRE(sirius_plan_top_n(leaf.get(), keys, 2, 100, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle first(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(first.get()) == SIRIUS_NODE_TOP_N);
+  CHECK(sirius_plan_node_input(first.get()) == leaf.get());
+  CHECK(sirius_plan_node_schema(first.get()) == fields.get());
+  CHECK(std::string(sirius_plan_describe(plan(first.get()).get())) ==
+        "TopN 100 [id desc, active asc nulls first]\n"
+        "└─ ParquetScan(path=\"missing.parquet\")\n");
+
+  // No row to keep, no key, a key twice, a key outside the schema, a direction that is not 0
+  // or 1, and no input.
+  const sirius_sort_key twice[]   = {{0, 0, 0}, {0, 1, 0}};
+  const sirius_sort_key outside[] = {{2, 0, 0}};
+  const sirius_sort_key unknown[] = {{0, 2, 0}};
+  CHECK(sirius_plan_top_n(leaf.get(), keys, 2, 0, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_plan_top_n(leaf.get(), keys, 0, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), nullptr, 2, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), twice, 2, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), outside, 1, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), unknown, 1, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(nullptr, keys, 2, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_top_n(leaf.get(), keys, 2, 100, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  // A terminal is the input of no node.
+  REQUIRE(sirius_plan_output(first.get(), "result", 6, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle result(out, sirius_plan_node_release);
+  CHECK(sirius_plan_top_n(result.get(), keys, 2, 100, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+}

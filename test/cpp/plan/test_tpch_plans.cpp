@@ -82,11 +82,17 @@ struct tpch_files {
       "' (FORMAT parquet, ROW_GROUP_SIZE 60000)");
     INFO(copied->GetError());
     REQUIRE_FALSE(copied->HasError());
-    auto const orders_copied =
-      con.Query("COPY (SELECT o_orderkey, o_orderpriority FROM read_parquet('" + source +
-                "/orders.parquet')) TO '" + orders() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
+    auto const orders_copied = con.Query(
+      "COPY (SELECT o_orderkey, o_orderpriority, o_custkey, o_totalprice::DOUBLE AS o_totalprice, "
+      "o_orderdate FROM read_parquet('" +
+      source + "/orders.parquet')) TO '" + orders() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
     INFO(orders_copied->GetError());
     REQUIRE_FALSE(orders_copied->HasError());
+    auto const customer_copied = con.Query("COPY (SELECT c_custkey, c_name FROM read_parquet('" +
+                                           source + "/customer.parquet')) TO '" + customer() +
+                                           "' (FORMAT parquet, ROW_GROUP_SIZE 2000)");
+    INFO(customer_copied->GetError());
+    REQUIRE_FALSE(customer_copied->HasError());
     auto const part_copied =
       con.Query("COPY (SELECT p_partkey, p_type FROM read_parquet('" + source +
                 "/part.parquet')) TO '" + part() + "' (FORMAT parquet, ROW_GROUP_SIZE 4000)");
@@ -104,6 +110,7 @@ struct tpch_files {
   [[nodiscard]] std::string lineitem() const { return (directory / "lineitem.parquet").string(); }
   [[nodiscard]] std::string orders() const { return (directory / "orders.parquet").string(); }
   [[nodiscard]] std::string part() const { return (directory / "part.parquet").string(); }
+  [[nodiscard]] std::string customer() const { return (directory / "customer.parquet").string(); }
 };
 
 const tpch_files& tpch()
@@ -535,6 +542,121 @@ double q14_expected()
   return rows_of(*result).at(0).at(0).GetValue<double>();
 }
 
+// ---- Query 18: the orders of a large total quantity with their customers, the first 100 by
+// ---- price.
+
+// The query's 300 keeps 5 orders of the repository's data; this keeps 644, more than the 100
+// of the top-N on every worker.
+constexpr double kQ18Quantity = 250;
+
+/// What every scan worker of query 18 computes: the partial sum of the quantity by order, of
+/// its share of lineitem.
+sirius::PlanNode q18_partial_quantity(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_orderkey", DataType::int64, true},
+                     {"l_quantity", DataType::float64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto rows          = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "quantity"}};
+  return rows.aggregate(AggregatePhase::partial, keys, sum).value();
+}
+
+/// The final sums, and of them the large orders: the query's HAVING is a filter above the
+/// aggregate.
+sirius::PlanNode q18_large_orders(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "quantity"}};
+  auto sums          = states.aggregate(AggregatePhase::final, keys, sum).value();
+  return sums
+    .filter(sums.column(1)
+              .value()
+              .compare(Comparison::greater, Expression::literal_float64(kQ18Quantity).value())
+              .value())
+    .value();
+}
+
+/// orders, scanned by the join's own worker, probes a hash table of the large orders, as
+/// (o_orderkey, o_custkey, o_totalprice, o_orderdate, quantity).
+sirius::PlanNode q18_orders(std::vector<sirius::ScanSplit> splits, const sirius::PlanNode& large)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_orderkey", DataType::int64, true},
+                     {"o_custkey", DataType::int64, true},
+                     {"o_totalprice", DataType::float64, true},
+                     {"o_orderdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+  auto rows         = scan.filter(scan.column(1).value().is_not_null().value()).value();
+  std::size_t key[] = {0};
+  auto joined       = rows.hash_join(large, key, key).value();
+  NamedExpression kept_columns[] = {{"o_orderkey", joined.column(0).value()},
+                                    {"o_custkey", joined.column(1).value()},
+                                    {"o_totalprice", joined.column(2).value()},
+                                    {"o_orderdate", joined.column(3).value()},
+                                    {"quantity", joined.column(5).value()}};
+  return joined.project(kept_columns).value();
+}
+
+/// The first 100 rows by o_totalprice, largest first, then by o_orderdate, of rows that are
+/// (c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, quantity).
+sirius::PlanNode q18_first(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{4, true}, {3, false, true}};
+  return rows.top_n(keys, 100).value();
+}
+
+/// customer, scanned by the join's own worker, probes a hash table of the large orders; the
+/// partial sums by the query's 5 keys, and the first 100 of them.
+sirius::PlanNode q18_partial(std::vector<sirius::ScanSplit> splits, const sirius::PlanNode& orders)
+{
+  using namespace sirius;
+  Field columns[] = {{"c_custkey", DataType::int64, true}, {"c_name", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(columns).value()).value();
+  auto rows                  = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t customer_key[] = {0};
+  std::size_t order_key[]    = {1};
+  auto joined                = rows.hash_join(orders, customer_key, order_key).value();
+  NamedExpression kept_columns[] = {{"c_custkey", joined.column(0).value()},
+                                    {"c_name", joined.column(1).value()},
+                                    {"o_orderkey", joined.column(2).value()},
+                                    {"o_totalprice", joined.column(4).value()},
+                                    {"o_orderdate", joined.column(5).value()},
+                                    {"quantity", joined.column(6).value()}};
+  std::size_t keys[]             = {1, 0, 2, 4, 3};
+  Measure sum[]                  = {{AggregateFunction::sum, 5, "quantity"}};
+  return q18_first(
+    joined.project(kept_columns).value().aggregate(AggregatePhase::partial, keys, sum).value());
+}
+
+/// The final sums over the partial states, and the first 100 of them.
+sirius::PlanNode q18_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0, 1, 2, 3, 4};
+  Measure sum[]      = {{AggregateFunction::sum, 5, "quantity"}};
+  return q18_first(states.aggregate(AggregatePhase::final, keys, sum).value());
+}
+
+std::vector<std::vector<duckdb::Value>> q18_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query(
+    "SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity) FROM "
+    "read_parquet('" +
+    tpch().customer() + "'), read_parquet('" + tpch().orders() + "'), read_parquet('" +
+    tpch().lineitem() + "') WHERE o_orderkey IN (SELECT l_orderkey FROM read_parquet('" +
+    tpch().lineitem() +
+    "') GROUP BY l_orderkey HAVING sum(l_quantity) > 250) AND c_custkey = o_custkey AND "
+    "o_orderkey = l_orderkey GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice "
+    "ORDER BY o_totalprice DESC, o_orderdate LIMIT 100"));
+}
+
 /// @p actual equals @p expected row by row: strings and integers exactly, doubles closely.
 void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
                 const std::vector<std::vector<duckdb::Value>>& expected)
@@ -964,6 +1086,144 @@ TEST_CASE("TPC-H query 14 as stages on 4 workers returns DuckDB's row", "[plan][
     142);
   REQUIRE(rows.size() == 1);
   CHECK(rows[0][0].GetValue<double>() == Catch::Approx(q14_expected()).epsilon(1e-9));
+}
+
+TEST_CASE("TPC-H query 18 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it: 4 scans of lineitem with the
+  // partial sums of the quantity by order, hashed on the order key to 4 final sums that keep the
+  // large orders. Those are broadcast to 4 joins that each scan orders, and their rows to 4
+  // joins that each scan customer and keep the first 100 of their partial sums by the query's
+  // keys; hashed on the keys to 4 final sums that keep their first 100, gathered to the root,
+  // which keeps the first 100 of them all (the frontend merges ordered streams there; see
+  // query 1).
+  auto const line_scans = WorkerSet::create("lineitem", 4).value();
+  auto const large      = WorkerSet::create("large", 4).value();
+  auto const order_join = WorkerSet::create("orders", 4).value();
+  auto const customers  = WorkerSet::create("customer", 4).value();
+  auto const finals     = WorkerSet::create("final", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> quantities;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial = q18_partial_quantity({share_of(tpch().lineitem(), worker, 4)});
+    quantities         = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             line_scans.at(worker),
+                             partial.exchange_sink(1, Exchange::hash({0}, large), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> large_orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const kept =
+      q18_large_orders(PlanNode::exchange_source(1, *quantities, line_scans, "S1").value());
+    large_orders = kept.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             large.at(worker),
+                             kept.exchange_sink(2, Exchange::broadcast(order_join), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q18_orders({share_of(tpch().orders(), worker, 4)},
+                                 PlanNode::exchange_source(2, *large_orders, large, "S2").value());
+    orders          = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             order_join.at(worker),
+                             rows.exchange_sink(3, Exchange::broadcast(customers), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  // A top-N above a partial aggregate is right because every group is whole on one worker: the
+  // shares of customer are disjoint, and every worker has all of the build side.
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q18_partial({share_of(tpch().customer(), worker, 4)},
+                  PlanNode::exchange_source(3, *orders, order_join, "S3").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S4",
+         customers.at(worker),
+         partial.exchange_sink(4, Exchange::hash({0, 1, 2, 3, 4}, finals), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> merged;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const sums = q18_final(PlanNode::exchange_source(4, *states, customers, "S4").value());
+    merged          = sums.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S5", finals.at(worker), sums.exchange_sink(5, Exchange::gather(root), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const first = q18_first(PlanNode::exchange_source(5, *merged, finals, "S5").value());
+  stages.push_back(
+    {Plan::create_instance("S6", root.at(0), first.output("result").value()).value(), 2, true});
+
+  auto const large_text = stages[4].plan.describe().value();
+  INFO(large_text);
+  CHECK(
+    large_text.contains("ExchangeSink x2 broadcast -> S3 [orders#0..3]\n"
+                        "└─ Filter(e0)\n"
+                        "   └─ Aggregate final keys=[l_orderkey] measures=[sum(quantity)]\n"));
+  auto const customer_text = stages[12].plan.describe().value();
+  INFO(customer_text);
+  CHECK(customer_text.contains(
+    "└─ TopN 100 [o_totalprice desc, o_orderdate asc nulls first]\n"
+    "   └─ Aggregate partial keys=[c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice] "
+    "measures=[sum(quantity)]\n"));
+  CHECK(
+    customer_text.contains("         └─ HashJoin inner [c_custkey] = build [o_custkey]\n"
+                           "            ├─ Filter(e"));
+
+  auto const expected = q18_expected();
+  REQUIRE(expected.size() == 100);
+  check_rows(run_stages(stages,
+                        4,
+                        {{"lineitem", {0, 1, 2, 3}},
+                         {"large", {0, 1, 2, 3}},
+                         {"orders", {0, 1, 2, 3}},
+                         {"customer", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"root", {2}}},
+                        182),
+             expected);
+}
+
+TEST_CASE("a lowered top-N keeps the first rows of each batch, then of them all",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  auto const one        = WorkerSet::create("all", 1).value();
+  SortKey by_quantity[] = {{1, true}};
+  auto const first =
+    q18_partial_quantity({share_of(tpch().lineitem(), 0, 1)}).top_n(by_quantity, 10).value();
+  auto const plan = Plan::create_instance("S1", one.at(0), first.output("result").value()).value();
+
+  auto con = engine_connection();
+  con.BeginTransaction();
+  {
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    CHECK(operator_types(*body) ==
+          std::vector{T::MERGE_TOP_N, T::TOP_N, T::HASH_GROUP_BY, T::FILTER, T::GPU_SCAN});
+  }
+  con.Rollback();
 }
 
 TEST_CASE("the stages of one worker run as one fragment that ends the query", "[plan][tpch_plan]")

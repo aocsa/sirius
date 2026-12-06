@@ -236,14 +236,14 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     auto const keys = positions(n, "keys");
     return ok(input.aggregate(phase, keys, measures));
   }
-  if (op == "sort") {
+  if (op == "sort" || op == "top_n") {
     std::vector<SortKey> keys;
     for (auto* key : list(n, "keys")) {
       keys.push_back({number(key, "column"),
                       yyjson_get_bool(member(key, "desc")),
                       yyjson_get_bool(member(key, "nulls_first"))});
     }
-    return ok(input.sort(keys));
+    return ok(op == "sort" ? input.sort(keys) : input.top_n(keys, number(n, "limit")));
   }
   fail("unknown node '" + op + "'");
 }
