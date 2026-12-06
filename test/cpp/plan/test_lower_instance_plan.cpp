@@ -130,19 +130,18 @@ TEST_CASE("an instance plan lowers to exchange edges and refuses what it cannot 
   CHECK_THROWS_AS(lower_instance_plan(*s2.c_plan(), bindings), sirius::invalid_input_exception);
   CHECK_THROWS_WITH(lower_instance_plan(*Plan::from_root(final_sink).value().c_plan(), bindings),
                     ContainsSubstring("not an instance plan"));
-  auto source   = PlanNode::exchange_source(3, Schema::create(state).value(), leaves, "S1").value();
-  auto filtered = source
-                    .filter(source.column(1)
-                              .value()
-                              .compare(Comparison::greater, Expression::literal_int64(10).value())
-                              .value())
-                    .value();
-  auto const with_filter =
-    Plan::create_instance("S3", root.at(0), filtered.output("result").value()).value();
-  CHECK_THROWS_AS(lower_instance_plan(*with_filter.c_plan(), bindings),
+  auto const whole_file =
+    Plan::create_instance("S3",
+                          root.at(0),
+                          PlanNode::scan_parquet("/data/a.parquet", Schema::create(state).value())
+                            .value()
+                            .output("result")
+                            .value())
+      .value();
+  CHECK_THROWS_AS(lower_instance_plan(*whole_file.c_plan(), bindings),
                   sirius::not_implemented_exception);
-  CHECK_THROWS_WITH(lower_instance_plan(*with_filter.c_plan(), bindings),
-                    ContainsSubstring("Filter"));
+  CHECK_THROWS_WITH(lower_instance_plan(*whole_file.c_plan(), bindings),
+                    ContainsSubstring("ParquetScan"));
 
   // A final aggregate reads its input by position: the keys, then one state per measure.
   Field reversed[] = {{"cnt", DataType::int64, false}, {"l_returnflag", DataType::string, true}};

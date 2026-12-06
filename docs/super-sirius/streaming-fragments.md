@@ -279,6 +279,9 @@ An instance plan of the public plan API (`sirius_plan_create_instance()`,
 | Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges |
 | Partial aggregate | `HASH_GROUP_BY`, whose output is the states |
 | Final aggregate | `PARTITION` on the keys under `MERGE_GROUP_BY` of the states |
+| Partial or final aggregate without keys | `UNGROUPED_AGGREGATE`, or `MERGE_AGGREGATE` |
+| Filter | `FILTER` over the predicate as a `sirius::ast::node` |
+| Project | `PROJECTION` over its expressions as `sirius::ast::node`s |
 
 `instance_bindings` supplies what a plan leaves open: the rank of each worker of a worker set,
 this rank's `exchange_service`, and the host's query number. A rank is the exchange's number for
@@ -296,9 +299,11 @@ keep it apart from the workers of a worker set.
 - **A scan states its own contract.** A planned scan validates its splits against the contract
   DuckDB's bind gave it. This one allocates a contract from the plan's schema, with no bound
   read view, and reads its columns by name.
-- **Refused by name:** a filter, a single-file scan, an aggregate without keys, and a final
-  aggregate whose input is not its keys followed by one state per measure (`MERGE_GROUP_BY`
-  reads by position).
+- **Expressions are the engine's own tree.** A plan expression becomes a `sirius::ast::node`
+  (reference, constant, comparison, conjunction, arithmetic call) with the type the plan
+  states; no DuckDB expression is bound.
+- **Refused by name:** a single-file scan, and a final aggregate whose input is not its keys
+  followed by one state per measure (the merge halves read by position).
 - **Invalid input:** a plan that is not an instance, a target set without a rank for each of its
   workers, and a sender set whose workers put two workers on one rank: an exchange source counts
   the ranks that ended its stream.
@@ -349,6 +354,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the workers of one process: hash, gather, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
 | `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange |
+| `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H query 6 stated with the plan API: one stage on one worker, and the frontend's stages on 4 workers (4 scans with a partial sum, gathered to a final sum); the row equals DuckDB's, and a lowered leaf is `UNGROUPED_AGGREGATE` over `PROJECTION`, `FILTER` and `GPU_SCAN` |
 | `test/cpp/starrocks/test_weather_stages.cpp` | `[starrocks][weather_stages]` | The 7 fragment instances a StarRocks frontend sent for a `GROUP BY` on 4 compute nodes, translated to instance plans, lowered and run on 4 workers of one process: the result equals DuckDB's. Skipped where the recorded query's files are absent |
 | the same file | `[weather_stages_nixl]` (hidden) | The same fragments, one worker per process and GPU over NIXL, each process running its own worker's fragments: `TEST='[weather_stages_nixl]' pixi run scripts/distributed_test_nixl.sh 4` |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |

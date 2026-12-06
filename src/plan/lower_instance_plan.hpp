@@ -47,8 +47,11 @@ struct lowered_instance {
 /// Lowers @p plan.
 ///
 /// - A split scan becomes a GPU_SCAN of its files, columns and byte ranges.
+/// - A filter becomes a FILTER and a project node a PROJECTION, each over the engine's own
+///   expression tree.
 /// - A partial aggregate becomes a HASH_GROUP_BY, whose output is the states. A final aggregate
-///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads.
+///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads. Without keys
+///   the two are an UNGROUPED_AGGREGATE and a MERGE_AGGREGATE.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of
@@ -59,8 +62,8 @@ struct lowered_instance {
 ///         no ranks in @p bindings or a different number of them, or a sender set that has ranks
 ///         in @p bindings puts two workers on one rank.
 /// @throws sirius::not_implemented_exception naming a node the lowering has no operator for (a
-///         filter, a single-file scan), on an aggregate without keys, and on a final aggregate
-///         whose input is not its keys followed by one state per measure.
+///         single-file scan), and on a final aggregate whose input is not its keys followed by
+///         one state per measure.
 [[nodiscard]] lowered_instance lower_instance_plan(const sirius_plan& plan,
                                                    const instance_bindings& bindings);
 

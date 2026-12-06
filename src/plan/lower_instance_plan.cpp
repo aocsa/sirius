@@ -9,9 +9,13 @@
 #include "op/partition/consumer_partition_policy.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
+#include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_partition.hpp"
+#include "op/sirius_physical_projection.hpp"
+#include "op/sirius_physical_ungrouped_aggregate.hpp"
+#include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
@@ -20,6 +24,7 @@
 #include <duckdb/main/client_context.hpp>
 
 #include <algorithm>
+#include <array>
 #include <set>
 #include <utility>
 
@@ -35,6 +40,8 @@ sirius::logical_type logical_type(sirius_data_type type)
   switch (type) {
     case SIRIUS_TYPE_BOOLEAN: return sirius::logical_type::make(sirius::type_id::BOOLEAN);
     case SIRIUS_TYPE_INT64: return sirius::logical_type::make(sirius::type_id::BIGINT);
+    case SIRIUS_TYPE_FLOAT64: return sirius::logical_type::make(sirius::type_id::DOUBLE);
+    case SIRIUS_TYPE_DATE: return sirius::logical_type::make(sirius::type_id::DATE);
     default: return sirius::logical_type::make(sirius::type_id::VARCHAR);
   }
 }
@@ -54,10 +61,64 @@ std::unique_ptr<ast::node> column(const sirius_schema& schema, std::size_t index
     ast::reference{static_cast<uint32_t>(index), logical_type(schema.fields[index].type)});
 }
 
+/// @p expression as the engine's own expression tree: the operators take no DuckDB expression.
+std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
+{
+  auto type = logical_type(expression.type);
+  if (auto reference = std::get_if<ir::column>(&expression.value)) {
+    return std::make_unique<ast::node>(
+      ast::reference{static_cast<uint32_t>(reference->index), std::move(type)});
+  }
+  if (auto compared = std::get_if<ir::comparison>(&expression.value)) {
+    ast::comparison comparison;
+    // sirius_comparison and comparison_type list the six comparisons in one order.
+    comparison.op    = static_cast<sirius::comparison_type>(compared->operation);
+    comparison.left  = to_ast(*compared->left);
+    comparison.right = to_ast(*compared->right);
+    return std::make_unique<ast::node>(std::move(comparison));
+  }
+  if (auto both = std::get_if<ir::logical>(&expression.value)) {
+    ast::conjunction conjunction;
+    conjunction.op = both->operation == SIRIUS_LOGICAL_AND ? ast::conjunction::kind::op_and
+                                                           : ast::conjunction::kind::op_or;
+    conjunction.children.push_back(to_ast(*both->left));
+    conjunction.children.push_back(to_ast(*both->right));
+    return std::make_unique<ast::node>(std::move(conjunction));
+  }
+  if (auto operation = std::get_if<ir::arithmetic>(&expression.value)) {
+    constexpr std::array functions{
+      sirius::function_id::add, sirius::function_id::sub, sirius::function_id::mul};
+    std::vector<std::unique_ptr<ast::node>> arguments;
+    arguments.push_back(to_ast(*operation->left));
+    arguments.push_back(to_ast(*operation->right));
+    return std::make_unique<ast::node>(
+      ast::function_call{functions[operation->operation], std::move(arguments), std::move(type)});
+  }
+  sirius::value literal;
+  if (auto value = std::get_if<int64_t>(&expression.value)) {
+    literal = *value;
+  } else if (auto value = std::get_if<bool>(&expression.value)) {
+    literal = *value;
+  } else if (auto value = std::get_if<double>(&expression.value)) {
+    literal = *value;
+  } else if (auto value = std::get_if<ir::date>(&expression.value)) {
+    literal = sirius::date_value{value->days};
+  } else {
+    literal = std::get<std::string>(expression.value);
+  }
+  return std::make_unique<ast::node>(ast::constant{std::move(literal), std::move(type)});
+}
+
 const char* node_name(const sirius_plan_node& node)
 {
-  constexpr std::array names{
-    "ParquetScan", "Filter", "Scan", "Aggregate", "ExchangeSink", "ExchangeSource", "Output"};
+  constexpr std::array names{"ParquetScan",
+                             "Filter",
+                             "Scan",
+                             "Aggregate",
+                             "ExchangeSink",
+                             "ExchangeSource",
+                             "Output",
+                             "Project"};
   return names[node.value.index()];
 }
 
@@ -91,9 +152,6 @@ void declare_source(const sirius_plan_node& node,
 
 void check_aggregate(const ir::aggregate& aggregate)
 {
-  if (aggregate.keys.empty()) {
-    throw sirius::not_implemented_exception("lower_instance_plan: an Aggregate without keys");
-  }
   if (aggregate.phase != SIRIUS_AGGREGATE_FINAL) { return; }
   // MERGE_GROUP_BY reads its input by position: the keys, then one state per measure.
   for (std::size_t i = 0; i < aggregate.keys.size(); ++i) {
@@ -121,6 +179,12 @@ void check_node(const sirius_plan_node& node,
   if (auto aggregate = std::get_if<ir::aggregate>(&node.value)) {
     check_aggregate(*aggregate);
     return check_node(*aggregate->input, bindings, inputs);
+  }
+  if (auto filter = std::get_if<ir::filter>(&node.value)) {
+    return check_node(*filter->input, bindings, inputs);
+  }
+  if (auto project = std::get_if<ir::project>(&node.value)) {
+    return check_node(*project->input, bindings, inputs);
   }
   throw sirius::not_implemented_exception(std::string("lower_instance_plan: ") + node_name(node) +
                                           " is not supported in a stage body");
@@ -226,6 +290,22 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
                      {}}));
   }
   auto types = logical_types(*node.schema);
+  if (aggregate.keys.empty()) {
+    // Without keys the two halves are UNGROUPED_AGGREGATE and MERGE_AGGREGATE, with no
+    // PARTITION between them.
+    constexpr auto nulls = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
+    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+      auto local = duckdb::make_uniq<op::sirius_physical_ungrouped_aggregate>(
+        std::move(types), std::move(measures), 0, nulls);
+      local->types = local->get_local_output_types();
+      local->children.push_back(std::move(input));
+      return local;
+    }
+    auto merge = duckdb::make_uniq<op::sirius_physical_ungrouped_aggregate_merge>(
+      std::move(types), std::move(measures), 0, nulls);
+    merge->children.push_back(std::move(input));
+    return merge;
+  }
   if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
     auto local = duckdb::make_uniq<op::sirius_physical_grouped_aggregate>(
       std::move(types), std::move(measures), std::move(groups), 0);
@@ -255,6 +335,22 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
     return exchange::make_fragment_source(
       build.context, *exec::catalog_for(build.context), source->exchange_id, 0);
+  }
+  if (auto filter = std::get_if<ir::filter>(&node.value)) {
+    auto kept = duckdb::make_uniq<op::sirius_physical_filter>(
+      logical_types(*node.schema), to_ast(*filter->predicate), 0);
+    kept->children.push_back(node_operator(*filter->input, build));
+    return kept;
+  }
+  if (auto project = std::get_if<ir::project>(&node.value)) {
+    duckdb::vector<std::unique_ptr<ast::node>> columns;
+    for (const auto& expression : project->columns) {
+      columns.push_back(to_ast(*expression));
+    }
+    auto projected = duckdb::make_uniq<op::sirius_physical_projection>(
+      logical_types(*node.schema), std::move(columns), 0);
+    projected->children.push_back(node_operator(*project->input, build));
+    return projected;
   }
   const auto& aggregate = std::get<ir::aggregate>(node.value);
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);

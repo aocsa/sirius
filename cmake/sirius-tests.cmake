@@ -49,6 +49,7 @@ target_sources(sirius_unittest PRIVATE $<TARGET_OBJECTS:sirius_public_api_test>)
 add_library(
   sirius_cpp23_plan_test OBJECT
   test/cpp/plan/test_lower_instance_plan.cpp
+  test/cpp/plan/test_tpch_plans.cpp
   test/cpp/starrocks/translate_fragment.cpp
   test/cpp/starrocks/test_translate_fragment.cpp
   test/cpp/starrocks/test_weather_stages.cpp)
