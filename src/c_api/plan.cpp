@@ -149,6 +149,7 @@ const sirius_plan_node* input_of(const sirius_plan_node& node)
   if (auto value = std::get_if<exchange_sink>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<output>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<project>(&node.value)) { return value->input.get(); }
+  if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
   return nullptr;
 }
 bool is_terminal(const sirius_plan_node& node)
@@ -218,6 +219,15 @@ std::string node_text(const sirius_plan_node& node,
     }
     return "Project [" + columns + "]";
   }
+  if (auto value = std::get_if<sort>(&node.value)) {
+    std::string keys;
+    for (const auto& key : value->keys) {
+      if (!keys.empty()) { keys += ", "; }
+      keys += absl::CHexEscape(node.schema->fields[key.column].name) +
+              (key.descending ? " desc" : " asc") + (key.nulls_first ? " nulls first" : "");
+    }
+    return "Sort [" + keys + "]";
+  }
   const auto& value = std::get<aggregate>(node.value);
   const auto& input = *value.input->schema;
   std::string measures;
@@ -225,7 +235,8 @@ std::string node_text(const sirius_plan_node& node,
     if (!measures.empty()) { measures += ", "; }
     measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
                   ? "count(*)"
-                  : "sum(" + absl::CHexEscape(input.fields[measure.column].name) + ")";
+                  : (measure.function == SIRIUS_AGGREGATE_AVG ? "avg(" : "sum(") +
+                      absl::CHexEscape(input.fields[measure.column].name) + ")";
   }
   return std::string("Aggregate ") +
          (value.phase == SIRIUS_AGGREGATE_PARTIAL ? "partial" : "final") + " keys=[" +
@@ -592,8 +603,9 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
     for (size_t i = 0; i < measure_count; ++i) {
       const auto& measure = measures[i];
       require(
-        measure.function == SIRIUS_AGGREGATE_COUNT_STAR || measure.function == SIRIUS_AGGREGATE_SUM,
+        measure.function >= SIRIUS_AGGREGATE_COUNT_STAR && measure.function <= SIRIUS_AGGREGATE_AVG,
         "Unknown aggregate function");
+      bool averages = measure.function == SIRIUS_AGGREGATE_AVG;
       // Only a partial count reads no column: every other measure adds up a column, the Int64
       // states of a count or the Int64 or Float64 input or states of a sum.
       bool counts_rows =
@@ -602,19 +614,57 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
       if (!counts_rows) {
         require(measure.column < columns.size(), "Measure column is out of range");
         type = columns[measure.column].type;
-        require(type == SIRIUS_TYPE_INT64 ||
-                  (type == SIRIUS_TYPE_FLOAT64 && measure.function == SIRIUS_AGGREGATE_SUM),
-                measure.function == SIRIUS_AGGREGATE_SUM ? "Measure column is not Int64 or Float64"
-                                                         : "Measure column is not Int64");
+        if (averages) {
+          // The state of an average is its sum, then its count.
+          require(type == SIRIUS_TYPE_FLOAT64, "Average column is not Float64");
+          require(phase == SIRIUS_AGGREGATE_PARTIAL ||
+                    (measure.column + 1 < columns.size() &&
+                     columns[measure.column + 1].type == SIRIUS_TYPE_INT64),
+                  "Average state has no Int64 count after its sum");
+        } else {
+          require(type == SIRIUS_TYPE_INT64 ||
+                    (type == SIRIUS_TYPE_FLOAT64 && measure.function == SIRIUS_AGGREGATE_SUM),
+                  measure.function == SIRIUS_AGGREGATE_SUM
+                    ? "Measure column is not Int64 or Float64"
+                    : "Measure column is not Int64");
+        }
       }
       auto name = bytes(measure.name, measure.name_size);
       require(is_valid_utf8(name), "Measure name is not UTF-8");
       require(names.insert(name).second, "Duplicate output column name");
       value.measures.push_back({measure.function, counts_rows ? 0 : measure.column});
-      output.push_back({std::move(name), type, measure.function == SIRIUS_AGGREGATE_SUM});
+      auto count = name + ".count";
+      output.push_back({std::move(name), type, measure.function != SIRIUS_AGGREGATE_COUNT_STAR});
+      if (averages && phase == SIRIUS_AGGREGATE_PARTIAL) {
+        require(names.insert(count).second, "Duplicate output column name");
+        output.push_back({std::move(count), SIRIUS_TYPE_INT64, false});
+      }
     }
     owner<sirius_schema> schema(new sirius_schema(std::move(output)));
     return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_sort(const sirius_plan_node* input,
+                               const sirius_sort_key* keys,
+                               size_t key_count,
+                               sirius_plan_node** out_node,
+                               sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(input != nullptr, "Sort input is NULL");
+    require(!is_terminal(*input), "A terminal node cannot be an input");
+    require(keys && key_count, "Expected at least one sort key");
+    require(input->depth < max_depth, "Plan node depth exceeds 256");
+    sort value{acquire(input), {}};
+    std::set<size_t> columns;
+    for (size_t i = 0; i < key_count; ++i) {
+      require(keys[i].column < input->schema->fields.size(), "Sort key column is out of range");
+      require(columns.insert(keys[i].column).second, "Duplicate sort key column");
+      require(keys[i].descending <= 1 && keys[i].nulls_first <= 1,
+              "Sort key direction and NULL placement must be 0 or 1");
+      value.keys.push_back({keys[i].column, keys[i].descending != 0, keys[i].nulls_first != 0});
+    }
+    return new sirius_plan_node(acquire(input->schema.get()), std::move(value), input->depth + 1);
   });
 }
 sirius_status sirius_worker_set_create(const char* name,
@@ -712,14 +762,15 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 8> kinds{SIRIUS_NODE_PARQUET_SCAN,
+  constexpr std::array<sirius_plan_node_kind, 9> kinds{SIRIUS_NODE_PARQUET_SCAN,
                                                        SIRIUS_NODE_FILTER,
                                                        SIRIUS_NODE_PARQUET_SPLIT_SCAN,
                                                        SIRIUS_NODE_AGGREGATE,
                                                        SIRIUS_NODE_EXCHANGE_SINK,
                                                        SIRIUS_NODE_EXCHANGE_SOURCE,
                                                        SIRIUS_NODE_OUTPUT,
-                                                       SIRIUS_NODE_PROJECT};
+                                                       SIRIUS_NODE_PROJECT,
+                                                       SIRIUS_NODE_SORT};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept

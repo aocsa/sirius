@@ -2108,6 +2108,14 @@ bool physical_sidecars_enabled(duckdb::ClientContext& context)
 
 }  // namespace
 
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_total_sort(
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_by,
+  const sirius::operator_params& op_params)
+{
+  wrap_order_by(order_by, op_params);
+  return order_by;
+}
+
 duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
   std::shared_ptr<op::scan::gpu_ingestible> ingestible,
   op::sirius_physical_table_scan const& scan,

@@ -252,6 +252,108 @@ double q6_expected()
   return rows_of(*result).at(0).at(0).GetValue<double>();
 }
 
+// ---- Query 1: eight aggregates over lineitem by (l_returnflag, l_linestatus), in key order.
+
+constexpr std::int32_t kQ1LastShipdate = 10471;  // 1998-09-02
+
+/// What every scan worker of query 1 computes: the partial aggregates of its share of lineitem.
+sirius::PlanNode q1_partial(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_returnflag", DataType::string, true},
+                     {"l_linestatus", DataType::string, true},
+                     {"l_quantity", DataType::float64, true},
+                     {"l_extendedprice", DataType::float64, true},
+                     {"l_discount", DataType::float64, true},
+                     {"l_tax", DataType::float64, true},
+                     {"l_shipdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto rows =
+    scan
+      .filter(scan.column(6)
+                .value()
+                .compare(Comparison::less_equal, Expression::literal_date(kQ1LastShipdate).value())
+                .value())
+      .value();
+  auto column                 = [&](std::size_t index) { return rows.column(index).value(); };
+  auto one                    = Expression::literal_float64(1).value();
+  auto disc_price             = column(3).multiply(one.subtract(column(4)).value()).value();
+  auto charge                 = disc_price.multiply(one.add(column(5)).value()).value();
+  NamedExpression projected[] = {{"l_returnflag", column(0)},
+                                 {"l_linestatus", column(1)},
+                                 {"l_quantity", column(2)},
+                                 {"l_extendedprice", column(3)},
+                                 {"disc_price", disc_price},
+                                 {"charge", charge},
+                                 {"l_discount", column(4)}};
+  std::size_t keys[]          = {0, 1};
+  Measure measures[]          = {{AggregateFunction::sum, 2, "sum_qty"},
+                                 {AggregateFunction::sum, 3, "sum_base_price"},
+                                 {AggregateFunction::sum, 4, "sum_disc_price"},
+                                 {AggregateFunction::sum, 5, "sum_charge"},
+                                 {AggregateFunction::avg, 2, "avg_qty"},
+                                 {AggregateFunction::avg, 3, "avg_price"},
+                                 {AggregateFunction::avg, 6, "avg_disc"},
+                                 {AggregateFunction::count_star, 0, "count_order"}};
+  return rows.project(projected).value().aggregate(AggregatePhase::partial, keys, measures).value();
+}
+
+/// The final aggregates over the partial states: 2 keys, 4 sums, 3 averages of two columns
+/// each, and the count.
+sirius::PlanNode q1_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0, 1};
+  Measure measures[] = {{AggregateFunction::sum, 2, "sum_qty"},
+                        {AggregateFunction::sum, 3, "sum_base_price"},
+                        {AggregateFunction::sum, 4, "sum_disc_price"},
+                        {AggregateFunction::sum, 5, "sum_charge"},
+                        {AggregateFunction::avg, 6, "avg_qty"},
+                        {AggregateFunction::avg, 8, "avg_price"},
+                        {AggregateFunction::avg, 10, "avg_disc"},
+                        {AggregateFunction::count_star, 12, "count_order"}};
+  return states.aggregate(AggregatePhase::final, keys, measures).value();
+}
+
+sirius::PlanNode q1_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{0}, {1}};
+  return rows.sort(keys).value();
+}
+
+std::vector<std::vector<duckdb::Value>> q1_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(
+    *con.Query("SELECT l_returnflag, l_linestatus, sum(l_quantity), sum(l_extendedprice), "
+               "sum(l_extendedprice * (1 - l_discount)), "
+               "sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)), avg(l_quantity), "
+               "avg(l_extendedprice), avg(l_discount), count(*) FROM read_parquet('" +
+               tpch().lineitem() +
+               "') WHERE l_shipdate <= DATE '1998-09-02' GROUP BY l_returnflag, l_linestatus "
+               "ORDER BY l_returnflag, l_linestatus"));
+}
+
+/// @p actual equals @p expected row by row: strings and integers exactly, doubles closely.
+void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
+                const std::vector<std::vector<duckdb::Value>>& expected)
+{
+  REQUIRE(actual.size() == expected.size());
+  for (std::size_t row = 0; row < expected.size(); ++row) {
+    REQUIRE(actual[row].size() == expected[row].size());
+    for (std::size_t column = 0; column < expected[row].size(); ++column) {
+      INFO("row " << row << " column " << column);
+      if (expected[row][column].type().id() == duckdb::LogicalTypeId::DOUBLE) {
+        CHECK(actual[row][column].GetValue<double>() ==
+              Catch::Approx(expected[row][column].GetValue<double>()).epsilon(1e-9));
+      } else {
+        CHECK(actual[row][column].ToString() == expected[row][column].ToString());
+      }
+    }
+  }
+}
+
 }  // namespace
 
 TEST_CASE("TPC-H query 6 as a plan on one worker returns DuckDB's row", "[plan][tpch_plan]")
@@ -340,4 +442,52 @@ TEST_CASE("a lowered stage of TPC-H query 6 has the operators its plan names", "
     CHECK(lower_instance_plan(*merged.c_plan(), bindings).spec.inputs.contains(1));
   }
   con.Rollback();
+}
+
+TEST_CASE("TPC-H query 1 as a plan on one worker returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  auto const one   = WorkerSet::create("all", 1).value();
+  auto const whole = q1_sorted(q1_final(q1_partial({share_of(tpch().lineitem(), 0, 1)})));
+  std::vector<stage> stages;
+  stages.push_back(
+    {Plan::create_instance("S1", one.at(0), whole.output("result").value()).value(), 0, false});
+
+  auto const expected = q1_expected();
+  REQUIRE(expected.size() == 4);
+  check_rows(run_stages(stages, 1, {}, 11), expected);
+}
+
+TEST_CASE("TPC-H query 1 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // 4 scans with the partial aggregates, hashed on the keys to 4 final aggregates, gathered to
+  // one sort. A StarRocks frontend sorts in the final stage and merges the sorted streams at
+  // the root; the plan API has no ordered exchange yet, so the root sorts.
+  auto const scans  = WorkerSet::create("scan", 4).value();
+  auto const finals = WorkerSet::create("final", 4).value();
+  auto const root   = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial = q1_partial({share_of(tpch().lineitem(), worker, 4)});
+    states             = partial.schema();
+    auto const sink    = partial.exchange_sink(1, Exchange::hash({0, 1}, finals), "S2").value();
+    stages.push_back({Plan::create_instance("S1", scans.at(worker), sink).value(), worker, false});
+  }
+  REQUIRE(states->size() == 13);
+  std::optional<Schema> merged;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const final_rows = q1_final(PlanNode::exchange_source(1, *states, scans, "S1").value());
+    merged                = final_rows.schema();
+    auto const sink       = final_rows.exchange_sink(2, Exchange::gather(root), "S3").value();
+    stages.push_back({Plan::create_instance("S2", finals.at(worker), sink).value(), worker, true});
+  }
+  auto const sorted = q1_sorted(PlanNode::exchange_source(2, *merged, finals, "S2").value());
+  stages.push_back(
+    {Plan::create_instance("S3", root.at(0), sorted.output("result").value()).value(), 1, true});
+
+  check_rows(
+    run_stages(stages, 4, {{"scan", {0, 1, 2, 3}}, {"final", {0, 1, 2, 3}}, {"root", {1}}}, 12),
+    q1_expected());
 }

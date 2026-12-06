@@ -94,6 +94,11 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
 /// one per plan, so a split certified for one plan never validates against another.
 [[nodiscard]] uint64_t reserve_standalone_plan_generation();
 
+/// @p order_by, an ORDER_BY over its input, under the operators that make its batches one
+/// total order (key sampling, range partitioning and a merge), as the planner wraps a sort.
+[[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_total_sort(
+  duckdb::unique_ptr<op::sirius_physical_operator> order_by, const operator_params& op_params);
+
 struct scan_contract_provenance {
   std::optional<uint64_t> window_id;
   uint64_t finalize_generation = 0;

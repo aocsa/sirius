@@ -12,6 +12,7 @@
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
+#include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_projection.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
@@ -22,9 +23,12 @@
 #include "transparent/read_view_registry.hpp"
 
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/planner/bound_result_modifier.hpp>
+#include <duckdb/planner/expression/bound_reference_expression.hpp>
 
 #include <algorithm>
 #include <array>
+#include <numeric>
 #include <set>
 #include <utility>
 
@@ -118,7 +122,8 @@ const char* node_name(const sirius_plan_node& node)
                              "ExchangeSink",
                              "ExchangeSource",
                              "Output",
-                             "Project"};
+                             "Project",
+                             "Sort"};
   return names[node.value.index()];
 }
 
@@ -160,11 +165,14 @@ void check_aggregate(const ir::aggregate& aggregate)
         "lower_instance_plan: a final Aggregate whose keys are not its first input columns");
     }
   }
-  for (std::size_t i = 0; i < aggregate.measures.size(); ++i) {
-    if (aggregate.measures[i].column != aggregate.keys.size() + i) {
+  auto state = aggregate.keys.size();
+  for (const auto& measure : aggregate.measures) {
+    if (measure.column != state) {
       throw sirius::not_implemented_exception(
         "lower_instance_plan: a final Aggregate whose states do not follow its keys in order");
     }
+    // An average's state is two columns: its sum, then its count.
+    state += measure.function == SIRIUS_AGGREGATE_AVG ? 2 : 1;
   }
 }
 
@@ -185,6 +193,9 @@ void check_node(const sirius_plan_node& node,
   }
   if (auto project = std::get_if<ir::project>(&node.value)) {
     return check_node(*project->input, bindings, inputs);
+  }
+  if (auto sort = std::get_if<ir::sort>(&node.value)) {
+    return check_node(*sort->input, bindings, inputs);
   }
   throw sirius::not_implemented_exception(std::string("lower_instance_plan: ") + node_name(node) +
                                           " is not supported in a stage body");
@@ -274,20 +285,21 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
     groups.push_back(column(in, key));
   }
   duckdb::vector<std::unique_ptr<ast::node>> measures;
-  for (std::size_t i = 0; i < aggregate.measures.size(); ++i) {
-    const auto& measure = aggregate.measures[i];
+  // The output column of a measure: a partial average takes two, its sum and its count.
+  auto output = aggregate.keys.size();
+  for (const auto& measure : aggregate.measures) {
     std::vector<std::unique_ptr<ast::node>> arguments;
     auto function = sirius::aggregate_id::count_star;
-    if (measure.function == SIRIUS_AGGREGATE_SUM) {
-      function = sirius::aggregate_id::sum;
+    if (measure.function != SIRIUS_AGGREGATE_COUNT_STAR) {
+      function = measure.function == SIRIUS_AGGREGATE_SUM ? sirius::aggregate_id::sum
+                                                          : sirius::aggregate_id::avg;
       arguments.push_back(column(in, measure.column));
     }
-    measures.push_back(std::make_unique<ast::node>(
-      ast::aggregate{function,
-                     std::move(arguments),
-                     logical_type(node.schema->fields[aggregate.keys.size() + i].type),
-                     false,
-                     {}}));
+    measures.push_back(std::make_unique<ast::node>(ast::aggregate{
+      function, std::move(arguments), logical_type(node.schema->fields[output].type), false, {}}));
+    output +=
+      measure.function == SIRIUS_AGGREGATE_AVG && aggregate.phase == SIRIUS_AGGREGATE_PARTIAL ? 2
+                                                                                              : 1;
   }
   auto types = logical_types(*node.schema);
   if (aggregate.keys.empty()) {
@@ -351,6 +363,24 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
       logical_types(*node.schema), std::move(columns), 0);
     projected->children.push_back(node_operator(*project->input, build));
     return projected;
+  }
+  if (auto sort = std::get_if<ir::sort>(&node.value)) {
+    duckdb::vector<duckdb::BoundOrderByNode> orders;
+    for (const auto& key : sort->keys) {
+      orders.emplace_back(
+        key.descending ? duckdb::OrderType::DESCENDING : duckdb::OrderType::ASCENDING,
+        key.nulls_first ? duckdb::OrderByNullType::NULLS_FIRST
+                        : duckdb::OrderByNullType::NULLS_LAST,
+        duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+          sirius::to_duckdb(logical_type(node.schema->fields[key.column].type)), key.column));
+    }
+    duckdb::vector<std::size_t> every_column(node.schema->fields.size());
+    std::iota(every_column.begin(), every_column.end(), std::size_t{0});
+    auto order = duckdb::make_uniq<op::sirius_physical_order>(
+      logical_types(*node.schema), std::move(orders), std::move(every_column), 0);
+    order->children.push_back(node_operator(*sort->input, build));
+    return planner::make_total_sort(std::move(order),
+                                    build.sirius.get_config().get_operator_params());
   }
   const auto& aggregate = std::get<ir::aggregate>(node.value);
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);

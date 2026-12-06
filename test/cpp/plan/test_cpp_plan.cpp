@@ -309,3 +309,49 @@ TEST_CASE("C++ expressions and a project node state the leaf of TPC-H query 6", 
   Measure count[] = {{AggregateFunction::count_star, 0, "cnt"}};
   CHECK_FALSE(projected.aggregate(AggregatePhase::final, {}, count).has_value());
 }
+
+TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort keeps the schema",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"flag", DataType::string, true}, {"price", DataType::float64, true}};
+  ScanSplit splits[] = {{"lineitem.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::avg, 1, "avg_price"},
+                        {AggregateFunction::count_star, 0, "rows"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, measures).value();
+  REQUIRE(partial.schema().size() == 4);
+  CHECK(partial.schema().field(1).value().name == "avg_price");
+  CHECK(partial.schema().field(1).value().type == DataType::float64);
+  CHECK(partial.schema().field(2).value().name == "avg_price.count");
+  CHECK(partial.schema().field(2).value().type == DataType::int64);
+  CHECK(partial.schema().field(3).value().name == "rows");
+
+  // The final phase reads the sum at its column and the count after it, and gives one column.
+  Measure merged[] = {{AggregateFunction::avg, 1, "avg_price"},
+                      {AggregateFunction::count_star, 3, "rows"}};
+  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  REQUIRE(final_rows.schema().size() == 3);
+  CHECK(final_rows.schema().field(1).value().type == DataType::float64);
+  Measure no_count[] = {{AggregateFunction::avg, 3, "avg_price"}};
+  CHECK_FALSE(partial.aggregate(AggregatePhase::final, keys, no_count).has_value());
+  Measure of_string[] = {{AggregateFunction::avg, 0, "avg_flag"}};
+  CHECK_FALSE(scan.aggregate(AggregatePhase::partial, {}, of_string).has_value());
+
+  SortKey order[] = {{0}, {1, true, true}};
+  auto sorted     = final_rows.sort(order).value();
+  CHECK(sorted.kind() == PlanNodeKind::sort);
+  CHECK(sorted.schema().size() == 3);
+  CHECK(Plan::from_root(sorted).value().describe().value() ==
+        "Sort [flag asc, avg_price desc nulls first]\n"
+        "└─ Aggregate final keys=[flag] measures=[avg(avg_price), count(*)]\n"
+        "   └─ Aggregate partial keys=[flag] measures=[avg(price), count(*)]\n"
+        "      └─ Scan lineitem [flag, price]  shards=explicit_splits\n");
+  CHECK_FALSE(final_rows.sort({}).has_value());
+  SortKey twice[] = {{0}, {0, true}};
+  CHECK_FALSE(final_rows.sort(twice).has_value());
+  SortKey outside[] = {{3}};
+  CHECK_FALSE(final_rows.sort(outside).has_value());
+}

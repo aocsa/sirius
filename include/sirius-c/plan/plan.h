@@ -58,7 +58,8 @@ enum {
   SIRIUS_NODE_EXCHANGE_SINK      = 5,
   SIRIUS_NODE_EXCHANGE_SOURCE    = 6,
   SIRIUS_NODE_OUTPUT             = 7,
-  SIRIUS_NODE_PROJECT            = 8
+  SIRIUS_NODE_PROJECT            = 8,
+  SIRIUS_NODE_SORT               = 9
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -282,17 +283,20 @@ SIRIUS_EXPORT sirius_status sirius_plan_project(const sirius_plan_node* input,
                                                 sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Fixed-width aggregate function selector. */
 typedef uint32_t sirius_aggregate_function;
-enum { SIRIUS_AGGREGATE_COUNT_STAR = 1, SIRIUS_AGGREGATE_SUM = 2 };
+enum { SIRIUS_AGGREGATE_COUNT_STAR = 1, SIRIUS_AGGREGATE_SUM = 2, SIRIUS_AGGREGATE_AVG = 3 };
 /** Fixed-width selector of the half of a two-phase aggregation a node computes. */
 typedef uint32_t sirius_aggregate_phase;
 enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2 };
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  * name; factories copy it.
  *
- * In the partial phase, COUNT_STAR counts the rows of a group and ignores column, and SUM adds
- * the Int64 input column at column. In the final phase, column is the Int64 input column that
- * holds the measure's partial state, and the states of a group are merged. In both phases the
- * output column is Int64; COUNT_STAR is not nullable and SUM is.
+ * In the partial phase, COUNT_STAR counts the rows of a group and ignores column, SUM adds the
+ * Int64 or Float64 input column at column, and AVG reads a Float64 one. In the final phase,
+ * column is the input column that holds the measure's partial state, and the states of a group
+ * are merged. A COUNT_STAR is Int64 and not nullable; a SUM has its column's type and is
+ * nullable. An AVG is Float64 and nullable: its partial phase gives its sum under the measure's
+ * name and its Int64 count under `<name>.count`, and its final phase reads the sum at column
+ * and the count after it.
  */
 typedef struct sirius_measure {
   sirius_aggregate_function function;
@@ -302,8 +306,9 @@ typedef struct sirius_measure {
 } sirius_measure;
 /** Create one phase of a grouped aggregation. keys are distinct zero-based input column
  * positions. The output schema is the key columns in the given order, as the input declares
- * them, followed by one column per measure, so the output of a partial aggregate is the state
- * a final aggregate reads. A partial aggregate may run once per worker; a final aggregate
+ * them, followed by one column per measure (two for a partial SIRIUS_AGGREGATE_AVG: its sum,
+ * then its count as `<name>.count`), so the output of a partial aggregate is the state a final
+ * aggregate reads. A partial aggregate may run once per worker; a final aggregate
  * needs every state of a group in its input. At least one key or measure is required, and
  * output names must be unique. input and out_node must not be NULL; keys may be NULL when
  * key_count is zero, and measures when measure_count is zero.
@@ -391,6 +396,26 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
+ * its NULLs go. descending and nulls_first are exactly 0 or 1. */
+typedef struct sirius_sort_key {
+  size_t column;
+  uint32_t descending;
+  uint32_t nulls_first;
+} sirius_sort_key;
+/** Order the rows of the input by the keys, the first key most significant. The node keeps
+ * its input's schema. key_count is at least 1, and a column is a key at most once.
+ * @code{.c}
+ * sirius_sort_key keys[] = {{0, 0, 0}, {1, 0, 0}};
+ * sirius_plan_node *sorted = NULL;
+ * sirius_status status = sirius_plan_sort(merged, keys, 2, &sorted, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_sort(const sirius_plan_node* input,
+                                             const sirius_sort_key* keys,
+                                             size_t key_count,
+                                             sirius_plan_node** out_node,
+                                             sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** End a stage by returning its rows to the caller under a nonempty UTF-8 name. The node is a
  * terminal: it keeps its input's schema and cannot be the input of another node. input and
  * out_node must not be NULL.

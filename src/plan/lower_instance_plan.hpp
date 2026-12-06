@@ -52,6 +52,7 @@ struct lowered_instance {
 /// - A partial aggregate becomes a HASH_GROUP_BY, whose output is the states. A final aggregate
 ///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads. Without keys
 ///   the two are an UNGROUPED_AGGREGATE and a MERGE_AGGREGATE.
+/// - A sort becomes an ORDER_BY under the operators that make one total order of it.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of

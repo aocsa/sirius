@@ -40,7 +40,8 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   exchange_sink      = SIRIUS_NODE_EXCHANGE_SINK,
   exchange_source    = SIRIUS_NODE_EXCHANGE_SOURCE,
   output             = SIRIUS_NODE_OUTPUT,
-  project            = SIRIUS_NODE_PROJECT
+  project            = SIRIUS_NODE_PROJECT,
+  sort               = SIRIUS_NODE_SORT
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -48,7 +49,8 @@ enum class PlanNodeKind : sirius_plan_node_kind {
 /// @endcode
 enum class AggregateFunction : sirius_aggregate_function {
   count_star = SIRIUS_AGGREGATE_COUNT_STAR,
-  sum        = SIRIUS_AGGREGATE_SUM
+  sum        = SIRIUS_AGGREGATE_SUM,
+  avg        = SIRIUS_AGGREGATE_AVG  ///< Its partial state is two columns: a sum and a count.
 };
 /// The half of a two-phase aggregation that PlanNode::aggregate() computes: partial states per
 /// worker, or the final merge of every worker's states.
@@ -59,9 +61,12 @@ enum class AggregatePhase : sirius_aggregate_phase {
   partial = SIRIUS_AGGREGATE_PARTIAL,
   final   = SIRIUS_AGGREGATE_FINAL
 };
-/// One aggregate output column. In the partial phase, count_star ignores the column and sum
-/// adds the Int64 input column. In the final phase, the column is the Int64 input column that
-/// holds the measure's partial state. The output column is Int64 in both phases.
+/// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
+/// Int64 or Float64 input column, and avg reads a Float64 one. In the final phase, the column
+/// is the input column that holds the measure's partial state. A count is Int64 and a sum has
+/// its column's type. An avg is Float64: its partial phase gives two columns, the sum under
+/// the measure's name and an Int64 count under `<name>.count`, and its final phase reads the
+/// sum at `column` and the count after it.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
 /// @endcode
@@ -69,6 +74,15 @@ struct Measure {
   AggregateFunction function{AggregateFunction::count_star};  ///< What to compute.
   std::size_t column{};                                       ///< Zero-based input column.
   std::string name;                                           ///< Output column name.
+};
+/// One key of PlanNode::sort(): an input column, its direction, and where its NULLs go.
+/// @code{.cpp}
+/// sirius::SortKey key{0};
+/// @endcode
+struct SortKey {
+  std::size_t column{};     ///< Zero-based input column.
+  bool descending{false};   ///< Largest first.
+  bool nulls_first{false};  ///< NULLs before every value.
 };
 /// One split of a scan: the byte range [offset, offset + length) of a local Parquet file.
 /// A split owns the row groups that start inside its range.
@@ -669,6 +683,33 @@ class PlanNode {
                                                     &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
+  }
+
+  /// Order this node's rows by the keys, the first key most significant. The result keeps
+  /// this node's schema. No key, a key column out of range or a repeated key column returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::SortKey keys[] = {{0}, {1}};
+  /// auto sorted = merged->sort(keys);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> sort(std::span<const SortKey> keys) const noexcept
+  {
+    try {
+      std::vector<sirius_sort_key> descriptors;
+      descriptors.reserve(keys.size());
+      for (const auto& key : keys)
+        descriptors.push_back({key.column, key.descending, key.nulls_first});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status =
+        sirius_plan_sort(handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
 
   /// End a stage by returning this node's rows to the caller under a name. The result is a

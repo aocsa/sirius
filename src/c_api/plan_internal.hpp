@@ -89,6 +89,15 @@ struct project {
   owner<sirius_plan_node> input;
   std::vector<owner<sirius_expression>> columns;
 };
+struct sort_key {
+  size_t column;
+  bool descending;
+  bool nulls_first;
+};
+struct sort {
+  owner<sirius_plan_node> input;
+  std::vector<sort_key> keys;
+};
 struct measure {
   sirius_aggregate_function function;
   size_t column;
@@ -170,7 +179,8 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::exchange_sink,
                                   sirius::c_api::plan::exchange_source,
                                   sirius::c_api::plan::output,
-                                  sirius::c_api::plan::project>;
+                                  sirius::c_api::plan::project,
+                                  sirius::c_api::plan::sort>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

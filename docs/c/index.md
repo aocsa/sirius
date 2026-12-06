@@ -195,8 +195,8 @@ not print that location's bucket or key.
 Beyond the filtered file scan, a plan can hold String fields, a scan over a list of
 byte-range splits (sirius_plan_scan_parquet_splits()), Float64 and Date fields, typed literals,
 AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmetic()), a project
-node (sirius_plan_project()), one phase of an aggregation with or without keys
-(sirius_plan_aggregate()), and the edges of one stage of a distributed query: a
+node (sirius_plan_project()), a sort (sirius_plan_sort()), one phase of an aggregation with or
+without keys (sirius_plan_aggregate(): count, sum and avg), and the edges of one stage of a distributed query: a
 sirius_worker_set names the workers a stage runs on, sirius_plan_exchange_sink() and
 sirius_plan_exchange_source() are the two ends of an exchange, which share a number,
 sirius_plan_output() returns rows to the caller, and sirius_plan_create_instance() makes the
