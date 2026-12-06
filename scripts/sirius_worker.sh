@@ -4,9 +4,9 @@
 # GPU; to run one yourself (systemd, srun, tmux):
 #   pixi run scripts/sirius_worker.sh [--config <file>] [--cluster <name>] <gpu> <quack port> \
 #     <exchange port> [listen host=$(hostname -f)] [dir=/tmp/sirius_worker_<quack port>]
-# <gpu> "slurm" keeps the CUDA_VISIBLE_DEVICES the worker inherits. The config file (see
-# sirius_worker.conf.example) is sourced and may set every argument, as gpu, quack_port,
-# exchange_port, listen_host, dir; arguments given here win over it. It may also set:
+# <gpu> "slurm" keeps the CUDA_VISIBLE_DEVICES the worker inherits. The config file is sourced by
+# bash and may set every argument, as gpu, quack_port, exchange_port, listen_host, dir; arguments
+# given here win over it. sirius_node.sh writes one per GPU. It may also set:
 #   ucx_tls, ucx_net_devices  UCX_TLS, UCX_NET_DEVICES, unless exported
 #                      (defaults: scripts/launcher_env.sh)
 #   ucx_rails          SIRIUS_UCX_RAILS, unless exported: 1 puts UCX on the GPU rail NICs
@@ -20,7 +20,8 @@
 #   gateway_conf       the gateway's file (--cluster <name> means ~/.sirius/gateways/<name>/
 #                      gateway.conf): its address, token, TLS fingerprint, id and networks. The
 #                      script waits for it, and re-reads it to follow a restarted gateway
-#   gateway, gateway_token, gateway_fingerprint  or these, for a node without that file
+#   gateway, gateway_token, gateway_fingerprint  or these, for a node without that file (then
+#                      keep the config file mode 600: it holds the token)
 # Once the worker listens, the script writes the sirius_gateway_add_worker call that registers it to
 # <dir>/add_worker.sql. With a gateway, it runs that call itself after every start of the worker,
 # retrying until it succeeds, and again whenever gateway.conf names a new gateway_id; the gateway
@@ -90,7 +91,7 @@ fi
 host=${4:-${listen_host:-$(hostname -f)}}
 dir=${5:-${dir:-/tmp/sirius_worker_$port}}
 build="$here/../sirius-duckdb/build/release"
-duckdb="$build/duckdb"
+duckdb="$here/../gateway/build/release/duckdb"
 # Under Slurm the task's own binding is already in CUDA_VISIBLE_DEVICES.
 [ "$gpu" = slurm ] || export CUDA_VISIBLE_DEVICES=$gpu
 mkdir -p "$dir"

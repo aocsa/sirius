@@ -480,8 +480,7 @@ TEST_CASE("request_free_memory downgrades across multiple repos", "[downgrade_ex
   executor.stop();
 }
 
-TEST_CASE("request_free_memory spills the repository of the last consumer first",
-          "[downgrade_executor]")
+TEST_CASE("request_free_memory spills the repository needed last first", "[downgrade_executor]")
 {
   auto mem_mgr    = make_test_memory_manager();
   auto* gpu_space = get_gpu_space(*mem_mgr);
@@ -492,28 +491,29 @@ TEST_CASE("request_free_memory spills the repository of the last consumer first"
   sirius::data::data_repository_manager_registry repo_registry;
   auto& repo_mgr = *repo_registry.create_for_query(kTestQueryId);
 
-  auto repo_near  = std::make_unique<cucascade::shared_data_repository>();
-  auto batch_near = make_gpu_batch(*gpu_space);
-  repo_near->add_data_batch(batch_near);
-  auto repo_far  = std::make_unique<cucascade::shared_data_repository>();
-  auto batch_far = make_gpu_batch(*gpu_space);
-  repo_far->add_data_batch(batch_far);
-
-  // The key is the consumer's operator id.
-  repo_mgr.add_new_repository(1, "out", std::move(repo_near));
-  repo_mgr.add_new_repository(2, "out", std::move(repo_far));
-
-  size_t one_batch_size = get_batch_size(*batch_far);
+  auto needed_soon = make_gpu_batch(*gpu_space);
+  auto needed_late = make_gpu_batch(*gpu_space);
+  auto soon_repo   = std::make_unique<cucascade::shared_data_repository>();
+  auto late_repo   = std::make_unique<cucascade::shared_data_repository>();
+  soon_repo->add_data_batch(needed_soon);
+  late_repo->add_data_batch(needed_late);
+  auto const* late = late_repo.get();
+  // Without a rank, ascending operator id would spill operator 1's batch first.
+  repo_mgr.add_new_repository(1, "out", std::move(soon_repo));
+  repo_mgr.add_new_repository(2, "out", std::move(late_repo));
+  repo_registry.set_spill_order(
+    kTestQueryId,
+    std::make_shared<const sirius::data::data_repository_manager_registry::spill_order_fn>(
+      [late](std::vector<cucascade::shared_data_repository*>& repos) {
+        std::ranges::stable_partition(repos, [late](auto const* repo) { return repo == late; });
+      }));
 
   auto executor = make_test_executor(lifecycle, repo_registry, gpu_space, *mem_mgr);
   executor.start();
-
-  size_t freed = executor.request_free_memory_and_wait(one_batch_size);
-  REQUIRE(freed == one_batch_size);
-
-  REQUIRE(get_batch_tier(*batch_far) == cucascade::memory::Tier::HOST);
-  REQUIRE(get_batch_tier(*batch_near) == cucascade::memory::Tier::GPU);
-
+  size_t freed = executor.request_free_memory_and_wait(get_batch_size(*needed_late));
+  CHECK(freed == get_batch_size(*needed_late));
+  CHECK(get_batch_tier(*needed_late) == cucascade::memory::Tier::HOST);
+  CHECK(get_batch_tier(*needed_soon) == cucascade::memory::Tier::GPU);
   executor.stop();
 }
 

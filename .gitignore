@@ -63,9 +63,9 @@ nsys_profiles/
 *.local.md
 tools/log_analyzer/__pycache__/
 tools/log_analyzer/metrics/__pycache__/
-test/tpch_performance/__pycache__/
-test/tpch_performance/output/
-test/tpch_performance/log/
+test/performance/__pycache__/
+test/performance/output/
+test/performance/log/
 
 PR_digests/
 plans/
@@ -76,3 +76,6 @@ core.*
 
 # sirius-cluster: `init` writes the user's hosts and addresses here
 .claude/skills/sirius-cluster/clusters/
+
+# rattler-build output
+/output/

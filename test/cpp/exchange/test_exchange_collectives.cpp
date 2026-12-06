@@ -234,7 +234,7 @@ sirius::op::sample_all_gather_boundaries const& gathering(sirius_physical_sort_s
     *sample.cross_worker_boundaries());
 }
 
-/// As a rank's SORT_KEY_SAMPLE does: keeps the key rows of each sorted batch of @p input for
+/// As a worker's SORT_KEY_SAMPLE does: keeps the key rows of each sorted batch of @p input for
 /// @p sample.
 void hand_over(sirius_physical_sort_sample& sample,
                std::vector<std::shared_ptr<cucascade::data_batch>> const& input)

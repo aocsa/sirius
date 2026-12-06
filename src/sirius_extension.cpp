@@ -92,6 +92,7 @@ extern "C" int cudaProfilerStop();
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/connection_manager.hpp"
 #include "exec/stream_plan_bindings.hpp"
+#include "exec/thread_util.hpp"
 #include "helper/type_conversions.hpp"
 #include "io/s3/duckdb_secret_config.hpp"
 #include "io/s3/sirius_httpfs.hpp"  // sirius::io::s3::sirius_httpfs
@@ -106,6 +107,7 @@ extern "C" int cudaProfilerStop();
 #include "pin_table.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/duckdb.hpp"
+#include "sirius_config.hpp"
 #include "sirius_context.hpp"
 #include "sirius_interface.hpp"
 #include "sirius_registration.hpp"
@@ -151,7 +153,14 @@ bool test_options_enabled() noexcept
   return value != nullptr && std::string_view{value} == "1";
 }
 
-enum class option_visibility { user, internal };
+/// Whether this build registers the settings and functions of distributed execution. A released
+/// extension (SIRIUS_DISTRIBUTION_DEFAULTS) does not: distributed Sirius runs from a source build.
+bool distributed_options_enabled() noexcept
+{
+  return sirius::distributed_config::default_register_options;
+}
+
+enum class option_visibility { user, internal, distributed };
 
 template <typename... Args>
 void add_sirius_option(DBConfig& config,
@@ -161,6 +170,7 @@ void add_sirius_option(DBConfig& config,
                        Args&&... args)
 {
   if (visibility == option_visibility::internal && !test_options_enabled()) { return; }
+  if (visibility == option_visibility::distributed && !distributed_options_enabled()) { return; }
   if (visibility == option_visibility::internal) { description = "TEST ONLY: " + description; }
   config.AddExtensionOption(Identifier(name), description, std::forward<Args>(args)...);
 }
@@ -2643,7 +2653,9 @@ void SiriusRegistration::RegisterGPUFunctions(DatabaseInstance& instance)
   catalog.CreateTableFunction(transaction, set_session_label_info);
 
   // Lets a distributed gateway restart this worker to join a new set of peers.
-  sirius::exchange::register_worker_control_functions(instance);
+  if (distributed_options_enabled()) {
+    sirius::exchange::register_worker_control_functions(instance);
+  }
 
   // Profiler control functions for nsys --capture-range=cudaProfilerApi
   TableFunction profiler_start(
@@ -2760,7 +2772,7 @@ static void ApplyExpressionEvaluatorStrategy(ClientContext& context,
   if (!sirius::string_to_strategy(value, parsed)) {
     throw InvalidInputException(
       "Invalid expression_evaluator_strategy '%s'. Valid values: materialize, ast_interpret, "
-      "ast_jit",
+      "ast_jit, nvrtc_jit",
       value);
   }
   if (scope == SetScope::GLOBAL)
@@ -2793,6 +2805,16 @@ static void SetEnableRegexJitImpl(ClientContext& context, SetScope scope, Value&
     throw InvalidInputException("enable_regex_jit_impl is a session setting");
   duckdb::session_operator_params(context).enable_regex_jit = BooleanValue::Get(parameter);
   SIRIUS_LOG_DEBUG("Updated session enable_regex_jit_impl to {}", BooleanValue::Get(parameter));
+}
+
+static void SetNvrtcJitFuseMultiplyAdd(ClientContext& context, SetScope scope, Value& parameter)
+{
+  if (scope == SetScope::GLOBAL)
+    throw InvalidInputException("nvrtc_jit_fuse_multiply_add is a session setting");
+  duckdb::session_operator_params(context).nvrtc_jit_fuse_multiply_add =
+    BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated session nvrtc_jit_fuse_multiply_add to {}",
+                   BooleanValue::Get(parameter));
 }
 
 static void SetEnableLikeSwarFastpath(ClientContext& /*context*/,
@@ -3263,6 +3285,14 @@ static void SetEnableDelimAggregateReuse(ClientContext& context, SetScope scope,
                    params->enable_delim_aggregate_reuse);
 }
 
+static void SetEnableEqualJoinSharing(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                      = get_operator_params(context, scope);
+  params->enable_equal_join_sharing = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_EQUAL_JOIN_SHARING to {}",
+                   params->enable_equal_join_sharing);
+}
+
 static void SetEnableExistsMinmaxRewrite(ClientContext& context, SetScope scope, Value& parameter)
 {
   auto* params                         = get_operator_params(context, scope);
@@ -3677,8 +3707,8 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     });
   config.AddExtensionOption(
     "expression_evaluator_strategy",
-    "Strategy for the expression_evaluator: 'materialize', 'ast_interpret', or "
-    "'ast_jit'",
+    "Strategy for the expression_evaluator: 'materialize', 'ast_interpret', 'ast_jit', or "
+    "'nvrtc_jit'",
     LogicalType::VARCHAR,
     Value(std::string(sirius::strategy_to_string(operator_defaults.expression_strategy))),
     SetExpressionEvaluatorStrategy);
@@ -3991,6 +4021,13 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     SetEnableDelimAggregateReuse);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_equal_join_sharing",
+                    "compute two equal joins under one operator once, as a materialized CTE",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_equal_join_sharing),
+                    SetEnableEqualJoinSharing);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "enable_exists_minmax_rewrite",
                     "runtime override for the correlated EXISTS MIN/MAX rewrite",
                     LogicalType::BOOLEAN,
@@ -4107,6 +4144,19 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                     Value::BOOLEAN(operator_defaults.enable_regex_jit),
                     SetEnableRegexJitImpl);
 
+  add_sirius_option(
+    config,
+    option_visibility::user,
+    "nvrtc_jit_fuse_multiply_add",
+    "Whether nvrtc_jit kernels may fuse a floating-point multiplication with an addition or "
+    "subtraction of its product. Multiply-add chains run faster. The product is no longer rounded "
+    "before the addition, so the sum can differ from DuckDB and from the other expression "
+    "evaluator strategies, and where its terms cancel so can its sign, whether it is zero, and "
+    "every comparison, cast or key computed from it",
+    LogicalType::BOOLEAN,
+    Value::BOOLEAN(operator_defaults.nvrtc_jit_fuse_multiply_add),
+    SetNvrtcJitFuseMultiplyAdd);
+
   // Add in config option for the multi-literal LIKE SWAR fast path
   config.AddExtensionOption(
     "like_swar_fastpath",
@@ -4162,19 +4212,24 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
                             Value::INTEGER(Config::LOG_FLUSH_SECONDS),
                             SetLogFlushSeconds);
 
-  config.AddExtensionOption("sirius_exchange_peers",
-                            "Distributed execution: host:port of every worker's exchange listener, "
-                            "comma-separated in worker order; empty runs in one process",
-                            LogicalType::VARCHAR,
-                            Value(""),
-                            SetExchangePeers);
-  config.AddExtensionOption(
-    "sirius_exchange_worker",
-    "Distributed execution: this process's position in sirius_exchange_peers",
-    LogicalType::UBIGINT,
-    Value::UBIGINT(0),
-    SetExchangeWorker);
-  config.AddExtensionOption(
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_exchange_peers",
+                    "Distributed execution: host:port of every worker's exchange listener, "
+                    "comma-separated in worker order; empty runs in one process",
+                    LogicalType::VARCHAR,
+                    Value(""),
+                    SetExchangePeers);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_exchange_worker",
+                    "Distributed execution: this process's position in sirius_exchange_peers",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0),
+                    SetExchangeWorker);
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_host_staging",
     "Distributed execution: how the exchange's writes reach a peer; auto and never take the "
     "NVLink fabric first where it reaches (sirius_exchange_mnnvl). auto: over TCP lanes to "
@@ -4186,7 +4241,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeHostStaging);
-  config.AddExtensionOption(
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_mnnvl",
     "Distributed execution: auto, require or off put the exchange's rings in fabric memory, so "
     "that GPUs on other nodes of the NVLink domain write them over NVLink. auto falls back to "
@@ -4195,7 +4252,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::VARCHAR,
     Value("auto"),
     SetExchangeMnnvl);
-  config.AddExtensionOption(
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_frame_bytes",
     "Distributed execution: the exchange's frame size in bytes; one write covers up to half of "
     "the smaller of a peer's receive frames and the send frames (one frame over TCP lanes). Same "
@@ -4203,14 +4262,18 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(8ull << 20),
     SetExchangeFrameBytes);
-  config.AddExtensionOption(
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_send_frames",
     "Distributed execution: send frames, shared by all peers; they bound the bytes in flight. "
     "Same on every worker; set before sirius_exchange_worker",
     LogicalType::UBIGINT,
     Value::UBIGINT(16),
     SetExchangeSendFrames);
-  config.AddExtensionOption(
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_tcp_lanes",
     "Distributed execution: TCP lanes (connections, each with its own thread) per worker to "
     "workers "
@@ -4218,7 +4281,9 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(0),
     SetExchangeTcpLanes);
-  config.AddExtensionOption(
+  add_sirius_option(
+    config,
+    option_visibility::distributed,
     "sirius_exchange_recv_frames_per_peer",
     "Distributed execution: receive frames (credits) each peer may fill; GPU memory grows with "
     "it times the peers, and a TCP lane carries one. Same on every worker; set before "
@@ -4226,12 +4291,14 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     LogicalType::UBIGINT,
     Value::UBIGINT(8),
     SetExchangeRecvFramesPerPeer);
-  config.AddExtensionOption("sirius_distributed_query_id",
-                            "Distributed execution: number of the next distributed query, set by "
-                            "a gateway; must increase. 0 numbers queries per process",
-                            LogicalType::UBIGINT,
-                            Value::UBIGINT(0),
-                            SetDistributedQueryId);
+  add_sirius_option(config,
+                    option_visibility::distributed,
+                    "sirius_distributed_query_id",
+                    "Distributed execution: number of the next distributed query, set by "
+                    "a gateway; must increase. 0 numbers queries per process",
+                    LogicalType::UBIGINT,
+                    Value::UBIGINT(0),
+                    SetDistributedQueryId);
 
   config.AddExtensionOption("hash_partition_bytes",
                             "Target size in bytes per hash partition",
@@ -4242,7 +4309,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   config.AddExtensionOption("sort_sample_bytes",
                             "Bytes of sorted input to see before choosing sort range boundaries "
                             "(0 = all input; one scan batch for a sort whose rows are exchanged "
-                            "between ranks)",
+                            "between workers)",
                             LogicalType::UBIGINT,
                             Value::UBIGINT(operator_defaults.sort_sample_bytes),
                             SetSortSampleBytes);
@@ -4533,6 +4600,11 @@ static void LoadInternal(ExtensionLoader& loader)
 
   auto& db     = loader.GetDatabaseInstance();
   auto& config = DBConfig::GetConfig(db);
+
+  // DuckDB may run LOAD on a worker it pinned to one core. The configuration plans CPU
+  // placement from the calling thread's mask and every Sirius thread inherits it, so read the
+  // configuration and start the runtime with the process's affinity instead.
+  sirius::exec::scoped_process_affinity const process_affinity;
 
   // SIRIUS_DISABLE means: no Sirius runtime initialization and no mask
   // publication (the extension binary itself may still be loaded).

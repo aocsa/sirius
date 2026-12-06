@@ -137,6 +137,10 @@ constexpr bool DEFAULT_ENABLE_DENSE_COUNT_JOIN = true;
 
 constexpr bool DEFAULT_ENABLE_DELIM_AGGREGATE_REUSE = true;
 
+/// Compute two equal inner-join regions under one operator once, as a materialized CTE read in
+/// both places (TPC-H q11).
+constexpr bool DEFAULT_ENABLE_EQUAL_JOIN_SHARING = true;
+
 /// Merge sibling correlated `[NOT] EXISTS` with one `=` and one `<>` correlation over the same
 /// table into one scan and a per-key MIN/MAX aggregate.
 constexpr bool DEFAULT_ENABLE_EXISTS_MINMAX_REWRITE = true;
@@ -201,10 +205,13 @@ struct operator_params {
   bool like_swar_fastpath                           = false;
   expression_evaluator_strategy expression_strategy = expression_query_policy{}.strategy;
   bool enable_regex_jit                             = expression_query_policy{}.regex_jit;
+  bool nvrtc_jit_fuse_multiply_add = expression_query_policy{}.nvrtc_jit_fuse_multiply_add;
 
   [[nodiscard]] expression_query_policy expression_policy() const noexcept
   {
-    return {expression_strategy, enable_regex_jit};
+    return {.strategy                    = expression_strategy,
+            .regex_jit                   = enable_regex_jit,
+            .nvrtc_jit_fuse_multiply_add = nvrtc_jit_fuse_multiply_add};
   }
 
   /// Target batch size (bytes) for DuckDB scan tasks.
@@ -307,9 +314,9 @@ struct operator_params {
   /// More than one worker: plans are split across processes and exchange rows.
   [[nodiscard]] bool distributed() const noexcept { return exchange_peers.size() > 1; }
 
-  /// sort_sample_bytes as a sort whose rows are exchanged between ranks takes it. Ranks weight
+  /// sort_sample_bytes as a sort whose rows are exchanged between workers takes it. Workers weight
   /// their samples by this budget, so such a sort left at 0 takes one scan batch. A sort that
-  /// stays on one rank takes sort_sample_bytes as it is.
+  /// stays on one worker takes sort_sample_bytes as it is.
   [[nodiscard]] uint64_t distributed_sort_sample_bytes() const noexcept
   {
     return sort_sample_bytes == 0 ? scan_task_batch_size : sort_sample_bytes;
@@ -416,6 +423,10 @@ struct operator_params {
   /// the probe instead of folding each probe partition whole.
   bool stream_right_joins = true;
 
+  /// Compute two inner-join regions that hold the same rows under one operator once, as a
+  /// materialized CTE read in both places. See `share_equal_joins`.
+  bool enable_equal_join_sharing = config::DEFAULT_ENABLE_EQUAL_JOIN_SHARING;
+
   /// Rewrite sibling correlated `[NOT] EXISTS (... t.k = outer.k AND t.x <> outer.x)` over the
   /// same table into one scan and `MIN(t.x), MAX(t.x) GROUP BY k`. See
   /// `rewrite_correlated_inequality_exists`.
@@ -471,6 +482,12 @@ struct operator_params {
   /// apart: -1 no limit, 0 cached only. Explicit analysis and pin warming are exempt.
   std::int64_t parquet_footer_statistics_max_remote_reads = 1024;
   std::int64_t parquet_footer_statistics_max_local_reads  = 16384;
+};
+
+/// Distributed execution: whether this build registers its settings and functions.
+struct distributed_config {
+  /// Off in released extensions (SIRIUS_DISTRIBUTION_DEFAULTS), on otherwise.
+  static bool const default_register_options;
 };
 
 struct telemetry_config {
@@ -724,17 +741,11 @@ struct sirius_config {
   friend class parsed_sirius_config;
 
   /// Apply the knobs derived from the rest of the configuration: the readahead
-  /// scan budgets, the @c pipeline_width stamp, the multi-GPU backend
-  /// override and the uring prefetch reactors, in that order. Called by
+  /// scan budgets, the @c pipeline_width stamp and the uring prefetch
+  /// reactors, in that order. Called by
   /// parsed_sirius_config::resolve after memory capacities and operator
   /// defaults are resolved.
   void finalize_derived_config();
-
-  /// When @c _memory_space_configs contains more than one GPU memory space,
-  /// force @c _scan_manager_config.backend to @c io_backend::native (the
-  /// native backend is required for multi-GPU IO routing). Emits a WARNING when
-  /// the override takes effect. Called from @ref finalize_derived_config.
-  void enforce_native_backend_for_multi_gpu();
 
   /// Re-default @c _scan_manager_config.rest.n_max_concurrent_scans to a
   /// multiple of the configured pipeline pool size. Object-store reads are
