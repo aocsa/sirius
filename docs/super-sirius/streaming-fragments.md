@@ -274,7 +274,7 @@ An instance plan of the public plan API (`sirius_plan_create_instance()`,
 | Plan node | Lowered to |
 |---|---|
 | Exchange source | An input with `exchange`: stream id and exchange id are the node's id, the sender count is its sender set's size |
-| Exchange sink | `exchange_output`: a hash on its keys to the ranks of its target set, or a gather to the rank of its one target |
+| Exchange sink | `exchange_output`: a hash on its keys to the ranks of its target set, a broadcast to all of them, or a gather to the rank of its one target |
 | Output | A result fragment |
 | Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges |
 | Partial aggregate | `HASH_GROUP_BY`, whose output is the states |
@@ -372,6 +372,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange |
 | `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | The three stages of query 1 on one worker as one fragment (`lower_worker_plans()`), and TPC-H queries 6, 1 and 12 stated with the plan API: one stage on one worker, and stages on 4 workers (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and a lowered leaf of query 6 is `UNGROUPED_AGGREGATE` over `PROJECTION`, `FILTER` and `GPU_SCAN` |
 | `test/cpp/starrocks/test_weather_stages.cpp` | `[starrocks][weather_stages]` | The 7 fragment instances a StarRocks frontend sent for a `GROUP BY` on 4 compute nodes, translated to instance plans, lowered and run on 4 workers of one process: the result equals DuckDB's. Skipped where the recorded query's files are absent |
+| `test/cpp/starrocks/test_recorded_stages.cpp` | `[.][recorded_stages_nixl]` | Run by hand: one worker per process and GPU over NIXL runs the stages of a recorded StarRocks query, read from stage files that `test/cpp/starrocks/stages_from_fragments.py` writes from the frontend's fragments. Each process lowers its stages to one fragment; the process with the output writes `result.tsv` |
 | the same file | `[weather_stages_nixl]` (hidden) | The same fragments, one worker per process and GPU over NIXL, each process running its own worker's instances as one fragment in one execution window: `TEST='[weather_stages_nixl]' pixi run scripts/distributed_test_nixl.sh 4` |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
