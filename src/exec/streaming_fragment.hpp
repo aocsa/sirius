@@ -90,8 +90,17 @@ struct bound_plan {
 /// stream_bind_catalog, so the plan can bind `sirius_stream_source(<id>)`.
 using logical_plan_source = std::function<bound_plan(duckdb::ClientContext&)>;
 
+/// The fragment's body as physical operators, built by the caller: no logical plan and no plan
+/// generator, so the body runs as the caller stated it. Called once by build(), after the input
+/// streams are declared in the connection's stream_bind_catalog, so the caller can make the leaf
+/// of an exchange input with exchange::make_fragment_source().
+using operator_source =
+  std::function<duckdb::unique_ptr<op::sirius_physical_operator>(duckdb::ClientContext&)>;
+
 struct fragment_spec {
+  /// Exactly one of `plan_source` and `operators` is set.
   logical_plan_source plan_source;
+  operator_source operators;
   std::map<stream_id_t, stream_input_spec> inputs;
   /// Positional: outputs[i] addresses partition i. Empty = RESULT_COLLECTOR terminal.
   std::vector<stream_id_t> outputs;
@@ -116,7 +125,8 @@ struct fragment_spec {
 class streaming_fragment {
  public:
   /// Validates the spec and creates one repository per output stream.
-  /// @throws sirius::invalid_input_exception when plan_source is unset, N>1 outputs have no
+  /// @throws sirius::invalid_input_exception unless exactly one of plan_source and operators
+  ///         is set, when N>1 outputs have no
   ///         partitioning, partitioning is set on fewer than two outputs, on a duplicate
   ///         output id, or on exchange edges that exchange::validate_fragment_edges() refuses.
   ///         Empty outputs (a result fragment) are allowed.
