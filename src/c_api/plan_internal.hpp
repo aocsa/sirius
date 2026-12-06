@@ -181,7 +181,8 @@ struct sirius_expression {
                                   sirius::c_api::plan::arithmetic,
                                   sirius::c_api::plan::choice,
                                   sirius::c_api::plan::like,
-                                  sirius::c_api::plan::is_not_null>;
+                                  sirius::c_api::plan::is_not_null,
+                                  int32_t>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;

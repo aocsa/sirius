@@ -159,6 +159,14 @@ SIRIUS_EXPORT sirius_status sirius_expression_column(const sirius_plan_node* inp
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_int64(
   int64_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Int32 literal with no input scope. out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *zero = NULL;
+ * sirius_status status = sirius_expression_literal_int32(0, &zero, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_int32(
+  int32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Create a non-null Boolean literal with no input scope. value is exactly 0 or 1;
  * out_expression must not be NULL.
  * @code{.c}
@@ -241,7 +249,7 @@ SIRIUS_EXPORT sirius_status sirius_expression_arithmetic(const sirius_expression
   SIRIUS_C_NOEXCEPT;
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
- * Int64, Float64, Date and String support all comparisons, strings by byte order; Boolean
+ * Int64, Int32, Float64, Date and String support all comparisons, strings by byte order; Boolean
  * supports equality and inequality. The result is
  * Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  * left, right, and out_expression must not be NULL.
@@ -331,9 +339,11 @@ SIRIUS_EXPORT sirius_status sirius_plan_project(const sirius_plan_node* input,
 /** Fixed-width aggregate function selector. */
 typedef uint32_t sirius_aggregate_function;
 enum { SIRIUS_AGGREGATE_COUNT_STAR = 1, SIRIUS_AGGREGATE_SUM = 2, SIRIUS_AGGREGATE_AVG = 3 };
-/** Fixed-width selector of the half of a two-phase aggregation a node computes. */
+/** Fixed-width selector of the half of a two-phase aggregation a node computes, or of the
+ * whole of it: SIRIUS_AGGREGATE_SINGLE computes final values from raw rows in one stage. A host
+ * states it only where all rows of a group are on one worker. */
 typedef uint32_t sirius_aggregate_phase;
-enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2 };
+enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2, SIRIUS_AGGREGATE_SINGLE = 3 };
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  * name; factories copy it.
  *
@@ -343,7 +353,8 @@ enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2 };
  * are merged. A COUNT_STAR is Int64 and not nullable; a SUM has its column's type and is
  * nullable. An AVG is Float64 and nullable: its partial phase gives its sum under the measure's
  * name and its Int64 count under `<name>.count`, and its final phase reads the sum at column
- * and the count after it.
+ * and the count after it. In the single phase a measure reads its input as in the partial phase
+ * and gives its final value: an AVG is one column.
  */
 typedef struct sirius_measure {
   sirius_aggregate_function function;
@@ -356,7 +367,8 @@ typedef struct sirius_measure {
  * them, followed by one column per measure (two for a partial SIRIUS_AGGREGATE_AVG: its sum,
  * then its count as `<name>.count`), so the output of a partial aggregate is the state a final
  * aggregate reads. A partial aggregate may run once per worker; a final aggregate
- * needs every state of a group in its input. At least one key or measure is required, and
+ * needs every state of a group in its input, and a single aggregate every row of it. At least
+ * one key or measure is required, and
  * output names must be unique. input and out_node must not be NULL; keys may be NULL when
  * key_count is zero, and measures when measure_count is zero.
  * @code{.c}

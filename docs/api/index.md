@@ -89,6 +89,9 @@ ExchangeSink x4 gather -> S3 [frag0#0]
    └─ ExchangeSource x2 <- S1 senders=[frag2#0..3]
 ```
 
+A stage that has every row of each group, as one whose input is hashed on the keys has, can
+state the aggregation in one phase from the raw rows: `AggregatePhase::single`.
+
 Construction checks each plan on its own. Where the workers of a set run, and that the two
 ends of an exchange agree, belong to preparation, which has no public call yet.
 

@@ -52,6 +52,7 @@ sirius::logical_type logical_type(sirius_data_type type)
     case SIRIUS_TYPE_INT64: return sirius::logical_type::make(sirius::type_id::BIGINT);
     case SIRIUS_TYPE_FLOAT64: return sirius::logical_type::make(sirius::type_id::DOUBLE);
     case SIRIUS_TYPE_DATE: return sirius::logical_type::make(sirius::type_id::DATE);
+    case SIRIUS_TYPE_INT32: return sirius::logical_type::make(sirius::type_id::INTEGER);
     default: return sirius::logical_type::make(sirius::type_id::VARCHAR);
   }
 }
@@ -127,6 +128,8 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
   }
   sirius::value literal;
   if (auto value = std::get_if<int64_t>(&expression.value)) {
+    literal = *value;
+  } else if (auto value = std::get_if<int32_t>(&expression.value)) {
     literal = *value;
   } else if (auto value = std::get_if<bool>(&expression.value)) {
     literal = *value;
@@ -318,7 +321,8 @@ operator_ptr scan_operator(const sirius_plan_node& node,
 }
 
 /// A partial aggregate is the local half alone, whose output is the states. A final one is the
-/// merge half over its PARTITION, as the planner puts above a local half on the same worker.
+/// merge half over its PARTITION, as the planner puts above a local half on the same worker. A
+/// single one is both halves, as the planner wraps a GROUP BY.
 operator_ptr aggregate_operator(const sirius_plan_node& node,
                                 const ir::aggregate& aggregate,
                                 operator_ptr input,
@@ -346,28 +350,55 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
       measure.function == SIRIUS_AGGREGATE_AVG && aggregate.phase == SIRIUS_AGGREGATE_PARTIAL ? 2
                                                                                               : 1;
   }
-  auto types = logical_types(*node.schema);
+  auto types         = logical_types(*node.schema);
+  const auto& params = build.sirius.get_config().get_operator_params();
   if (aggregate.keys.empty()) {
     // Without keys the two halves are UNGROUPED_AGGREGATE and MERGE_AGGREGATE, with no
     // PARTITION between them.
     constexpr auto nulls = duckdb::TupleDataValidityType::CAN_HAVE_NULL_VALUES;
-    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+    if (aggregate.phase != SIRIUS_AGGREGATE_FINAL) {
       auto local = duckdb::make_uniq<op::sirius_physical_ungrouped_aggregate>(
         std::move(types), std::move(measures), 0, nulls);
-      local->types = local->get_local_output_types();
       local->children.push_back(std::move(input));
-      return local;
+      if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+        local->types = local->get_local_output_types();
+        return local;
+      }
+      // The merge copies the final schema of the local half, so it is built before that half
+      // takes the schema of its states.
+      auto merge   = duckdb::make_uniq<op::sirius_physical_ungrouped_aggregate_merge>(local.get());
+      local->types = local->get_local_output_types();
+      merge->children.push_back(std::move(local));
+      return merge;
     }
     auto merge = duckdb::make_uniq<op::sirius_physical_ungrouped_aggregate_merge>(
       std::move(types), std::move(measures), 0, nulls);
     merge->children.push_back(std::move(input));
     return merge;
   }
-  if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+  if (aggregate.phase != SIRIUS_AGGREGATE_FINAL) {
     auto local = duckdb::make_uniq<op::sirius_physical_grouped_aggregate>(
       std::move(types), std::move(measures), std::move(groups), 0);
     local->children.push_back(std::move(input));
-    return local;
+    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) { return local; }
+    // The merge copies the final schema of the local half. A wide integer sum's states are
+    // INT64 or DECIMAL128, batch by batch, until the merge reconciles them.
+    auto merge = duckdb::make_uniq<op::sirius_physical_grouped_aggregate_merge>(
+      local.get(), params.hash_partition_bytes);
+    auto alternate_types = local->wide_integer_sum_partial_types();
+    local->set_alternate_physical_types(alternate_types);
+    auto partition = duckdb::make_uniq<op::sirius_physical_partition>(
+      local->types,
+      0,
+      op::partition_spec{local->get_output_grouping_indices(), {}, true},
+      op::MemoryBarrierType::FULL,
+      &build.sirius,
+      params.enable_runtime_size_estimation);
+    partition->set_alternate_physical_types(std::move(alternate_types));
+    partition->children.push_back(std::move(local));
+    op::bind_partition_input(*merge, *partition);
+    merge->children.push_back(std::move(partition));
+    return merge;
   }
   auto partition = duckdb::make_uniq<op::sirius_physical_partition>(
     input->types,
@@ -375,7 +406,7 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
     op::partition_spec{std::vector<int>(aggregate.keys.begin(), aggregate.keys.end()), {}, true},
     op::MemoryBarrierType::FULL,
     &build.sirius,
-    build.sirius.get_config().get_operator_params().enable_runtime_size_estimation);
+    params.enable_runtime_size_estimation);
   partition->children.push_back(std::move(input));
   auto merge = duckdb::make_uniq<op::sirius_physical_grouped_aggregate_merge>(
     std::move(types), std::move(measures), std::move(groups), 0);

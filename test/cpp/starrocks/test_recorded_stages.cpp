@@ -121,6 +121,7 @@ struct document {
 sirius::DataType type_of(const std::string& name)
 {
   if (name == "int64") { return sirius::DataType::int64; }
+  if (name == "int32") { return sirius::DataType::int32; }
   if (name == "float64") { return sirius::DataType::float64; }
   if (name == "date") { return sirius::DataType::date; }
   if (name == "string") { return sirius::DataType::string; }
@@ -149,6 +150,9 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
     auto const type = text(e, "type");
     auto* value     = member(e, "value");
     if (type == "int64") { return ok(Expression::literal_int64(yyjson_get_sint(value))); }
+    if (type == "int32") {
+      return ok(Expression::literal_int32(static_cast<std::int32_t>(yyjson_get_sint(value))));
+    }
     if (type == "float64") { return ok(Expression::literal_float64(yyjson_get_num(value))); }
     if (type == "date") {
       return ok(Expression::literal_date(static_cast<std::int32_t>(yyjson_get_sint(value))));
@@ -235,9 +239,11 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
                         : (fail("unknown aggregate '" + fn + "'"), AggregateFunction::sum);
       measures.push_back({function, number(measure, "column"), text(measure, "name")});
     }
-    auto const phase =
-      text(n, "phase") == "partial" ? AggregatePhase::partial : AggregatePhase::final;
-    auto const keys = positions(n, "keys");
+    static const std::map<std::string, AggregatePhase> phases{{"partial", AggregatePhase::partial},
+                                                              {"final", AggregatePhase::final},
+                                                              {"single", AggregatePhase::single}};
+    auto const phase = phases.at(text(n, "phase"));
+    auto const keys  = positions(n, "keys");
     return ok(input.aggregate(phase, keys, measures));
   }
   if (op == "sort" || op == "top_n") {

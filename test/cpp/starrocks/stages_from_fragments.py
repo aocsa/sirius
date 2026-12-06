@@ -21,6 +21,10 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 A SELECT_NODE is a filter over its child.
+An AGGREGATION_NODE that finalizes functions that do not merge computes final values from raw
+rows: its "phase" is "single".
+An INT column is an int32. An integer literal is an int64, or an int32 where it is compared
+with an int32.
 """
 
 import copy
@@ -146,13 +150,14 @@ def tree_of(nodes, where):
 
 T_OF = {
     "BIGINT": "int64",
+    "INT": "int32",
     "DOUBLE": "float64",
     "DATE": "date",
     "VARCHAR": "string",
     "CHAR": "string",
     "BOOLEAN": "bool",
 }
-NARROW_INTS = ("TINYINT", "SMALLINT", "INT")  # accepted for literals only
+NARROW_INTS = ("TINYINT", "SMALLINT", "INT")  # TINYINT and SMALLINT: literals only
 
 
 def primitive(type_desc, where):
@@ -172,11 +177,11 @@ def column_type(type_desc, where):
     return T_OF[name]
 
 
-def loose_type(type_desc, where):
-    """The T an expression of this StarRocks type has here; a narrow integer counts as int64
-    because the only narrow integers translated are literals."""
+def loose_types(type_desc, where):
+    """The Ts an expression of this StarRocks type may have here. A narrow integer counts as
+    int64 because integer literals are int64; an INT is also a column's int32."""
     name = primitive(type_desc, where)
-    return "int64" if name in NARROW_INTS else T_OF.get(name)
+    return ("int64", T_OF.get(name)) if name in NARROW_INTS else (T_OF.get(name),)
 
 
 # ---- expressions ---------------------------------------------------------------------------
@@ -274,6 +279,16 @@ def literal(node, kind, where):
     die(f"{where}: a {kind} of type {sr_type} is not supported")
 
 
+def int32_literal(expr, t, other, where):
+    """(EXPR, T) of one side of a comparison whose other side is a T `other`: an integer
+    literal compared with an int32 is an int32 literal."""
+    if other != "int32" or t != "int64" or expr["e"] != "lit":
+        return expr, t
+    if not -(2**31) <= expr["value"] < 2**31:
+        die(f"{where}: literal {expr['value']} compared with an int32 is not one")
+    return {"e": "lit", "type": "int32", "value": expr["value"]}, "int32"
+
+
 def translate_expr(tree, cols, where):
     """(EXPR, T, nullable) of a Thrift expression tree over the input columns `cols`."""
     node, kids = tree
@@ -286,8 +301,7 @@ def translate_expr(tree, cols, where):
         return [translate_expr(kid, cols, where) for kid in kids]
 
     def checked(expr, t, nullable):
-        declared = loose_type(node["type_"], where)
-        if declared != t:
+        if t not in loose_types(node["type_"], where):
             die(
                 f"{where}: StarRocks types this {primitive(node['type_'], where)} "
                 f"but it translates to {t}"
@@ -317,6 +331,9 @@ def translate_expr(tree, cols, where):
         if opcode not in COMPARE:
             die(f"{where}: comparison {opcode} is not supported")
         (l, lt, ln), (r, rt, rn) = children()
+        (l, lt), (r, rt) = int32_literal(l, lt, rt, where), int32_literal(
+            r, rt, lt, where
+        )
         if lt != rt:
             die(f"{where}: compares {lt} with {rt}")
         return checked(
@@ -365,6 +382,7 @@ def translate_expr(tree, cols, where):
         (value, vt, vn), *items = children()
         expr = None
         for item, it, _ in items:
+            item, it = int32_literal(item, it, vt, where)
             if it != vt:
                 die(f"{where}: compares {vt} with {it}")
             equal = {"e": "cmp", "op": "eq", "l": copy.deepcopy(value), "r": item}
@@ -941,10 +959,13 @@ class Translator:
             phase, out_tuple = "partial", agg["intermediate_tuple_id"]
         elif merges == {True} and agg["need_finalize"]:
             phase, out_tuple = "final", agg["output_tuple_id"]
+        elif merges == {False}:
+            # Final values from raw rows, in one phase.
+            phase, out_tuple = "single", agg["output_tuple_id"]
         else:
             die(
                 f"{where}: merge={sorted(merges)} with need_finalize={agg['need_finalize']} "
-                "is neither a partial nor a final aggregate"
+                "is not a partial, a final or a one-phase aggregate"
             )
         keys = [tree_of(g["nodes"], where) for g in agg["grouping_exprs"] or []]
         out_slots = [s["id"] for s in self.inst.tuple_slots(out_tuple, where)]
@@ -963,13 +984,18 @@ class Translator:
                     f"{where}: intermediate_aggr_exprs[{i}] is not slot {out_slots[len(keys) + i]}"
                 )
         measure_slots = out_slots[len(keys) :]
-        if phase == "partial":
-            return self.partial(
+        if phase == "final":
+            return self.final(
                 child, cols, keys, functions, out_slots, measure_slots, where
             )
-        return self.final(child, cols, keys, functions, out_slots, measure_slots, where)
+        return self.from_rows(
+            child, cols, keys, functions, out_slots, measure_slots, phase, where
+        )
 
-    def partial(self, child, cols, keys, functions, out_slots, measure_slots, where):
+    def from_rows(
+        self, child, cols, keys, functions, out_slots, measure_slots, phase, where
+    ):
+        """A partial or a one-phase aggregate: its measures read the input's rows."""
         # Each key and each measure argument, as an expression over the input.
         wanted = [
             translate_expr(key, cols, f"{where} key {i}") + (None,)
@@ -1035,13 +1061,14 @@ class Translator:
                 out_cols.append(column(name, wanted[at_wanted][1], True, slot))
             else:
                 out_cols.append(column(name, "float64", True, slot))
-                out_cols.append(
-                    column(name + ".count", "int64", False, None, "avg_count")
-                )
+                if phase == "partial":
+                    out_cols.append(
+                        column(name + ".count", "int64", False, None, "avg_count")
+                    )
         return {
             "op": "aggregate",
             "input": child,
-            "phase": "partial",
+            "phase": phase,
             "keys": key_positions,
             "measures": out_measures,
         }, out_cols
@@ -1610,14 +1637,14 @@ def show_node(node):
         out = [names[k] for k in node["keys"]]
         measures = []
         for m in node["measures"]:
-            partial = node["phase"] == "partial"
+            from_rows = node["phase"] != "final"
             argument = (
-                "*" if m["fn"] == "count_star" and partial else names[m["column"]]
+                "*" if m["fn"] == "count_star" and from_rows else names[m["column"]]
             )
             measures.append(f"{m['name']}={m['fn']}({argument})")
             out += (
                 [m["name"], m["name"] + ".count"]
-                if m["fn"] == "avg" and partial
+                if m["fn"] == "avg" and node["phase"] == "partial"
                 else [m["name"]]
             )
         return (

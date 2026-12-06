@@ -113,6 +113,8 @@ std::string expression_text(const sirius_expression& expression,
   std::string value;
   if (auto literal = std::get_if<int64_t>(&expression.value)) {
     value = std::to_string(*literal);
+  } else if (auto literal = std::get_if<int32_t>(&expression.value)) {
+    value = std::to_string(*literal);
   } else if (auto literal = std::get_if<bool>(&expression.value)) {
     value = *literal ? "true" : "false";
   } else if (auto reference = std::get_if<column>(&expression.value)) {
@@ -264,8 +266,8 @@ std::string node_text(const sirius_plan_node& node,
                   : (measure.function == SIRIUS_AGGREGATE_AVG ? "avg(" : "sum(") +
                       absl::CHexEscape(input.fields[measure.column].name) + ")";
   }
-  return std::string("Aggregate ") +
-         (value.phase == SIRIUS_AGGREGATE_PARTIAL ? "partial" : "final") + " keys=[" +
+  constexpr std::array phases{"partial", "final", "single"};
+  return std::string("Aggregate ") + phases[value.phase - 1] + " keys=[" +
          column_names(input, &value.keys) + "] measures=[" + measures + "]";
 }
 /// The lines of @p node and of what is under it: @p first before its own line, @p rest before
@@ -304,7 +306,7 @@ std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
 }
 const char* type_name(sirius_data_type type)
 {
-  constexpr std::array names{"Boolean", "Int64", "String", "Float64", "Date"};
+  constexpr std::array names{"Boolean", "Int64", "String", "Float64", "Date", "Int32"};
   return names[type - 1];
 }
 std::string describe(const sirius_plan_node& root, const instance* stage = nullptr)
@@ -379,7 +381,7 @@ sirius_status sirius_schema_create(const sirius_field* fields,
       auto name = bytes(fields[i].name, fields[i].name_size);
       require(is_valid_utf8(name), "Field name is not UTF-8");
       require(names.insert(name).second, "Duplicate field name");
-      require(fields[i].type >= SIRIUS_TYPE_BOOLEAN && fields[i].type <= SIRIUS_TYPE_DATE,
+      require(fields[i].type >= SIRIUS_TYPE_BOOLEAN && fields[i].type <= SIRIUS_TYPE_INT32,
               "Unsupported field type");
       require(fields[i].nullable <= 1, "Nullability must be 0 or 1");
       result.push_back({std::move(name), fields[i].type, fields[i].nullable != 0});
@@ -470,6 +472,14 @@ sirius_status sirius_expression_literal_int64(int64_t value,
 {
   return create(out_expression, out_error, [&] {
     return new sirius_expression(SIRIUS_TYPE_INT64, false, {}, value, 1);
+  });
+}
+sirius_status sirius_expression_literal_int32(int32_t value,
+                                              sirius_expression** out_expression,
+                                              sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    return new sirius_expression(SIRIUS_TYPE_INT32, false, {}, value, 1);
   });
 }
 sirius_status sirius_expression_literal_boolean(uint32_t value,
@@ -702,7 +712,7 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Aggregate input is NULL");
     require(!is_terminal(*input), "A terminal node cannot be an input");
-    require(phase == SIRIUS_AGGREGATE_PARTIAL || phase == SIRIUS_AGGREGATE_FINAL,
+    require(phase >= SIRIUS_AGGREGATE_PARTIAL && phase <= SIRIUS_AGGREGATE_SINGLE,
             "Unknown aggregate phase");
     require(key_count || measure_count, "Expected at least one key or measure");
     require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
@@ -725,10 +735,10 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
         measure.function >= SIRIUS_AGGREGATE_COUNT_STAR && measure.function <= SIRIUS_AGGREGATE_AVG,
         "Unknown aggregate function");
       bool averages = measure.function == SIRIUS_AGGREGATE_AVG;
-      // Only a partial count reads no column: every other measure adds up a column, the Int64
+      // Only a count of rows reads no column: every other measure adds up a column, the Int64
       // states of a count or the Int64 or Float64 input or states of a sum.
       bool counts_rows =
-        measure.function == SIRIUS_AGGREGATE_COUNT_STAR && phase == SIRIUS_AGGREGATE_PARTIAL;
+        measure.function == SIRIUS_AGGREGATE_COUNT_STAR && phase != SIRIUS_AGGREGATE_FINAL;
       sirius_data_type type = SIRIUS_TYPE_INT64;
       if (!counts_rows) {
         require(measure.column < columns.size(), "Measure column is out of range");
@@ -736,7 +746,7 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
         if (averages) {
           // The state of an average is its sum, then its count.
           require(type == SIRIUS_TYPE_FLOAT64, "Average column is not Float64");
-          require(phase == SIRIUS_AGGREGATE_PARTIAL ||
+          require(phase != SIRIUS_AGGREGATE_FINAL ||
                     (measure.column + 1 < columns.size() &&
                      columns[measure.column + 1].type == SIRIUS_TYPE_INT64),
                   "Average state has no Int64 count after its sum");

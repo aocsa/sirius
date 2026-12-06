@@ -891,6 +891,8 @@ TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][pl
   CHECK(aggregate(nullptr, SIRIUS_AGGREGATE_PARTIAL, {0}, {count}).first ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(aggregate(leaf.get(), 0, {0}, {count}).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE + 1, {0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
   CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {}).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {2}, {count}).first ==
         SIRIUS_INVALID_ARGUMENT);
@@ -910,6 +912,97 @@ TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][pl
       .first == SIRIUS_INVALID_ARGUMENT);
   CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {{7, 0, "x", 1}}).first ==
         SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but not a measure",
+          "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"flag", 4, SIRIUS_TYPE_STRING, 1},
+                                 {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
+                                 {"priority", 8, SIRIUS_TYPE_INT32, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  CHECK(std::string(sirius_plan_describe(plan(scan(columns.get()).get()).get())) ==
+        "ParquetScan(path=\"missing.parquet\")\n"
+        "Output: \"flag\": String?, \"price\": Float64?, \"priority\": Int32?\n");
+  const sirius_field unknown = {"x", 1, SIRIUS_TYPE_INT32 + 1, 1};
+  CHECK(sirius_schema_create(&unknown, 1, &raw_schema, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* raw_scan    = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            "orders", 6, &split, 1, columns.get(), &raw_scan, nullptr) == SIRIUS_SUCCESS);
+  node_handle leaf(raw_scan, sirius_plan_node_release);
+
+  // The measures read raw columns, as a partial phase does, and an average is its one final
+  // column.
+  const size_t keys[]             = {0, 2};
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_AVG, 1, "avg_price", 9},
+                                     {SIRIUS_AGGREGATE_COUNT_STAR, 99, "rows", 4},
+                                     {SIRIUS_AGGREGATE_SUM, 1, "total", 5}};
+  sirius_plan_node* out           = nullptr;
+  REQUIRE(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_SINGLE, keys, 2, measures, 3, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle single(out, sirius_plan_node_release);
+  auto* rows = sirius_plan_node_schema(single.get());
+  REQUIRE(sirius_schema_field_count(rows) == 5);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(rows, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "priority");
+  CHECK(observed.type == SIRIUS_TYPE_INT32);
+  REQUIRE(sirius_schema_field(rows, 2, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "avg_price");
+  CHECK(observed.type == SIRIUS_TYPE_FLOAT64);
+  REQUIRE(sirius_schema_field(rows, 3, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "rows");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  CHECK(observed.nullable == 0);
+  REQUIRE(sirius_schema_field(rows, 4, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "total");
+  CHECK(std::string(sirius_plan_describe(plan(single.get()).get())) ==
+        "Aggregate single keys=[flag, priority] measures=[avg(price), count(*), sum(price)]\n"
+        "└─ Scan orders [flag, price, priority]  shards=explicit_splits\n");
+
+  // No sum or average of an Int32, and no fourth phase.
+  auto refusal = [&](sirius_aggregate_phase phase, sirius_measure measure) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_aggregate(leaf.get(), phase, nullptr, 0, &measure, 1, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  CHECK(refusal(SIRIUS_AGGREGATE_SINGLE, {SIRIUS_AGGREGATE_SUM, 2, "s", 1}) ==
+        "Measure column is not Int64 or Float64");
+  CHECK(refusal(SIRIUS_AGGREGATE_PARTIAL, {SIRIUS_AGGREGATE_AVG, 2, "a", 1}) ==
+        "Average column is not Float64");
+  CHECK(refusal(SIRIUS_AGGREGATE_SINGLE + 1, measures[1]) == "Unknown aggregate phase");
+
+  // An Int32 compares with an Int32, and takes no arithmetic.
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_literal_int32(-7, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle seven(raw, sirius_expression_release);
+  CHECK(sirius_expression_type(seven.get()) == SIRIUS_TYPE_INT32);
+  CHECK(sirius_expression_nullable(seven.get()) == 0);
+  auto priority = column(leaf.get(), 2);
+  CHECK(std::string(sirius_plan_describe(
+          plan(filter(leaf.get(), compare(priority.get(), seven.get()).get()).get()).get())) ==
+        "e1 = $2\n"
+        "e2 = -7\n"
+        "e0 = e1 = e2\n"
+        "Filter(e0)\n"
+        "└─ Scan orders [flag, price, priority]  shards=explicit_splits\n");
+  CHECK(sirius_expression_compare(
+          priority.get(), SIRIUS_COMPARISON_EQUAL, literal(-7).get(), &raw, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_arithmetic(
+          priority.get(), SIRIUS_ARITHMETIC_ADD, seven.get(), &raw, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(raw == nullptr);
+  CHECK(sirius_expression_literal_int32(0, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
 TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[public_plan][plan]")

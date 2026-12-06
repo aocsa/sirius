@@ -55,20 +55,23 @@ enum class AggregateFunction : sirius_aggregate_function {
   avg        = SIRIUS_AGGREGATE_AVG  ///< Its partial state is two columns: a sum and a count.
 };
 /// The half of a two-phase aggregation that PlanNode::aggregate() computes: partial states per
-/// worker, or the final merge of every worker's states.
+/// worker, or the final merge of every worker's states. Or the whole of it: single computes
+/// final values from raw rows in one stage, where all rows of a group are on one worker.
 /// @code{.cpp}
 /// auto phase = sirius::AggregatePhase::partial;
 /// @endcode
 enum class AggregatePhase : sirius_aggregate_phase {
   partial = SIRIUS_AGGREGATE_PARTIAL,
-  final   = SIRIUS_AGGREGATE_FINAL
+  final   = SIRIUS_AGGREGATE_FINAL,
+  single  = SIRIUS_AGGREGATE_SINGLE
 };
 /// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
 /// Int64 or Float64 input column, and avg reads a Float64 one. In the final phase, the column
 /// is the input column that holds the measure's partial state. A count is Int64 and a sum has
 /// its column's type. An avg is Float64: its partial phase gives two columns, the sum under
 /// the measure's name and an Int64 count under `<name>.count`, and its final phase reads the
-/// sum at `column` and the count after it.
+/// sum at `column` and the count after it. In the single phase a measure reads its input as in
+/// the partial phase and gives its final value: an avg is one column.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
 /// @endcode
@@ -275,6 +278,19 @@ class Expression {
     sirius_expression* result = nullptr;
     sirius_error* diagnostic  = nullptr;
     const auto status         = sirius_expression_literal_int64(value, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Create a non-null signed 32-bit literal usable with any input node.
+  /// @code{.cpp}
+  /// auto zero = sirius::Expression::literal_int32(0);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_int32(std::int32_t value) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_int32(value, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return Expression(result);
   }

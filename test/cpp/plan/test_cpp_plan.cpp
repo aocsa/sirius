@@ -356,6 +356,60 @@ TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort 
   CHECK_FALSE(final_rows.sort(outside).has_value());
 }
 
+TEST_CASE("A C++ one-phase aggregate gives final values, and an Int32 is a key and a join key",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"flag", DataType::string, true},
+                        {"price", DataType::float64, true},
+                        {"priority", DataType::int32, true}};
+  ScanSplit splits[] = {{"orders.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(fields).value()).value();
+  std::size_t keys[] = {2, 0};
+  Measure measures[] = {{AggregateFunction::avg, 1, "avg_price"},
+                        {AggregateFunction::count_star, 0, "rows"}};
+  auto single        = scan.aggregate(AggregatePhase::single, keys, measures).value();
+  // The average is one column, as a final aggregate gives it.
+  REQUIRE(single.schema().size() == 4);
+  CHECK(single.schema().field(0).value().type == DataType::int32);
+  CHECK(single.schema().field(2).value().name == "avg_price");
+  CHECK(single.schema().field(2).value().type == DataType::float64);
+  CHECK(single.schema().field(3).value().type == DataType::int64);
+
+  auto zero     = Expression::literal_int32(0).value();
+  auto priority = single.column(0).value();
+  CHECK(zero.type() == DataType::int32);
+  CHECK_FALSE(zero.nullable());
+  auto kept = single.filter(priority.compare(Comparison::equal, zero).value()).value();
+  CHECK(Plan::from_root(kept).value().describe().value() ==
+        "e1 = $0\n"
+        "e2 = 0\n"
+        "e0 = e1 = e2\n"
+        "Filter(e0)\n"
+        "└─ Aggregate single keys=[priority, flag] measures=[avg(price), count(*)]\n"
+        "   └─ Scan orders [flag, price, priority]  shards=explicit_splits\n");
+  CHECK_FALSE(
+    priority.compare(Comparison::equal, Expression::literal_int64(0).value()).has_value());
+  CHECK_FALSE(priority.add(zero).has_value());
+  Measure of_int32[] = {{AggregateFunction::sum, 2, "total"}};
+  CHECK_FALSE(scan.aggregate(AggregatePhase::single, {}, of_int32).has_value());
+
+  // Join keys are of one type: an Int32 key joins an Int32 key.
+  Field other_fields[] = {{"level", DataType::int32, true}, {"count", DataType::int64, true}};
+  auto other =
+    PlanNode::scan_parquet_splits("levels", splits, Schema::create(other_fields).value()).value();
+  std::size_t priority_key[] = {2};
+  std::size_t level_key[]    = {0};
+  std::size_t count_key[]    = {1};
+  CHECK(scan.hash_join(other, priority_key, level_key).has_value());
+  CHECK_FALSE(scan.hash_join(other, priority_key, count_key).has_value());
+  SortKey order[] = {{0, true}};
+  CHECK(single.sort(order).has_value());
+  CHECK(single.exchange_sink(1, Exchange::hash({0}, WorkerSet::create("next", 2).value()), "S2")
+          .has_value());
+}
+
 TEST_CASE("A C++ top-N keeps the schema and states its limit and keys", "[cpp_plan][plan]")
 {
   using namespace sirius;

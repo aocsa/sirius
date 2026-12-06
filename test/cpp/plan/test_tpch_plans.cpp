@@ -84,13 +84,15 @@ struct tpch_files {
     REQUIRE_FALSE(copied->HasError());
     auto const orders_copied = con.Query(
       "COPY (SELECT o_orderkey, o_orderpriority, o_custkey, o_totalprice::DOUBLE AS o_totalprice, "
-      "o_orderdate FROM read_parquet('" +
+      "o_orderdate, o_shippriority::INTEGER AS o_shippriority FROM read_parquet('" +
       source + "/orders.parquet')) TO '" + orders() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
     INFO(orders_copied->GetError());
     REQUIRE_FALSE(orders_copied->HasError());
-    auto const customer_copied = con.Query("COPY (SELECT c_custkey, c_name FROM read_parquet('" +
-                                           source + "/customer.parquet')) TO '" + customer() +
-                                           "' (FORMAT parquet, ROW_GROUP_SIZE 2000)");
+    auto const customer_copied = con.Query(
+      "COPY (SELECT c_custkey, c_name, c_mktsegment, c_nationkey::INTEGER AS c_nationkey FROM "
+      "read_parquet('" +
+      source + "/customer.parquet')) TO '" + customer() +
+      "' (FORMAT parquet, ROW_GROUP_SIZE 2000)");
     INFO(customer_copied->GetError());
     REQUIRE_FALSE(customer_copied->HasError());
     auto const part_copied =
@@ -243,8 +245,8 @@ std::vector<T> operator_types(const sirius::op::sirius_physical_operator& root)
 constexpr std::int32_t k1994 = 8766;  // 1994-01-01
 constexpr std::int32_t k1995 = 9131;  // 1995-01-01
 
-/// What every scan worker of query 6 computes: the partial sum of its share of lineitem.
-sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits)
+/// The sum of query 6 over @p splits of lineitem, in @p phase.
+sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::AggregatePhase phase)
 {
   using namespace sirius;
   Field columns[] = {{"l_extendedprice", DataType::float64, true},
@@ -271,7 +273,13 @@ sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits)
   NamedExpression revenue[] = {
     {"revenue", rows.column(0).value().multiply(rows.column(1).value()).value()}};
   Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
-  return rows.project(revenue).value().aggregate(AggregatePhase::partial, {}, sum).value();
+  return rows.project(revenue).value().aggregate(phase, {}, sum).value();
+}
+
+/// What every scan worker of query 6 computes: the partial sum of its share of lineitem.
+sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits)
+{
+  return q6_sum(std::move(splits), sirius::AggregatePhase::partial);
 }
 
 sirius::PlanNode q6_final(const sirius::PlanNode& states)
@@ -295,8 +303,8 @@ double q6_expected()
 
 constexpr std::int32_t kQ1LastShipdate = 10471;  // 1998-09-02
 
-/// What every scan worker of query 1 computes: the partial aggregates of its share of lineitem.
-sirius::PlanNode q1_partial(std::vector<sirius::ScanSplit> splits)
+/// The aggregates of query 1 over @p splits of lineitem, in @p phase.
+sirius::PlanNode q1_aggregates(std::vector<sirius::ScanSplit> splits, sirius::AggregatePhase phase)
 {
   using namespace sirius;
   Field columns[] = {{"l_returnflag", DataType::string, true},
@@ -335,7 +343,13 @@ sirius::PlanNode q1_partial(std::vector<sirius::ScanSplit> splits)
                                  {AggregateFunction::avg, 3, "avg_price"},
                                  {AggregateFunction::avg, 6, "avg_disc"},
                                  {AggregateFunction::count_star, 0, "count_order"}};
-  return rows.project(projected).value().aggregate(AggregatePhase::partial, keys, measures).value();
+  return rows.project(projected).value().aggregate(phase, keys, measures).value();
+}
+
+/// What every scan worker of query 1 computes: the partial aggregates of its share of lineitem.
+sirius::PlanNode q1_partial(std::vector<sirius::ScanSplit> splits)
+{
+  return q1_aggregates(std::move(splits), sirius::AggregatePhase::partial);
 }
 
 /// The final aggregates over the partial states: 2 keys, 4 sums, 3 averages of two columns
@@ -372,6 +386,143 @@ std::vector<std::vector<duckdb::Value>> q1_expected()
                tpch().lineitem() +
                "') WHERE l_shipdate <= DATE '1998-09-02' GROUP BY l_returnflag, l_linestatus "
                "ORDER BY l_returnflag, l_linestatus"));
+}
+
+// ---- Query 3: the 10 orders of a market segment, not shipped by a date, with the largest
+// ---- revenue.
+
+constexpr std::int32_t kQ3Date = 9204;  // 1995-03-15
+
+/// The customers of the segment, as (c_custkey).
+sirius::PlanNode q3_customer(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"c_custkey", DataType::int64, true},
+                     {"c_mktsegment", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(columns).value()).value();
+  auto rows =
+    scan
+      .filter(scan.column(1)
+                .value()
+                .compare(Comparison::equal, Expression::literal_string("BUILDING").value())
+                .value())
+      .value();
+  NamedExpression kept_columns[] = {{"c_custkey", rows.column(0).value()}};
+  return rows.project(kept_columns).value();
+}
+
+/// The orders before the date, as (o_orderkey, o_custkey, o_orderdate, o_shippriority).
+sirius::PlanNode q3_orders(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_orderkey", DataType::int64, true},
+                     {"o_custkey", DataType::int64, true},
+                     {"o_orderdate", DataType::date, true},
+                     {"o_shippriority", DataType::int32, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+  return scan
+    .filter(scan.column(2)
+              .value()
+              .compare(Comparison::less, Expression::literal_date(kQ3Date).value())
+              .value())
+    .value();
+}
+
+/// The rows of lineitem shipped after the date, as (l_orderkey, l_extendedprice, l_discount).
+sirius::PlanNode q3_lineitem(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_orderkey", DataType::int64, true},
+                     {"l_extendedprice", DataType::float64, true},
+                     {"l_discount", DataType::float64, true},
+                     {"l_shipdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto rows = scan
+                .filter(scan.column(3)
+                          .value()
+                          .compare(Comparison::greater, Expression::literal_date(kQ3Date).value())
+                          .value())
+                .value();
+  NamedExpression kept_columns[] = {{"l_orderkey", rows.column(0).value()},
+                                    {"l_extendedprice", rows.column(1).value()},
+                                    {"l_discount", rows.column(2).value()}};
+  return rows.project(kept_columns).value();
+}
+
+/// @p orders probes a hash table of @p customers, as (o_orderkey, o_orderdate, o_shippriority).
+sirius::PlanNode q3_customer_orders(const sirius::PlanNode& orders,
+                                    const sirius::PlanNode& customers)
+{
+  using namespace sirius;
+  std::size_t order_key[]        = {1};
+  std::size_t customer_key[]     = {0};
+  auto joined                    = orders.hash_join(customers, order_key, customer_key).value();
+  NamedExpression kept_columns[] = {{"o_orderkey", joined.column(0).value()},
+                                    {"o_orderdate", joined.column(2).value()},
+                                    {"o_shippriority", joined.column(3).value()}};
+  return joined.project(kept_columns).value();
+}
+
+/// The first 10 rows by revenue, largest first, then by o_orderdate, of rows that are
+/// (l_orderkey, o_orderdate, o_shippriority, revenue).
+sirius::PlanNode q3_first(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{3, true}, {1, false, true}};
+  return rows.top_n(keys, 10).value();
+}
+
+/// @p lines probes a hash table of @p orders; the revenue by order, in one phase, and the first
+/// 10 of them.
+sirius::PlanNode q3_revenue(const sirius::PlanNode& lines, const sirius::PlanNode& orders)
+{
+  using namespace sirius;
+  std::size_t key[]           = {0};
+  auto joined                 = lines.hash_join(orders, key, key).value();
+  auto one                    = Expression::literal_float64(1).value();
+  NamedExpression projected[] = {
+    {"o_orderdate", joined.column(4).value()},
+    {"o_shippriority", joined.column(5).value()},
+    {"l_orderkey", joined.column(0).value()},
+    {"revenue",
+     joined.column(1).value().multiply(one.subtract(joined.column(2).value()).value()).value()}};
+  std::size_t keys[] = {2, 0, 1};
+  Measure sum[]      = {{AggregateFunction::sum, 3, "revenue"}};
+  return q3_first(
+    joined.project(projected).value().aggregate(AggregatePhase::single, keys, sum).value());
+}
+
+/// The first 10 of the workers' first rows, with the columns in the query's order.
+sirius::PlanNode q3_result(const sirius::PlanNode& firsts)
+{
+  using namespace sirius;
+  auto const first          = q3_first(firsts);
+  NamedExpression columns[] = {{"l_orderkey", first.column(0).value()},
+                               {"revenue", first.column(3).value()},
+                               {"o_orderdate", first.column(1).value()},
+                               {"o_shippriority", first.column(2).value()}};
+  return first.project(columns).value();
+}
+
+/// The first 10 rows of the query. The 11th has another revenue, so the 10 are one set.
+std::vector<std::vector<duckdb::Value>> q3_expected()
+{
+  auto con  = cpu_connection();
+  auto rows = rows_of(*con.Query(
+    "SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, "
+    "o_shippriority FROM read_parquet('" +
+    tpch().customer() + "'), read_parquet('" + tpch().orders() + "'), read_parquet('" +
+    tpch().lineitem() +
+    "') WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey "
+    "AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15' "
+    "GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER BY revenue DESC, o_orderdate "
+    "LIMIT 11"));
+  REQUIRE(rows.size() == 11);
+  REQUIRE(rows[9][1].GetValue<double>() > rows[10][1].GetValue<double>());
+  rows.pop_back();
+  return rows;
 }
 
 // ---- Query 12: lineitem joined to orders, two conditional counts by l_shipmode.
@@ -1408,6 +1559,194 @@ TEST_CASE("TPC-H query 18 as stages on 4 workers returns DuckDB's rows", "[plan]
                          {"root", {2}}},
                         182),
              expected);
+}
+
+TEST_CASE("TPC-H query 3 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for it: 4 scans each of lineitem, orders and customer.
+  // orders and customer are hashed on the customer key to 4 joins, and their rows on the order
+  // key, as lineitem is, to 4 joins with the revenue by order in one phase, that keep their
+  // first 10; gathered to the root, which keeps the first 10 of them all (the frontend merges
+  // ordered streams there; see query 1).
+  auto const line_scans     = WorkerSet::create("lineitem", 4).value();
+  auto const order_scans    = WorkerSet::create("orders", 4).value();
+  auto const customer_scans = WorkerSet::create("customer", 4).value();
+  auto const order_joins    = WorkerSet::create("customer_orders", 4).value();
+  auto const revenues       = WorkerSet::create("revenue", 4).value();
+  auto const root           = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q3_lineitem({share_of(tpch().lineitem(), worker, 4)});
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             line_scans.at(worker),
+                             rows.exchange_sink(2, Exchange::hash({0}, revenues), "S5").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q3_orders({share_of(tpch().orders(), worker, 4)});
+    orders          = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             order_scans.at(worker),
+                             rows.exchange_sink(4, Exchange::hash({1}, order_joins), "S4").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> customers;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q3_customer({share_of(tpch().customer(), worker, 4)});
+    customers       = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             customer_scans.at(worker),
+                             rows.exchange_sink(7, Exchange::hash({0}, order_joins), "S4").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> customer_orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q3_customer_orders(PlanNode::exchange_source(4, *orders, order_scans, "S2").value(),
+                         PlanNode::exchange_source(7, *customers, customer_scans, "S3").value());
+    customer_orders = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S4",
+                             order_joins.at(worker),
+                             rows.exchange_sink(10, Exchange::hash({0}, revenues), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  // One phase is right because both inputs of the join are hashed on the order key: every row
+  // of a group is on one worker.
+  std::optional<Schema> firsts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const first =
+      q3_revenue(PlanNode::exchange_source(2, *lines, line_scans, "S1").value(),
+                 PlanNode::exchange_source(10, *customer_orders, order_joins, "S4").value());
+    firsts = first.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S5", revenues.at(worker), first.exchange_sink(15, Exchange::gather(root), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  REQUIRE(firsts->field(2).value().type == DataType::int32);
+  auto const result = q3_result(PlanNode::exchange_source(15, *firsts, revenues, "S5").value());
+  stages.push_back(
+    {Plan::create_instance("S6", root.at(0), result.output("result").value()).value(), 1, true});
+
+  auto const revenue_text = stages[16].plan.describe().value();
+  INFO(revenue_text);
+  CHECK(
+    revenue_text.contains("ExchangeSink x15 gather -> S6 [root#0]\n"
+                          "└─ TopN 10 [revenue desc, o_orderdate asc nulls first]\n"
+                          "   └─ Aggregate single keys=[l_orderkey, o_orderdate, o_shippriority] "
+                          "measures=[sum(revenue)]\n"));
+  CHECK(revenue_text.contains(
+    "         └─ HashJoin inner [l_orderkey] = build [o_orderkey]\n"
+    "            ├─ ExchangeSource x2 <- S1 senders=[lineitem#0..3]\n"
+    "            └─ ExchangeSource x10 <- S4 senders=[customer_orders#0..3]\n"));
+
+  check_rows(run_stages(stages,
+                        4,
+                        {{"lineitem", {0, 1, 2, 3}},
+                         {"orders", {0, 1, 2, 3}},
+                         {"customer", {0, 1, 2, 3}},
+                         {"customer_orders", {0, 1, 2, 3}},
+                         {"revenue", {0, 1, 2, 3}},
+                         {"root", {1}}},
+                        32),
+             q3_expected());
+}
+
+TEST_CASE("a lowered one-phase aggregate is both halves, and returns DuckDB's rows",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Queries 1 and 6 on one worker, which has all rows of every group.
+  auto const one   = WorkerSet::create("all", 1).value();
+  auto const split = share_of(tpch().lineitem(), 0, 1);
+  auto const rows  = q1_aggregates({split}, AggregatePhase::single);
+  auto const sum   = q6_sum({split}, AggregatePhase::single);
+  // An average is one column, not a sum and a count.
+  REQUIRE(rows.schema().size() == 10);
+  auto const instance = [&](const PlanNode& body) {
+    return Plan::create_instance("S1", one.at(0), body.output("result").value()).value();
+  };
+
+  auto con = engine_connection();
+  con.BeginTransaction();
+  {
+    auto const lowered = [&](const PlanNode& body) {
+      return lower_instance_plan(*instance(body).c_plan(), instance_bindings{})
+        .spec.operators(*con.context);
+    };
+    // As the planner wraps a GROUP BY, and an aggregate without keys.
+    CHECK(
+      operator_types(*lowered(rows)) ==
+      std::vector{
+        T::MERGE_GROUP_BY, T::PARTITION, T::HASH_GROUP_BY, T::PROJECTION, T::FILTER, T::GPU_SCAN});
+    CHECK(operator_types(*lowered(sum)) ==
+          std::vector{
+            T::MERGE_AGGREGATE, T::UNGROUPED_AGGREGATE, T::PROJECTION, T::FILTER, T::GPU_SCAN});
+  }
+  con.Rollback();
+
+  std::vector<stage> grouped;
+  grouped.push_back({instance(q1_sorted(rows)), 0, false});
+  check_rows(run_stages(grouped, 1, {}, 14), q1_expected());
+  std::vector<stage> ungrouped;
+  ungrouped.push_back({instance(sum), 0, false});
+  auto const total = run_stages(ungrouped, 1, {}, 64);
+  REQUIRE(total.size() == 1);
+  CHECK(total[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+}
+
+TEST_CASE("a lowered Int32 column is compared with a literal, grouped by and sorted by",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  Field columns[] = {{"c_nationkey", DataType::int32, true}};
+  auto const scan =
+    PlanNode::scan_parquet_splits(
+      "customer", {{share_of(tpch().customer(), 0, 1)}}, Schema::create(columns).value())
+      .value();
+  auto const rows = scan
+                      .filter(scan.column(0)
+                                .value()
+                                .compare(Comparison::less, Expression::literal_int32(5).value())
+                                .value())
+                      .value();
+  std::size_t keys[] = {0};
+  Measure count[]    = {{AggregateFunction::count_star, 0, "customers"}};
+  SortKey order[]    = {{0, true}};
+  auto const sorted =
+    rows.aggregate(AggregatePhase::single, keys, count).value().sort(order).value();
+  std::vector<stage> stages;
+  stages.push_back(
+    {Plan::create_instance(
+       "S1", WorkerSet::create("all", 1).value().at(0), sorted.output("result").value())
+       .value(),
+     0,
+     false});
+
+  auto con = cpu_connection();
+  auto const expected =
+    rows_of(*con.Query("SELECT c_nationkey, count(*) FROM read_parquet('" + tpch().customer() +
+                       "') WHERE c_nationkey < 5 GROUP BY c_nationkey ORDER BY c_nationkey DESC"));
+  REQUIRE(expected.size() == 5);
+  check_rows(run_stages(stages, 1, {}, 33), expected);
 }
 
 TEST_CASE("a lowered top-N keeps the first rows of each batch, then of them all",
