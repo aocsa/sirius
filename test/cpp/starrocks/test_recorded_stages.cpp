@@ -166,6 +166,7 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
   }
   if (kind == "like") { return ok(expression(member(e, "input"), input).like(text(e, "pattern"))); }
   if (kind == "is_not_null") { return ok(expression(member(e, "input"), input).is_not_null()); }
+  if (kind == "year") { return ok(expression(member(e, "input"), input).year()); }
   auto const left  = expression(member(e, "l"), input);
   auto const right = expression(member(e, "r"), input);
   if (kind == "and") { return ok(left.and_(right)); }

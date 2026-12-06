@@ -576,3 +576,39 @@ TEST_CASE("C++ division, LIKE and IS NOT NULL state the expressions of TPC-H que
   CHECK_FALSE(rows.column(1).value().like(std::string_view("a\0b", 3)).has_value());
   CHECK_FALSE(rows.column(1).value().like("\xff").has_value());
 }
+
+TEST_CASE("C++ year states the grouping key of TPC-H query 8", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"o_orderdate", DataType::date, true},
+                        {"volume", DataType::float64, true},
+                        {"o_orderkey", DataType::int64, false}};
+  ScanSplit splits[] = {{"orders.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(fields).value()).value();
+  auto o_year = scan.column(0).value().year().value();
+  CHECK(o_year.type() == DataType::int64);
+  CHECK(o_year.nullable());
+  NamedExpression columns[] = {{"o_year", o_year}, {"volume", scan.column(1).value()}};
+  auto projected            = scan.project(columns).value();
+  CHECK(projected.schema().field(0).value().type == DataType::int64);
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "volume"}};
+  CHECK(Plan::from_root(projected.aggregate(AggregatePhase::partial, keys, sum).value())
+          .value()
+          .describe()
+          .value() ==
+        "e1 = $0\n"
+        "e0 = year(e1)\n"
+        "e2 = $1\n"
+        "Aggregate partial keys=[o_year] measures=[sum(volume)]\n"
+        "└─ Project [o_year := e0, volume := e2]\n"
+        "   └─ Scan orders [o_orderdate, volume, o_orderkey]  shards=explicit_splits\n");
+
+  // Only a Date has a year.
+  auto refused = scan.column(2).value().year();
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(scan.column(1).value().year().has_value());
+  CHECK_FALSE(o_year.year().has_value());
+}

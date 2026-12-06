@@ -492,6 +492,51 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
                        "Filter(e0)\n"));
 }
 
+TEST_CASE("C year states an Int64 of a Date and refuses other inputs", "[public_plan]")
+{
+  const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
+                                 {"ordered", 7, SIRIUS_TYPE_DATE, 1},
+                                 {"shipped", 7, SIRIUS_TYPE_DATE, 0}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source            = scan(columns.get());
+  auto id                = column(source.get(), 0);
+  auto ordered           = column(source.get(), 1);
+  auto shipped           = column(source.get(), 2);
+  sirius_expression* out = nullptr;
+
+  REQUIRE(sirius_expression_year(ordered.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle order_year(out, sirius_expression_release);
+  CHECK(sirius_expression_type(order_year.get()) == SIRIUS_TYPE_INT64);
+  CHECK(sirius_expression_nullable(order_year.get()) == 1);
+  REQUIRE(sirius_expression_year(shipped.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle ship_year(out, sirius_expression_release);
+  CHECK(sirius_expression_nullable(ship_year.get()) == 0);
+
+  sirius_error* error = nullptr;
+  CHECK(sirius_expression_year(id.get(), &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  REQUIRE(error != nullptr);
+  CHECK(std::string_view(sirius_error_message(error), sirius_error_message_size(error)) ==
+        "Year input is not Date");
+  sirius_error_destroy(error);
+  CHECK(sirius_expression_year(order_year.get(), &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_year(nullptr, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_year(ordered.get(), nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+
+  // The year is an Int64 as any other: it compares with an Int64 literal.
+  auto in_1995   = compare(order_year.get(), literal(1995).get());
+  auto described = plan(filter(source.get(), in_1995.get()).get());
+  CHECK(std::string_view(sirius_plan_describe(described.get()))
+          .starts_with("e2 = $1\n"
+                       "e1 = year(e2)\n"
+                       "e3 = 1995\n"
+                       "e0 = e1 = e3\n"
+                       "Filter(e0)\n"));
+}
+
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")
 {
   const std::array<std::string, 10> invalid_names{"",

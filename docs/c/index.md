@@ -197,7 +197,8 @@ byte-range splits (sirius_plan_scan_parquet_splits()), Float64, Date and Int32 f
 literals,
 AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmetic(), with
 division for Float64 only), a LIKE pattern match (sirius_expression_like()), an IS NOT NULL
-test (sirius_expression_is_not_null()), a project
+test (sirius_expression_is_not_null()), the year of a Date as an Int64
+(sirius_expression_year()), a project
 node (sirius_plan_project()), a CASE between two expressions (sirius_expression_case()), an
 inner or left semi hash join with a stated build side (sirius_plan_hash_join(), SIRIUS_JOIN_INNER and SIRIUS_JOIN_LEFT_SEMI), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n()), one phase of an aggregation, or the
 whole of it in one phase (SIRIUS_AGGREGATE_SINGLE), with or without keys

@@ -32,6 +32,8 @@ An AGGREGATION_NODE without functions gives its distinct keys ("measures" is emp
 such a partial aggregate, and "single" where it finalizes anything else.
 An INT column is an int32. An integer literal is an int64, or an int32 where it is compared
 with an int32.
+The year of a date is an int64, though the frontend types it SMALLINT: a column has the type of
+the expression that computes it, so the columns, keys and exchanges that carry a year are int64.
 """
 
 import copy
@@ -164,7 +166,8 @@ T_OF = {
     "CHAR": "string",
     "BOOLEAN": "bool",
 }
-NARROW_INTS = ("TINYINT", "SMALLINT", "INT")  # TINYINT and SMALLINT: literals only
+# TINYINT and SMALLINT: literals only, and a SMALLINT the year of a date.
+NARROW_INTS = ("TINYINT", "SMALLINT", "INT")
 
 
 def primitive(type_desc, where):
@@ -466,6 +469,14 @@ def translate_expr(tree, cols, where):
         need(1)
         ((expr, _, _),) = children()
         return checked({"e": "is_not_null", "input": expr}, "bool", False)
+
+    if function == "year":
+        only(node, where, base | {"fn_"}, IGNORED_EXPR)
+        need(1)
+        ((expr, t, nullable),) = children()
+        if t != "date":
+            die(f"{where}: the year of a {t} is not supported")
+        return checked({"e": "year", "input": expr}, "int64", nullable)
 
     if kind == "FUNCTION_CALL":
         die(f"{where}: function {function} is not supported")
@@ -1640,6 +1651,8 @@ def show_expr(expr, names):
         return f"({show_expr(expr['input'], names)} like {json.dumps(expr['pattern'])})"
     if kind == "is_not_null":
         return f"({show_expr(expr['input'], names)} is not null)"
+    if kind == "year":
+        return f"year({show_expr(expr['input'], names)})"
     op = SYMBOL[expr["op"]] if kind in ("cmp", "arith") else kind
     return f"({show_expr(expr['l'], names)} {op} {show_expr(expr['r'], names)})"
 

@@ -144,6 +144,8 @@ std::string expression_text(const sirius_expression& expression,
       expression_text(*matched->input, ids, definitions) + " LIKE " + quoted(matched->pattern);
   } else if (auto tested = std::get_if<is_not_null>(&expression.value)) {
     value = expression_text(*tested->input, ids, definitions) + " IS NOT NULL";
+  } else if (auto extracted = std::get_if<year>(&expression.value)) {
+    value = "year(" + expression_text(*extracted->input, ids, definitions) + ")";
   } else {
     const auto& comparison = std::get<sirius::c_api::plan::comparison>(expression.value);
     constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
@@ -629,6 +631,21 @@ sirius_status sirius_expression_is_not_null(const sirius_expression* input,
                                  false,
                                  acquire(input->scope.get()),
                                  is_not_null{acquire(input)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_year(const sirius_expression* input,
+                                     sirius_expression** out_expression,
+                                     sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_DATE, "Year input is not Date");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_INT64,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 year{acquire(input)},
                                  input->depth + 1);
   });
 }

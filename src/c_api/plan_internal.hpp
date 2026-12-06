@@ -67,6 +67,9 @@ struct like {
 struct is_not_null {
   owner<sirius_expression> input;
 };
+struct year {
+  owner<sirius_expression> input;
+};
 struct local_file {
   std::string path;
 };
@@ -183,6 +186,7 @@ struct sirius_expression {
                                   sirius::c_api::plan::choice,
                                   sirius::c_api::plan::like,
                                   sirius::c_api::plan::is_not_null,
+                                  sirius::c_api::plan::year,
                                   int32_t>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;

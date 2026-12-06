@@ -315,6 +315,16 @@ SIRIUS_EXPORT sirius_status sirius_expression_is_not_null(const sirius_expressio
                                                           sirius_expression** out_expression,
                                                           sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** The calendar year of a Date expression, as 1995 for 1995-03-15. The result is Int64, with
+ * the nullability and the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *order_year = NULL;
+ * sirius_status status = sirius_expression_year(order_date, &order_year, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_year(const sirius_expression* input,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Borrowed descriptor of one output column of a project node: an expression and its name, as
  * for a field name. */
 typedef struct sirius_named_expression {

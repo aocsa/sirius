@@ -126,6 +126,12 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     return std::make_unique<ast::node>(
       ast::unary_op{ast::unary_op::kind::op_is_not_null, to_ast(*tested->input)});
   }
+  if (auto extracted = std::get_if<ir::year>(&expression.value)) {
+    std::vector<std::unique_ptr<ast::node>> arguments;
+    arguments.push_back(to_ast(*extracted->input));
+    return std::make_unique<ast::node>(
+      ast::function_call{sirius::function_id::year, std::move(arguments), std::move(type)});
+  }
   sirius::value literal;
   if (auto value = std::get_if<int64_t>(&expression.value)) {
     literal = *value;

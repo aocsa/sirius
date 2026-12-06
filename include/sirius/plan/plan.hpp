@@ -461,6 +461,19 @@ class Expression {
     return Expression(result);
   }
 
+  /// The calendar year of this Date expression: an Int64, nullable as this expression is.
+  /// @code{.cpp}
+  /// auto order_year = order_date->year();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> year() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_year(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
   /// Compare two expressions of the same type. Int64 supports all comparisons.
   /// Booleans support equality and inequality. Strings support none. A NULL operand
   /// gives a NULL result.
