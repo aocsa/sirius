@@ -735,11 +735,19 @@ TEST_CASE("C split scans check their splits and print the scan line", "[public_p
   CHECK(std::string(sirius_plan_describe(plan(node.get()).get())) ==
         "Scan FILES [RainToday]  shards=explicit_splits\n");
 
-  // A string column has no comparison, so it cannot reach a filter.
+  // Strings compare with each other, and with nothing else.
   auto reference         = column(node.get(), 0);
   sirius_expression* out = nullptr;
+  REQUIRE(sirius_expression_literal_string("Yes", 3, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle yes{out, sirius_expression_release};
+  out = nullptr;
+  REQUIRE(sirius_expression_compare(
+            reference.get(), SIRIUS_COMPARISON_EQUAL, yes.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle equal{out, sirius_expression_release};
+  CHECK(sirius_expression_type(equal.get()) == SIRIUS_TYPE_BOOLEAN);
+  out = nullptr;
   CHECK(sirius_expression_compare(
-          reference.get(), SIRIUS_COMPARISON_EQUAL, reference.get(), &out, nullptr) ==
+          reference.get(), SIRIUS_COMPARISON_EQUAL, literal(1).get(), &out, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
 

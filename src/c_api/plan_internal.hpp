@@ -42,6 +42,19 @@ struct comparison {
   owner<sirius_expression> right;
   sirius_comparison operation;
 };
+struct date {
+  int32_t days;
+};
+struct logical {
+  owner<sirius_expression> left;
+  owner<sirius_expression> right;
+  sirius_logical operation;
+};
+struct arithmetic {
+  owner<sirius_expression> left;
+  owner<sirius_expression> right;
+  sirius_arithmetic operation;
+};
 struct local_file {
   std::string path;
 };
@@ -71,6 +84,10 @@ struct parquet_split_scan {
 struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
+};
+struct project {
+  owner<sirius_plan_node> input;
+  std::vector<owner<sirius_expression>> columns;
 };
 struct measure {
   sirius_aggregate_function function;
@@ -121,8 +138,15 @@ struct sirius_schema {
   }
 };
 struct sirius_expression {
-  using value_type =
-    std::variant<int64_t, bool, sirius::c_api::plan::column, sirius::c_api::plan::comparison>;
+  using value_type = std::variant<int64_t,
+                                  bool,
+                                  sirius::c_api::plan::column,
+                                  sirius::c_api::plan::comparison,
+                                  double,
+                                  sirius::c_api::plan::date,
+                                  std::string,
+                                  sirius::c_api::plan::logical,
+                                  sirius::c_api::plan::arithmetic>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;
@@ -145,7 +169,8 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::aggregate,
                                   sirius::c_api::plan::exchange_sink,
                                   sirius::c_api::plan::exchange_source,
-                                  sirius::c_api::plan::output>;
+                                  sirius::c_api::plan::output,
+                                  sirius::c_api::plan::project>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

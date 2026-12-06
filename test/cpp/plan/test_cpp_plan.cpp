@@ -224,3 +224,88 @@ TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][
   CHECK_FALSE(final_aggregate.exchange_sink(2, Exchange::gather(frag1), "S3").has_value());
   CHECK_FALSE(WorkerSet::create("frag9", 0).has_value());
 }
+
+TEST_CASE("C++ expressions and a project node state the leaf of TPC-H query 6", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"l_extendedprice", DataType::float64, false},
+                        {"l_discount", DataType::float64, true},
+                        {"l_shipdate", DataType::date, false},
+                        {"l_shipmode", DataType::string, false}};
+  ScanSplit splits[] = {{"lineitem.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  auto shipdate = scan.column(2).value();
+  auto in_1994 =
+    shipdate.compare(Comparison::greater_equal, Expression::literal_date(8766).value())
+      .value()
+      .and_(shipdate.compare(Comparison::less, Expression::literal_date(9131).value()).value())
+      .value();
+  auto by_mail = scan.column(3)
+                   .value()
+                   .compare(Comparison::equal, Expression::literal_string("MAIL").value())
+                   .value();
+  auto rows = scan.filter(in_1994.or_(by_mail).value()).value();
+
+  auto one     = Expression::literal_float64(1).value();
+  auto revenue = rows.column(0)
+                   .value()
+                   .multiply(one.subtract(rows.column(1).value()).value())
+                   .value()
+                   .add(one)
+                   .value();
+  CHECK(revenue.type() == DataType::float64);
+  CHECK(revenue.nullable());
+  NamedExpression columns[] = {{"revenue", revenue}, {"l_shipmode", rows.column(3).value()}};
+  auto projected            = rows.project(columns).value();
+  CHECK(projected.kind() == PlanNodeKind::project);
+  CHECK(projected.input().value().kind() == PlanNodeKind::filter);
+  CHECK(projected.schema().size() == 2);
+  CHECK(projected.schema().field(0).value().name == "revenue");
+  CHECK(projected.schema().field(0).value().type == DataType::float64);
+  CHECK(projected.schema().field(0).value().nullable);
+  CHECK(projected.schema().field(1).value().type == DataType::string);
+
+  // A sum of Float64 is Float64, and an aggregate needs no key.
+  Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
+  auto partial  = projected.aggregate(AggregatePhase::partial, {}, sum).value();
+  CHECK(partial.schema().field(0).value().type == DataType::float64);
+  CHECK(Plan::from_root(partial).value().describe().value() ==
+        "e2 = $0\n"
+        "e4 = 1\n"
+        "e5 = $1\n"
+        "e3 = e4 - e5\n"
+        "e1 = e2 * e3\n"
+        "e0 = e1 + e4\n"
+        "e6 = $3\n"
+        "e10 = $2\n"
+        "e11 = date '1994-01-01'\n"
+        "e9 = e10 >= e11\n"
+        "e13 = date '1995-01-01'\n"
+        "e12 = e10 < e13\n"
+        "e8 = e9 AND e12\n"
+        "e15 = $3\n"
+        "e16 = \"MAIL\"\n"
+        "e14 = e15 = e16\n"
+        "e7 = e8 OR e14\n"
+        "Aggregate partial keys=[] measures=[sum(revenue)]\n"
+        "└─ Project [revenue := e0, l_shipmode := e6]\n"
+        "   └─ Filter(e7)\n"
+        "      └─ Scan lineitem [l_extendedprice, l_discount, l_shipdate, l_shipmode]  "
+        "shards=explicit_splits\n");
+
+  // Operands are not coerced, a connective takes Booleans, and an expression belongs to one node.
+  auto refused = rows.column(0).value().multiply(rows.column(2).value());
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(rows.column(0).value().add(Expression::literal_int64(1).value()).has_value());
+  CHECK_FALSE(shipdate.and_(shipdate).has_value());
+  CHECK_FALSE(scan.project(columns).has_value());
+  CHECK_FALSE(rows.project({}).has_value());
+  NamedExpression twice[] = {{"a", rows.column(0).value()}, {"a", rows.column(1).value()}};
+  CHECK_FALSE(rows.project(twice).has_value());
+  CHECK_FALSE(Expression::literal_float64(std::numeric_limits<double>::infinity()).has_value());
+  CHECK_FALSE(Expression::literal_string(std::string_view("a\0b", 3)).has_value());
+  Measure count[] = {{AggregateFunction::count_star, 0, "cnt"}};
+  CHECK_FALSE(projected.aggregate(AggregatePhase::final, {}, count).has_value());
+}

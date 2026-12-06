@@ -57,7 +57,8 @@ enum {
   SIRIUS_NODE_AGGREGATE          = 4,
   SIRIUS_NODE_EXCHANGE_SINK      = 5,
   SIRIUS_NODE_EXCHANGE_SOURCE    = 6,
-  SIRIUS_NODE_OUTPUT             = 7
+  SIRIUS_NODE_OUTPUT             = 7,
+  SIRIUS_NODE_PROJECT            = 8
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -164,10 +165,75 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_int64(
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_boolean(
   uint32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Float64 literal with no input scope. value is finite; out_expression must
+ * not be NULL.
+ * @code{.c}
+ * sirius_expression *rate = NULL;
+ * sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_float64(
+  double value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Date literal with no input scope: days since 1970-01-01. out_expression
+ * must not be NULL.
+ * @code{.c}
+ * sirius_expression *day = NULL;
+ * sirius_status status = sirius_expression_literal_date(8766, &day, NULL);  // 1994-01-01
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_date(
+  int32_t days, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null String literal with no input scope. text is UTF-8 of text_size bytes
+ * without NUL, and may be empty with text_size 0; out_expression must not be NULL. The literal
+ * owns a copy.
+ * @code{.c}
+ * sirius_expression *mode = NULL;
+ * sirius_status status = sirius_expression_literal_string("MAIL", 4, &mode, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_string(const char* text,
+                                                             size_t text_size,
+                                                             sirius_expression** out_expression,
+                                                             sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of a logical connective. */
+typedef uint32_t sirius_logical;
+enum { SIRIUS_LOGICAL_AND = 0, SIRIUS_LOGICAL_OR = 1 };
+/** Combine two Boolean expressions of compatible scopes with SQL three-valued AND or OR. The
+ * result is Boolean, nullable if either operand is nullable.
+ * @code{.c}
+ * sirius_expression *both = NULL;
+ * sirius_status status = sirius_expression_logical(first, SIRIUS_LOGICAL_AND, second, &both,
+ *                                                  NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_logical(const sirius_expression* left,
+                                                      sirius_logical operation,
+                                                      const sirius_expression* right,
+                                                      sirius_expression** out_expression,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of an arithmetic operation. */
+typedef uint32_t sirius_arithmetic;
+enum { SIRIUS_ARITHMETIC_ADD = 0, SIRIUS_ARITHMETIC_SUBTRACT = 1, SIRIUS_ARITHMETIC_MULTIPLY = 2 };
+/** Add, subtract or multiply two expressions of one type, Int64 or Float64, and of compatible
+ * scopes. Operands are not coerced. The result has the operands' type and is nullable if either
+ * operand is nullable.
+ * @code{.c}
+ * sirius_expression *revenue = NULL;
+ * sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
+ *                                                     discount, &revenue, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_arithmetic(const sirius_expression* left,
+                                                         sirius_arithmetic operation,
+                                                         const sirius_expression* right,
+                                                         sirius_expression** out_expression,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
- * Int64 supports all comparisons; Boolean supports equality and inequality; String supports
- * none. The result is
+ * Int64, Float64, Date and String support all comparisons, strings by byte order; Boolean
+ * supports equality and inequality. The result is
  * Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  * left, right, and out_expression must not be NULL.
  * @code{.c}
@@ -193,6 +259,27 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed descriptor of one output column of a project node: an expression and its name, as
+ * for a field name. */
+typedef struct sirius_named_expression {
+  const sirius_expression* expression;
+  const char* name;
+  size_t name_size;
+} sirius_named_expression;
+/** Compute one output column per expression, in the given order, for each row of the input.
+ * Column references must belong to this exact input node. An output column has its
+ * expression's type and nullability. column_count is at least 1 and names are unique.
+ * @code{.c}
+ * sirius_named_expression columns[] = {{revenue, "revenue", 7}};
+ * sirius_plan_node *projected = NULL;
+ * sirius_status status = sirius_plan_project(filtered, columns, 1, &projected, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_project(const sirius_plan_node* input,
+                                                const sirius_named_expression* columns,
+                                                size_t column_count,
+                                                sirius_plan_node** out_node,
+                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Fixed-width aggregate function selector. */
 typedef uint32_t sirius_aggregate_function;
 enum { SIRIUS_AGGREGATE_COUNT_STAR = 1, SIRIUS_AGGREGATE_SUM = 2 };

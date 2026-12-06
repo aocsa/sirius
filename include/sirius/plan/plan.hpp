@@ -39,7 +39,8 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   aggregate          = SIRIUS_NODE_AGGREGATE,
   exchange_sink      = SIRIUS_NODE_EXCHANGE_SINK,
   exchange_source    = SIRIUS_NODE_EXCHANGE_SOURCE,
-  output             = SIRIUS_NODE_OUTPUT
+  output             = SIRIUS_NODE_OUTPUT,
+  project            = SIRIUS_NODE_PROJECT
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -266,6 +267,95 @@ class Expression {
     return Expression(result);
   }
 
+  /// Create a non-null Float64 literal with no input scope. A value that is not finite
+  /// returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto rate = sirius::Expression::literal_float64(0.05);
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_float64(double value) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_float64(value, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Create a non-null Date literal with no input scope: days since 1970-01-01.
+  /// @code{.cpp}
+  /// auto day = sirius::Expression::literal_date(8766);  // 1994-01-01
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_date(std::int32_t days) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_literal_date(days, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Create a non-null String literal with no input scope. The literal owns a copy of the
+  /// text, which is UTF-8 without NUL.
+  /// @code{.cpp}
+  /// auto mode = sirius::Expression::literal_string("MAIL");
+  /// @endcode
+  [[nodiscard]] static std::expected<Expression, Error> literal_string(
+    std::string_view text) noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_literal_string(text.data(), text.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// SQL three-valued AND of this Boolean expression and another of a compatible scope.
+  /// @code{.cpp}
+  /// auto both = first->and_(*second);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> and_(const Expression& right) const noexcept
+  {
+    return logical(SIRIUS_LOGICAL_AND, right);
+  }
+
+  /// SQL three-valued OR of this Boolean expression and another of a compatible scope.
+  /// @code{.cpp}
+  /// auto either = first->or_(*second);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> or_(const Expression& right) const noexcept
+  {
+    return logical(SIRIUS_LOGICAL_OR, right);
+  }
+
+  /// The sum of this expression and another of the same type, Int64 or Float64. Operands are
+  /// not coerced; other types return ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto total = price->add(*tax);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> add(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_ADD, right);
+  }
+
+  /// This expression minus another of the same type, Int64 or Float64.
+  /// @code{.cpp}
+  /// auto rest = one->subtract(*discount);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> subtract(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_SUBTRACT, right);
+  }
+
+  /// The product of this expression and another of the same type, Int64 or Float64.
+  /// @code{.cpp}
+  /// auto revenue = price->multiply(*discount);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> multiply(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_MULTIPLY, right);
+  }
+
   /// Compare two expressions of the same type. Int64 supports all comparisons.
   /// Booleans support equality and inequality. Strings support none. A NULL operand
   /// gives a NULL result.
@@ -302,9 +392,36 @@ class Expression {
   [[nodiscard]] bool nullable() const noexcept { return sirius_expression_nullable(handle_) != 0; }
 
  private:
+  [[nodiscard]] std::expected<Expression, Error> logical(sirius_logical op,
+                                                         const Expression& right) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status = sirius_expression_logical(handle_, op, right.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+  [[nodiscard]] std::expected<Expression, Error> arithmetic(sirius_arithmetic op,
+                                                            const Expression& right) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_arithmetic(handle_, op, right.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
   explicit Expression(sirius_expression* owned) noexcept : handle_(owned) {}
   sirius_expression* handle_;
   friend class PlanNode;
+};
+/// One output column of PlanNode::project(): its name and the expression that computes it.
+/// @code{.cpp}
+/// sirius::NamedExpression column{"revenue", *revenue};
+/// @endcode
+struct NamedExpression {
+  std::string name;       ///< Output column name.
+  Expression expression;  ///< Computed over the projected node's columns.
 };
 /** @brief An immutable physical operator retaining its schema, input, and predicate.
  * @par Errors
@@ -432,6 +549,34 @@ class PlanNode {
     const auto status        = sirius_plan_filter(handle_, predicate.handle_, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
+  }
+
+  /// Compute one output column per expression, in the given order, for each row of this
+  /// node. Column references must belong to this exact node. No column, a repeated name, or
+  /// an expression of another node returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// sirius::NamedExpression columns[] = {{"revenue", *revenue}};
+  /// auto projected = filtered->project(columns);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> project(
+    std::span<const NamedExpression> columns) const noexcept
+  {
+    try {
+      std::vector<sirius_named_expression> descriptors;
+      descriptors.reserve(columns.size());
+      for (const auto& column : columns)
+        descriptors.push_back({column.expression.handle_, column.name.data(), column.name.size()});
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status =
+        sirius_plan_project(handle_, descriptors.data(), descriptors.size(), &result, &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    } catch (const std::length_error&) {
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    }
   }
 
   /// Compute one phase of a grouped aggregation over this node. The output is the key
