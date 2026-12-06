@@ -133,6 +133,7 @@ struct bound_plan {
 
 struct fragment_spec {
   logical_plan_source plan_source;                   // ClientContext& -> bound_plan, called once
+  operator_source operators;                          // or: ClientContext& -> physical operators
   std::map<stream_id_t, stream_input_spec> inputs;    // schema + expected senders per input
   std::vector<stream_id_t> outputs;                   // outputs[i] = partition i; empty = result
   std::optional<op::partition_spec> partitioning;     // illegal when outputs.size() < 2
@@ -141,7 +142,7 @@ struct fragment_spec {
 };
 ```
 
-**Constructor.** A plan source is required. Empty `outputs` is a `RESULT_COLLECTOR`. More than one
+**Constructor.** Exactly one of `plan_source` and `operators` is required. Empty `outputs` is a `RESULT_COLLECTOR`. More than one
 output requires `partitioning` (a gather to N outputs would leave N-1 empty). `partitioning` on
 fewer than two outputs is rejected, so `declare_output_broadcast()` or `declare_output_hash_key()`
 on 0 or 1 outputs fails at `build()` instead of silently routing every row to one destination.
@@ -149,6 +150,11 @@ on 0 or 1 outputs fails at `build()` instead of silently routing every row to on
 **`build()`** declares the inputs on fresh repositories, runs `plan_source`, generates the
 physical plan, and roots it in a `sirius_physical_streaming_sink` or
 `sirius_physical_materialized_collector`. The root waits in `_plan_root` until `run()`.
+
+With `operators` set, `build()` calls it instead: the caller returns the body as physical
+operators, and nothing binds, optimizes or plans it. The body then runs the operators, in the
+order, that the caller built. `exchange::make_fragment_source()` makes the leaf of an exchange
+input; the inputs are already declared when `operators` runs.
 
 - **No query window.** It holds the query-lifecycle slot (`SlotGuard`) only around
   `create_plan()`, which reads the pinned-table registry, and records that registry's epoch. The
@@ -257,6 +263,57 @@ this worker.
   query. The host calls it on each worker once the query's fragments there have returned, also
   after an abort: `forget()` drops the abort too.
 
+## Instance plans
+
+**Files:** `src/plan/lower_instance_plan.{hpp,cpp}`
+
+An instance plan of the public plan API (`sirius_plan_create_instance()`,
+`sirius::Plan::create_instance()`) is one stage of a host-planned query as one worker runs it.
+`plan::lower_instance_plan(plan, bindings)` turns it into a `fragment_spec`:
+
+| Plan node | Lowered to |
+|---|---|
+| Exchange source | An input with `exchange`: stream id and exchange id are the node's id, the sender count is its sender set's size |
+| Exchange sink | `exchange_output`: a hash on its keys to the ranks of its target set, or a gather to the rank of its one target |
+| Output | A result fragment |
+| Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges |
+| Partial aggregate | `HASH_GROUP_BY`, whose output is the states |
+| Final aggregate | `PARTITION` on the keys under `MERGE_GROUP_BY` of the states |
+| Partial or final aggregate without keys | `UNGROUPED_AGGREGATE`, or `MERGE_AGGREGATE` |
+| Filter | `FILTER` over the predicate as a `sirius::ast::node` |
+| Project | `PROJECTION` over its expressions as `sirius::ast::node`s |
+| Hash join | `HASH_JOIN` with the first input as probe (`children[0]`) and the second as build (`children[1]`), and the planner's `PARTITION` and `CONCAT` under each side (`planner::make_partitioned_join()`) |
+| Sort | `ORDER_BY` under `SORT_KEY_SAMPLE`, `SORT_SAMPLE`, `SORT_PARTITION` and `MERGE_SORT`, as the planner wraps a sort (`planner::make_total_sort()`) |
+
+`instance_bindings` supplies what a plan leaves open: the rank of each worker of a worker set,
+this rank's `exchange_service`, and the host's query number. A rank is the exchange's number for
+a process (`exchange::worker_t`, which the exchange calls a worker); this section says rank to
+keep it apart from the workers of a worker set.
+
+- **Each node becomes the operator it names.** The spec carries an operator source, so the
+  fragment runs no DuckDB binder or optimizer and no plan generator: a stage keeps the operators,
+  the aggregate phase and the order its host stated. A scan stage of TPC-H query 1 runs
+  `GPU_SCAN -> FILTER -> PROJECTION -> HASH_GROUP_BY -> EXCHANGE_SINK`; its final stage runs
+  `EXCHANGE_SOURCE -> PARTITION -> MERGE_GROUP_BY -> EXCHANGE_SINK`.
+- **The two aggregate halves are the planner's.** `HASH_GROUP_BY` is the local half the planner
+  puts under a `PARTITION`, and `MERGE_GROUP_BY` the half above it; the SQL distributed path
+  puts its exchange between the same two.
+- **A scan states its own contract.** A planned scan validates its splits against the contract
+  DuckDB's bind gave it. This one allocates a contract from the plan's schema, with no bound
+  read view, and reads its columns by name.
+- **A join keeps its sides.** The plan says which input builds the hash table, and the lowering
+  swaps nothing: no optimizer picks a build side or a join order.
+- **An average's state is two columns.** A partial `avg` gives its sum and its count, the layout
+  `HASH_GROUP_BY` emits for it, and the final phase reads them in that order.
+- **Expressions are the engine's own tree.** A plan expression becomes a `sirius::ast::node`
+  (reference, constant, comparison, conjunction, arithmetic call) with the type the plan
+  states; no DuckDB expression is bound.
+- **Refused by name:** a single-file scan, and a final aggregate whose input is not its keys
+  followed by one state per measure (the merge halves read by position).
+- **Invalid input:** a plan that is not an instance, a target set without a rank for each of its
+  workers, and a sender set whose workers put two workers on one rank: an exchange source counts
+  the ranks that ended its stream.
+
 ## Embedder API: `sirius::ffi::Context` plus `Fragment`
 
 **Files:** `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp`
@@ -302,6 +359,8 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_stream_bind_catalog.cpp` | `[stream_bind_catalog]` | Catalog verbs |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the workers of one process: hash, gather, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
+| `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange |
+| `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one stage on one worker, and stages on 4 workers (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and a lowered leaf of query 6 is `UNGROUPED_AGGREGATE` over `PROJECTION`, `FILTER` and `GPU_SCAN` |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
