@@ -53,6 +53,8 @@ struct lowered_instance {
 ///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads. Without keys
 ///   the two are an UNGROUPED_AGGREGATE and a MERGE_AGGREGATE.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it.
+/// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
+///   the planner's PARTITION and CONCAT under each side.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of

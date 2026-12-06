@@ -12,6 +12,7 @@
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
+#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_projection.hpp"
@@ -25,6 +26,7 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/bound_result_modifier.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/operator/logical_dummy_scan.hpp>
 
 #include <algorithm>
 #include <array>
@@ -98,6 +100,12 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     return std::make_unique<ast::node>(
       ast::function_call{functions[operation->operation], std::move(arguments), std::move(type)});
   }
+  if (auto chosen = std::get_if<ir::choice>(&expression.value)) {
+    std::vector<ast::case_expr::when_then> cases;
+    cases.push_back({to_ast(*chosen->condition), to_ast(*chosen->then)});
+    return std::make_unique<ast::node>(
+      ast::case_expr{std::move(cases), to_ast(*chosen->otherwise), std::move(type)});
+  }
   sirius::value literal;
   if (auto value = std::get_if<int64_t>(&expression.value)) {
     literal = *value;
@@ -123,7 +131,8 @@ const char* node_name(const sirius_plan_node& node)
                              "ExchangeSource",
                              "Output",
                              "Project",
-                             "Sort"};
+                             "Sort",
+                             "HashJoin"};
   return names[node.value.index()];
 }
 
@@ -196,6 +205,10 @@ void check_node(const sirius_plan_node& node,
   }
   if (auto sort = std::get_if<ir::sort>(&node.value)) {
     return check_node(*sort->input, bindings, inputs);
+  }
+  if (auto join = std::get_if<ir::hash_join>(&node.value)) {
+    check_node(*join->probe, bindings, inputs);
+    return check_node(*join->build, bindings, inputs);
   }
   throw sirius::not_implemented_exception(std::string("lower_instance_plan: ") + node_name(node) +
                                           " is not supported in a stage body");
@@ -381,6 +394,35 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     order->children.push_back(node_operator(*sort->input, build));
     return planner::make_total_sort(std::move(order),
                                     build.sirius.get_config().get_operator_params());
+  }
+  if (auto join = std::get_if<ir::hash_join>(&node.value)) {
+    // The join takes its output types from a logical operator and nothing else from it.
+    duckdb::LogicalDummyScan output(duckdb::TableIndex(0));
+    output.types = sirius::to_duckdb_vec(logical_types(*node.schema));
+    duckdb::vector<sirius::join_condition> conditions;
+    for (std::size_t i = 0; i < join->probe_keys.size(); ++i) {
+      sirius::join_condition condition;
+      condition.left  = column(*join->probe->schema, join->probe_keys[i]);
+      condition.right = column(*join->build->schema, join->build_keys[i]);
+      conditions.push_back(std::move(condition));
+    }
+    const auto& params = build.sirius.get_config().get_operator_params();
+    // children[0] probes and children[1] builds: the sides stay as the plan states them.
+    auto joined =
+      duckdb::make_uniq<op::sirius_physical_hash_join>(output,
+                                                       node_operator(*join->probe, build),
+                                                       node_operator(*join->build, build),
+                                                       std::move(conditions),
+                                                       duckdb::JoinType::INNER,
+                                                       duckdb::vector<std::size_t>{},
+                                                       duckdb::vector<std::size_t>{},
+                                                       duckdb::vector<sirius::logical_type>{},
+                                                       0,
+                                                       params.max_build_hash_table_bytes,
+                                                       op::dynamic_filter_publish_plan{},
+                                                       params.hash_partition_bytes,
+                                                       params.max_broadcast_join_size);
+    return planner::make_partitioned_join(std::move(joined), params, &build.sirius);
   }
   const auto& aggregate = std::get<ir::aggregate>(node.value);
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);

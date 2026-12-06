@@ -43,6 +43,7 @@ class read_view_registry;
 }
 
 namespace duckdb {
+class SiriusContext;
 class ClientContext;
 class Expression;
 class FunctionData;
@@ -98,6 +99,13 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
 /// total order (key sampling, range partitioning and a merge), as the planner wraps a sort.
 [[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_total_sort(
   duckdb::unique_ptr<op::sirius_physical_operator> order_by, const operator_params& op_params);
+
+/// @p join, a HASH_JOIN over its probe (children[0]) and build (children[1]) inputs, with the
+/// PARTITION and CONCAT the planner puts under each side, bound to the join.
+[[nodiscard]] duckdb::unique_ptr<op::sirius_physical_operator> make_partitioned_join(
+  duckdb::unique_ptr<op::sirius_physical_operator> join,
+  const operator_params& op_params,
+  duckdb::SiriusContext* compressed_materialization_observer);
 
 struct scan_contract_provenance {
   std::optional<uint64_t> window_id;

@@ -20,7 +20,7 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * The initial subset supports one leaf, a Parquet scan (of a local file, of an S3 object or of a
+ * The initial subset supports leaves, a Parquet scan (of a local file, of an S3 object or of a
  * list of byte-range splits of local files) or an exchange source, followed by filters and
  * aggregates, and optionally ended by a terminal: an exchange sink or a named output. Each node
  * retains its input. Nodes are never fused or reordered. Operator-specific properties and
@@ -59,7 +59,8 @@ enum {
   SIRIUS_NODE_EXCHANGE_SOURCE    = 6,
   SIRIUS_NODE_OUTPUT             = 7,
   SIRIUS_NODE_PROJECT            = 8,
-  SIRIUS_NODE_SORT               = 9
+  SIRIUS_NODE_SORT               = 9,
+  SIRIUS_NODE_HASH_JOIN          = 10
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -260,6 +261,19 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Choose between two expressions of one type and of compatible scopes: then where the Boolean
+ * condition is true, otherwise where it is false or NULL. The result has that type and is
+ * nullable if either choice is.
+ * @code{.c}
+ * sirius_expression *urgent = NULL;
+ * sirius_status status = sirius_expression_case(is_urgent, one, zero, &urgent, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_expression* condition,
+                                                   const sirius_expression* then,
+                                                   const sirius_expression* otherwise,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Borrowed descriptor of one output column of a project node: an expression and its name, as
  * for a field name. */
 typedef struct sirius_named_expression {
@@ -396,6 +410,33 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Join two inputs on equal keys with a hash table of the second input, the build side; the
+ * first input, the probe side, is matched against it. The node is an inner join: its rows are
+ * the pairs whose keys are equal and not NULL. probe_keys[i] and build_keys[i] are zero-based
+ * columns of one type, and key_count is at least 1. The output is the probe's columns, then
+ * the build's; their names are unique together. The two sides are not swapped.
+ * @code{.c}
+ * size_t order_key = 0, line_key = 0;
+ * sirius_plan_node *joined = NULL;
+ * sirius_status status = sirius_plan_hash_join(orders, lines, &order_key, &line_key, 1,
+ *                                              &joined, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
+                                                  const sirius_plan_node* build,
+                                                  const size_t* probe_keys,
+                                                  const size_t* build_keys,
+                                                  size_t key_count,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrow the build input of a hash join; NULL for any other node. sirius_plan_node_input()
+ * returns its probe input. The returned node is owned by node.
+ * @code{.c}
+ * sirius_plan_node *build = sirius_plan_node_build_input(joined);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_plan_node* sirius_plan_node_build_input(const sirius_plan_node* node)
+  SIRIUS_C_NOEXCEPT;
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
  * its NULLs go. descending and nulls_first are exactly 0 or 1. */
 typedef struct sirius_sort_key {
@@ -450,8 +491,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a filter, aggregate, exchange sink or output; NULL for a scan, an
- * exchange source or a NULL node. The returned node is
+/** Borrow the input of a node that has one, or the probe input of a hash join; NULL for a
+ * scan, an exchange source or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);

@@ -355,3 +355,64 @@ TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort 
   SortKey outside[] = {{3}};
   CHECK_FALSE(final_rows.sort(outside).has_value());
 }
+
+TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks by a condition",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, false},
+                              {"o_orderpriority", DataType::string, true}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, false},
+                              {"l_shipmode", DataType::string, true}};
+  ScanSplit order_splits[] = {{"orders.parquet", 0, 100}};
+  ScanSplit line_splits[]  = {{"lineitem.parquet", 0, 100}};
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  auto lines =
+    PlanNode::scan_parquet_splits("lineitem", line_splits, Schema::create(line_fields).value())
+      .value();
+  std::size_t key[] = {0};
+  auto joined       = orders.hash_join(lines, key, key).value();
+  CHECK(joined.kind() == PlanNodeKind::hash_join);
+  REQUIRE(joined.schema().size() == 4);
+  CHECK(joined.schema().field(1).value().name == "o_orderpriority");
+  CHECK(joined.schema().field(2).value().name == "l_orderkey");
+  CHECK(joined.input().value().schema().field(0).value().name == "o_orderkey");
+  CHECK(joined.build_input().value().schema().field(0).value().name == "l_orderkey");
+  CHECK_FALSE(orders.build_input().has_value());
+
+  auto urgent = joined.column(1)
+                  .value()
+                  .compare(Comparison::equal, Expression::literal_string("1-URGENT").value())
+                  .value();
+  auto counted =
+    urgent.choose(Expression::literal_int64(1).value(), Expression::literal_int64(0).value())
+      .value();
+  CHECK(counted.type() == DataType::int64);
+  CHECK_FALSE(counted.nullable());
+  NamedExpression columns[] = {{"l_shipmode", joined.column(3).value()}, {"high", counted}};
+  CHECK(Plan::from_root(joined.project(columns).value()).value().describe().value() ==
+        "e0 = $3\n"
+        "e3 = $1\n"
+        "e4 = \"1-URGENT\"\n"
+        "e2 = e3 = e4\n"
+        "e5 = 1\n"
+        "e6 = 0\n"
+        "e1 = CASE WHEN e2 THEN e5 ELSE e6 END\n"
+        "Project [l_shipmode := e0, high := e1]\n"
+        "└─ HashJoin inner [o_orderkey] = build [l_orderkey]\n"
+        "   ├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "   └─ Scan lineitem [l_orderkey, l_shipmode]  shards=explicit_splits\n");
+
+  // Keys pair up by position and type, and a column name belongs to one side.
+  std::size_t text_key[] = {1};
+  CHECK_FALSE(orders.hash_join(lines, key, {}).has_value());
+  CHECK_FALSE(orders.hash_join(lines, {}, {}).has_value());
+  CHECK_FALSE(orders.hash_join(lines, key, text_key).has_value());
+  CHECK_FALSE(orders.hash_join(orders, key, key).has_value());
+  CHECK_FALSE(
+    urgent.choose(Expression::literal_int64(1).value(), Expression::literal_float64(0).value())
+      .has_value());
+  CHECK_FALSE(counted.choose(counted, counted).has_value());
+}

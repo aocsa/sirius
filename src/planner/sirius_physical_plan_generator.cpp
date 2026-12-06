@@ -2108,6 +2108,15 @@ bool physical_sidecars_enabled(duckdb::ClientContext& context)
 
 }  // namespace
 
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_partitioned_join(
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> join,
+  const sirius::operator_params& op_params,
+  duckdb::SiriusContext* compressed_materialization_observer)
+{
+  wrap_join(*join, op_params, compressed_materialization_observer);
+  return join;
+}
+
 duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_total_sort(
   duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_by,
   const sirius::operator_params& op_params)

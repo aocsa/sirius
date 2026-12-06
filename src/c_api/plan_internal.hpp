@@ -55,6 +55,11 @@ struct arithmetic {
   owner<sirius_expression> right;
   sirius_arithmetic operation;
 };
+struct choice {
+  owner<sirius_expression> condition;
+  owner<sirius_expression> then;
+  owner<sirius_expression> otherwise;
+};
 struct local_file {
   std::string path;
 };
@@ -97,6 +102,12 @@ struct sort_key {
 struct sort {
   owner<sirius_plan_node> input;
   std::vector<sort_key> keys;
+};
+struct hash_join {
+  owner<sirius_plan_node> probe;
+  owner<sirius_plan_node> build;
+  std::vector<size_t> probe_keys;
+  std::vector<size_t> build_keys;
 };
 struct measure {
   sirius_aggregate_function function;
@@ -155,7 +166,8 @@ struct sirius_expression {
                                   sirius::c_api::plan::date,
                                   std::string,
                                   sirius::c_api::plan::logical,
-                                  sirius::c_api::plan::arithmetic>;
+                                  sirius::c_api::plan::arithmetic,
+                                  sirius::c_api::plan::choice>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;
@@ -180,7 +192,8 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::exchange_source,
                                   sirius::c_api::plan::output,
                                   sirius::c_api::plan::project,
-                                  sirius::c_api::plan::sort>;
+                                  sirius::c_api::plan::sort,
+                                  sirius::c_api::plan::hash_join>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

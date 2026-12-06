@@ -41,7 +41,8 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   exchange_source    = SIRIUS_NODE_EXCHANGE_SOURCE,
   output             = SIRIUS_NODE_OUTPUT,
   project            = SIRIUS_NODE_PROJECT,
-  sort               = SIRIUS_NODE_SORT
+  sort               = SIRIUS_NODE_SORT,
+  hash_join          = SIRIUS_NODE_HASH_JOIN
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -340,6 +341,22 @@ class Expression {
   [[nodiscard]] std::expected<Expression, Error> or_(const Expression& right) const noexcept
   {
     return logical(SIRIUS_LOGICAL_OR, right);
+  }
+
+  /// This Boolean expression's choice between two expressions of one type: @p then where it
+  /// is true, @p otherwise where it is false or NULL.
+  /// @code{.cpp}
+  /// auto urgent = is_urgent->choose(*one, *zero);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> choose(const Expression& then,
+                                                        const Expression& otherwise) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_case(handle_, then.handle_, otherwise.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
   }
 
   /// The sum of this expression and another of the same type, Int64 or Float64. Operands are
@@ -683,6 +700,48 @@ class PlanNode {
                                                     &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
+  }
+
+  /// Inner hash join of this node, the probe side, with @p build, whose rows make the hash
+  /// table. Row pairs with equal, non-NULL keys are joined; the sides are not swapped. The
+  /// output is this node's columns, then the build's. Key spans of different sizes or no key,
+  /// a key out of range, keys of different types, or a column name on both sides returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// std::size_t order_key[] = {0}, line_key[] = {0};
+  /// auto joined = orders->hash_join(*lines, order_key, line_key);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> hash_join(
+    const PlanNode& build,
+    std::span<const std::size_t> probe_keys,
+    std::span<const std::size_t> build_keys) const noexcept
+  {
+    if (probe_keys.size() != build_keys.size())
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_hash_join(handle_,
+                                              build.handle_,
+                                              probe_keys.data(),
+                                              build_keys.data(),
+                                              probe_keys.size(),
+                                              &result,
+                                              &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Share ownership of the build input of a hash join, or return an empty optional for any
+  /// other node. input() returns a join's probe input.
+  /// @code{.cpp}
+  /// auto build = joined->build_input();
+  /// @endcode
+  [[nodiscard]] std::optional<PlanNode> build_input() const noexcept
+  {
+    auto* borrowed = sirius_plan_node_build_input(handle_);
+    if (!borrowed) return std::nullopt;
+    sirius_plan_node_retain(borrowed);
+    return PlanNode(borrowed);
   }
 
   /// Order this node's rows by the keys, the first key most significant. The result keeps

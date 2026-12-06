@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <utils/sirius_test_env.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -80,6 +81,11 @@ struct tpch_files {
       "' (FORMAT parquet, ROW_GROUP_SIZE 60000)");
     INFO(copied->GetError());
     REQUIRE_FALSE(copied->HasError());
+    auto const orders_copied =
+      con.Query("COPY (SELECT o_orderkey, o_orderpriority FROM read_parquet('" + source +
+                "/orders.parquet')) TO '" + orders() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
+    INFO(orders_copied->GetError());
+    REQUIRE_FALSE(orders_copied->HasError());
   }
   ~tpch_files()
   {
@@ -90,6 +96,7 @@ struct tpch_files {
   tpch_files& operator=(const tpch_files&) = delete;
 
   [[nodiscard]] std::string lineitem() const { return (directory / "lineitem.parquet").string(); }
+  [[nodiscard]] std::string orders() const { return (directory / "orders.parquet").string(); }
 };
 
 const tpch_files& tpch()
@@ -335,6 +342,108 @@ std::vector<std::vector<duckdb::Value>> q1_expected()
                "ORDER BY l_returnflag, l_linestatus"));
 }
 
+// ---- Query 12: lineitem joined to orders, two conditional counts by l_shipmode.
+
+sirius::PlanNode q12_orders(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_orderkey", DataType::int64, true},
+                     {"o_orderpriority", DataType::string, true}};
+  return PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+}
+
+/// The lineitem rows of query 12, as (l_orderkey, l_shipmode).
+sirius::PlanNode q12_lineitem(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_orderkey", DataType::int64, true},
+                     {"l_shipmode", DataType::string, true},
+                     {"l_shipdate", DataType::date, true},
+                     {"l_commitdate", DataType::date, true},
+                     {"l_receiptdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto column = [&](std::size_t index) { return scan.column(index).value(); };
+  auto text   = [](std::string_view value) { return Expression::literal_string(value).value(); };
+  auto date   = [](std::int32_t days) { return Expression::literal_date(days).value(); };
+  auto kept   = column(1)
+                .compare(Comparison::equal, text("MAIL"))
+                .value()
+                .or_(column(1).compare(Comparison::equal, text("SHIP")).value())
+                .value()
+                .and_(column(3).compare(Comparison::less, column(4)).value())
+                .value()
+                .and_(column(2).compare(Comparison::less, column(3)).value())
+                .value()
+                .and_(column(4).compare(Comparison::greater_equal, date(k1994)).value())
+                .value()
+                .and_(column(4).compare(Comparison::less, date(k1995)).value())
+                .value();
+  auto rows                      = scan.filter(kept).value();
+  NamedExpression kept_columns[] = {{"l_orderkey", rows.column(0).value()},
+                                    {"l_shipmode", rows.column(1).value()}};
+  return rows.project(kept_columns).value();
+}
+
+/// orders probes a hash table of the filtered lineitem, as the frontend planned it, and each
+/// joined row adds to one of two counts of its ship mode.
+sirius::PlanNode q12_partial(const sirius::PlanNode& orders, const sirius::PlanNode& lineitem)
+{
+  using namespace sirius;
+  std::size_t order_key[] = {0};
+  std::size_t line_key[]  = {0};
+  auto joined             = orders.hash_join(lineitem, order_key, line_key).value();
+  auto text     = [](std::string_view value) { return Expression::literal_string(value).value(); };
+  auto priority = joined.column(1).value();
+  auto high     = priority.compare(Comparison::equal, text("1-URGENT"))
+                .value()
+                .or_(priority.compare(Comparison::equal, text("2-HIGH")).value())
+                .value();
+  auto low = priority.compare(Comparison::not_equal, text("1-URGENT"))
+               .value()
+               .and_(priority.compare(Comparison::not_equal, text("2-HIGH")).value())
+               .value();
+  auto one                  = Expression::literal_int64(1).value();
+  auto zero                 = Expression::literal_int64(0).value();
+  NamedExpression columns[] = {{"l_shipmode", joined.column(3).value()},
+                               {"high_line", high.choose(one, zero).value()},
+                               {"low_line", low.choose(one, zero).value()}};
+  std::size_t keys[]        = {0};
+  Measure measures[]        = {{AggregateFunction::sum, 1, "high_line_count"},
+                               {AggregateFunction::sum, 2, "low_line_count"}};
+  return joined.project(columns).value().aggregate(AggregatePhase::partial, keys, measures).value();
+}
+
+sirius::PlanNode q12_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::sum, 1, "high_line_count"},
+                        {AggregateFunction::sum, 2, "low_line_count"}};
+  return states.aggregate(AggregatePhase::final, keys, measures).value();
+}
+
+sirius::PlanNode q12_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{0}};
+  return rows.sort(keys).value();
+}
+
+std::vector<std::vector<duckdb::Value>> q12_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query(
+    "SELECT l_shipmode, "
+    "sum(CASE WHEN o_orderpriority = '1-URGENT' OR o_orderpriority = '2-HIGH' THEN 1 ELSE 0 END), "
+    "sum(CASE WHEN o_orderpriority <> '1-URGENT' AND o_orderpriority <> '2-HIGH' THEN 1 ELSE 0 "
+    "END) FROM read_parquet('" +
+    tpch().orders() + "'), read_parquet('" + tpch().lineitem() +
+    "') WHERE o_orderkey = l_orderkey AND l_shipmode IN ('MAIL', 'SHIP') AND "
+    "l_commitdate < l_receiptdate AND l_shipdate < l_commitdate AND "
+    "l_receiptdate >= DATE '1994-01-01' AND l_receiptdate < DATE '1995-01-01' "
+    "GROUP BY l_shipmode ORDER BY l_shipmode"));
+}
+
 /// @p actual equals @p expected row by row: strings and integers exactly, doubles closely.
 void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
                 const std::vector<std::vector<duckdb::Value>>& expected)
@@ -490,4 +599,125 @@ TEST_CASE("TPC-H query 1 as stages on 4 workers returns DuckDB's rows", "[plan][
   check_rows(
     run_stages(stages, 4, {{"scan", {0, 1, 2, 3}}, {"final", {0, 1, 2, 3}}, {"root", {1}}}, 12),
     q1_expected());
+}
+
+TEST_CASE("TPC-H query 12 as a plan on one worker returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  auto const one = WorkerSet::create("all", 1).value();
+  auto const whole =
+    q12_sorted(q12_final(q12_partial(q12_orders({share_of(tpch().orders(), 0, 1)}),
+                                     q12_lineitem({share_of(tpch().lineitem(), 0, 1)}))));
+  auto const plan = Plan::create_instance("S1", one.at(0), whole.output("result").value()).value();
+
+  // The sides of the join are the plan's: orders, read as it is, probes; the filtered lineitem
+  // builds. The lowering swaps nothing.
+  {
+    auto con = engine_connection();
+    con.BeginTransaction();
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    auto const* join = body.get();
+    while (join->type != T::HASH_JOIN) {
+      REQUIRE(join->children.size() == 1);
+      join = join->children[0].get();
+    }
+    REQUIRE(join->children.size() == 2);
+    auto const probe = operator_types(*join->children[0]);
+    auto const build = operator_types(*join->children[1]);
+    CHECK(probe.back() == T::GPU_SCAN);
+    CHECK(std::find(probe.begin(), probe.end(), T::FILTER) == probe.end());
+    CHECK(build.back() == T::GPU_SCAN);
+    CHECK(std::find(build.begin(), build.end(), T::FILTER) != build.end());
+    con.Rollback();
+  }
+
+  std::vector<stage> stages;
+  stages.push_back({plan, 0, false});
+  auto const expected = q12_expected();
+  REQUIRE(expected.size() == 2);
+  check_rows(run_stages(stages, 1, {}, 121), expected);
+}
+
+TEST_CASE("TPC-H query 12 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for it: 4 scans of orders and 4 of lineitem, each
+  // hashed on the order key to 4 joins with the partial counts, hashed on the ship mode to 4
+  // final counts, gathered to the root, which sorts (see query 1).
+  auto const order_scans = WorkerSet::create("orders", 4).value();
+  auto const line_scans  = WorkerSet::create("lineitem", 4).value();
+  auto const joins       = WorkerSet::create("join", 4).value();
+  auto const finals      = WorkerSet::create("final", 4).value();
+  auto const root        = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> orders;
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const scan = q12_orders({share_of(tpch().orders(), worker, 4)});
+    orders          = scan.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             order_scans.at(worker),
+                             scan.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q12_lineitem({share_of(tpch().lineitem(), worker, 4)});
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             line_scans.at(worker),
+                             rows.exchange_sink(2, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q12_partial(PlanNode::exchange_source(1, *orders, order_scans, "S1").value(),
+                  PlanNode::exchange_source(2, *lines, line_scans, "S2").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             joins.at(worker),
+                             partial.exchange_sink(3, Exchange::hash({0}, finals), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> merged;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const counts = q12_final(PlanNode::exchange_source(3, *states, joins, "S3").value());
+    merged            = counts.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S4", finals.at(worker), counts.exchange_sink(4, Exchange::gather(root), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const sorted = q12_sorted(PlanNode::exchange_source(4, *merged, finals, "S4").value());
+  stages.push_back(
+    {Plan::create_instance("S5", root.at(0), sorted.output("result").value()).value(), 3, true});
+
+  auto const text = stages[8].plan.describe().value();
+  INFO(text);
+  CHECK(
+    text.contains("      └─ HashJoin inner [o_orderkey] = build [l_orderkey]\n"
+                  "         ├─ ExchangeSource x1 <- S1 senders=[orders#0..3]\n"
+                  "         └─ ExchangeSource x2 <- S2 senders=[lineitem#0..3]\n"));
+
+  check_rows(run_stages(stages,
+                        4,
+                        {{"orders", {0, 1, 2, 3}},
+                         {"lineitem", {0, 1, 2, 3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"root", {3}}},
+                        122),
+             q12_expected());
 }
