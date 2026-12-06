@@ -887,7 +887,23 @@ TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][pl
         "   └─ Scan FILES [RainToday, MinTemp]  shards=explicit_splits\n");
 
   CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {count}).first == SIRIUS_SUCCESS);
-  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {1, 0}, {}).first == SIRIUS_SUCCESS);
+  // Keys and no measure: the distinct keys, in every phase. The keys are the state.
+  auto [keys_status, distinct] = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {1, 0}, {});
+  REQUIRE(keys_status == SIRIUS_SUCCESS);
+  auto* distinct_keys = sirius_plan_node_schema(distinct.get());
+  REQUIRE(sirius_schema_field_count(distinct_keys) == 2);
+  REQUIRE(sirius_schema_field(distinct_keys, 0, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "MinTemp");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  auto [merged_status, merged_keys] = aggregate(distinct.get(), SIRIUS_AGGREGATE_FINAL, {0, 1}, {});
+  REQUIRE(merged_status == SIRIUS_SUCCESS);
+  CHECK(sirius_schema_field_count(sirius_plan_node_schema(merged_keys.get())) == 2);
+  CHECK(std::string(sirius_plan_describe(plan(merged_keys.get()).get())) ==
+        "Aggregate final keys=[MinTemp, RainToday] measures=[]\n"
+        "└─ Aggregate partial keys=[MinTemp, RainToday] measures=[]\n"
+        "   └─ Scan FILES [RainToday, MinTemp]  shards=explicit_splits\n");
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {0}, {}).first == SIRIUS_SUCCESS);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_SINGLE, {}, {}).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(aggregate(nullptr, SIRIUS_AGGREGATE_PARTIAL, {0}, {count}).first ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(aggregate(leaf.get(), 0, {0}, {count}).first == SIRIUS_INVALID_ARGUMENT);
@@ -1003,6 +1019,75 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
         SIRIUS_INVALID_ARGUMENT);
   CHECK(raw == nullptr);
   CHECK(sirius_expression_literal_int32(0, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's columns",
+          "[public_plan][plan]")
+{
+  const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                       {"o_orderpriority", 15, SIRIUS_TYPE_STRING, 1}};
+  const sirius_field line_fields[]  = {{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                       {"l_shipmode", 10, SIRIUS_TYPE_STRING, 1}};
+  const sirius_scan_split split     = {"part-0.parquet", 14, 0, 100};
+  auto table                        = [&](const char* name, const sirius_field* fields) {
+    sirius_schema* raw_schema = nullptr;
+    REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+    schema_handle columns(raw_schema, sirius_schema_release);
+    sirius_plan_node* out = nullptr;
+    REQUIRE(sirius_plan_scan_parquet_splits(
+              name, std::string(name).size(), &split, 1, columns.get(), &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto orders      = table("orders", order_fields);
+  auto lines       = table("lineitem", line_fields);
+  const size_t key = 0;
+  auto join        = [&](const sirius_plan_node* build, sirius_join_type type) {
+    sirius_plan_node* out = nullptr;
+    auto status = sirius_plan_hash_join(orders.get(), build, type, &key, &key, 1, &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+
+  auto [inner_status, inner] = join(lines.get(), SIRIUS_JOIN_INNER);
+  REQUIRE(inner_status == SIRIUS_SUCCESS);
+  CHECK(sirius_schema_field_count(sirius_plan_node_schema(inner.get())) == 4);
+  CHECK(std::string(sirius_plan_describe(plan(inner.get()).get())) ==
+        "HashJoin inner [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan lineitem [l_orderkey, l_shipmode]  shards=explicit_splits\n");
+
+  // The orders that have a line: the probe's columns, as the probe declares them.
+  auto [semi_status, semi] = join(lines.get(), SIRIUS_JOIN_LEFT_SEMI);
+  REQUIRE(semi_status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(semi.get()) == SIRIUS_NODE_HASH_JOIN);
+  CHECK(sirius_plan_node_input(semi.get()) == orders.get());
+  CHECK(sirius_plan_node_build_input(semi.get()) == lines.get());
+  auto* kept = sirius_plan_node_schema(semi.get());
+  REQUIRE(sirius_schema_field_count(kept) == 2);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(kept, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "o_orderpriority");
+  CHECK(observed.type == SIRIUS_TYPE_STRING);
+  CHECK(std::string(sirius_plan_describe(plan(semi.get()).get())) ==
+        "HashJoin left_semi [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan lineitem [l_orderkey, l_shipmode]  shards=explicit_splits\n");
+
+  // The build's names are not in a semi join's output, so they may be the probe's.
+  CHECK(join(orders.get(), SIRIUS_JOIN_INNER).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(join(orders.get(), SIRIUS_JOIN_LEFT_SEMI).first == SIRIUS_SUCCESS);
+
+  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_LEFT_SEMI + 1u}) {
+    sirius_plan_node* out = nullptr;
+    sirius_error* error   = nullptr;
+    CHECK(sirius_plan_hash_join(orders.get(), lines.get(), unknown, &key, &key, 1, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    CHECK(std::string(sirius_error_message(error), sirius_error_message_size(error)) ==
+          "Unknown join type");
+    sirius_error_destroy(error);
+  }
 }
 
 TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[public_plan][plan]")

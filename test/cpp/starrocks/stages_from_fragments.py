@@ -20,10 +20,16 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 "mode": "broadcast" (one destination is "gather"); and an inner join's condition beyond its
 equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
 
+A join is an inner join or a left semi join ("type"); its first child probes and its second
+builds, as StarRocks runs it. A left semi join's output is its probe's columns.
+
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 A SELECT_NODE is a filter over its child.
 An AGGREGATION_NODE that finalizes functions that do not merge computes final values from raw
 rows: its "phase" is "single".
+An AGGREGATION_NODE without functions gives its distinct keys ("measures" is empty). It is
+"partial" where it does not finalize, "final" where it finalizes what an exchange brings from
+such a partial aggregate, and "single" where it finalizes anything else.
 An INT column is an int32. An integer literal is an int64, or an int32 where it is compared
 with an int32.
 """
@@ -519,16 +525,20 @@ IGNORED_AGG = {
     "interpolate_passthrough",
     "enable_pipeline_share_limit",
 }
-# output_columns names the slots a parent reads; the join here outputs every input column.
+# output_columns names the slots a parent reads; the join here outputs every input column, or
+# every probe column for a left semi join. partition_exprs names the probe columns a bucket
+# shuffle hashes its inputs on; the sinks that feed the join say the same.
 IGNORED_JOIN = {
     "is_push_down",
     "sql_join_predicates",
     "build_runtime_filters",
     "build_runtime_filters_from_planner",
     "distribution_mode",
+    "partition_exprs",
     "output_columns",
     "enable_partition_hash_join",
 }
+JOIN_TYPE = {"INNER_JOIN": "inner", "LEFT_SEMI_JOIN": "left_semi"}
 # per_pipeline lets each pipeline keep its own first rows; a top-N that keeps the first rows of
 # them all returns no row that this one would drop from the query's result.
 IGNORED_SORT = {
@@ -650,7 +660,8 @@ class Instance:
 
 class Translator:
     """Translates the plan of one fragment instance. `exchange_input(node id)` gives
-    (sender set name, sender instance count, sender output columns, sender sink)."""
+    (sender set name, sender instance count, sender output columns, sender sink, sender NODE).
+    """
 
     def __init__(self, instance, exchange_input):
         self.inst = instance
@@ -953,10 +964,20 @@ class Translator:
                     f"{at}: aggregate function {name} (or its DISTINCT form) is not supported"
                 )
             functions.append((name, call["agg_expr"]["is_merge_agg"], args, at))
-        if not functions:
-            die(f"{where}: an aggregate without measures is not supported")
+        keys = [tree_of(g["nodes"], where) for g in agg["grouping_exprs"] or []]
         merges = {merge for _, merge, _, _ in functions}
-        if merges == {False} and not agg["need_finalize"]:
+        if not functions:
+            # The distinct keys. No function says whether it merges, so the input does: the
+            # aggregate is final where an exchange brings it the keys of a partial one.
+            if not keys:
+                die(f"{where}: an aggregate without keys and measures is not supported")
+            if not agg["need_finalize"]:
+                phase, out_tuple = "partial", agg["intermediate_tuple_id"]
+            elif self.partial_keys(child):
+                phase, out_tuple = "final", agg["output_tuple_id"]
+            else:
+                phase, out_tuple = "single", agg["output_tuple_id"]
+        elif merges == {False} and not agg["need_finalize"]:
             phase, out_tuple = "partial", agg["intermediate_tuple_id"]
         elif merges == {True} and agg["need_finalize"]:
             phase, out_tuple = "final", agg["output_tuple_id"]
@@ -968,7 +989,6 @@ class Translator:
                 f"{where}: merge={sorted(merges)} with need_finalize={agg['need_finalize']} "
                 "is not a partial, a final or a one-phase aggregate"
             )
-        keys = [tree_of(g["nodes"], where) for g in agg["grouping_exprs"] or []]
         out_slots = [s["id"] for s in self.inst.tuple_slots(out_tuple, where)]
         if node["row_tuples"] != [out_tuple] or len(out_slots) != len(keys) + len(
             functions
@@ -991,6 +1011,17 @@ class Translator:
             )
         return self.from_rows(
             child, cols, keys, functions, out_slots, measure_slots, phase, where
+        )
+
+    def partial_keys(self, child):
+        """Whether `child` is an exchange fed by a partial aggregate without measures."""
+        if child["op"] != "exchange_source":
+            return False
+        sender = self.exchange_input(child["exchange"])[4]
+        return (
+            sender["op"] == "aggregate"
+            and sender["phase"] == "partial"
+            and not sender["measures"]
         )
 
     def from_rows(
@@ -1140,8 +1171,10 @@ class Translator:
             {"join_op", "eq_join_conjuncts", "other_join_conjuncts"},
             IGNORED_JOIN,
         )
-        if enum_name(join["join_op"], "TJoinOp", where) != "INNER_JOIN":
-            die(f"{where}: only an inner join is supported")
+        join_op = enum_name(join["join_op"], "TJoinOp", where)
+        if join_op not in JOIN_TYPE:
+            die(f"{where}: a {join_op} is not supported")
+        kind = JOIN_TYPE[join_op]
         if join.get("build_runtime_filters"):
             note(where, "runtime filter builds are left out")
         probe_keys, build_keys = [], []
@@ -1162,14 +1195,23 @@ class Translator:
             die(f"{where}: a join without an equality is not supported")
         out = {
             "op": "join",
+            "type": kind,
             "probe": probe,
             "build": build,
             "probe_keys": probe_keys,
             "build_keys": build_keys,
         }
-        cols = copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+        cols = copy.deepcopy(probe_cols)
+        if kind == "inner":
+            cols += copy.deepcopy(build_cols)
         if join.get("other_join_conjuncts"):
-            # For an inner join, which this is, the filter keeps the rows the join would.
+            # Only for an inner join does a filter above it keep the rows the join would: a
+            # left semi join's output has no build columns for the filter to read.
+            if kind != "inner":
+                die(
+                    f"{where}: a {kind} join's condition beyond its equalities is not "
+                    "supported"
+                )
             note(
                 where,
                 "the join's condition beyond its equalities is written as a filter above "
@@ -1259,7 +1301,7 @@ class Translator:
         )
         if exchange.get("offset") not in (None, 0):
             die(f"{where}: an offset is not supported")
-        sender_set, sender_count, cols, sink = self.exchange_input(node["node_id"])
+        sender_set, sender_count, cols, sink, _ = self.exchange_input(node["node_id"])
         cols = copy.deepcopy(cols)
         senders = inst.params["per_exch_num_senders"].get(str(node["node_id"]))
         if senders != sender_count:
@@ -1451,6 +1493,7 @@ class Query:
             len(sender.instances),
             sender.results[0][1],
             sender.sink["stream_sink"],
+            sender.results[0][0],
         )
 
     def translate(self, fragment):
@@ -1625,7 +1668,10 @@ def show_node(node):
             f"probe.{probe_names[p]}=build.{build_names[b]}"
             for p, b in zip(node["probe_keys"], node["build_keys"])
         )
-        return f"join[{on}](probe: {probe}, build: {build})", probe_names + build_names
+        return (
+            f"join.{node['type']}[{on}](probe: {probe}, build: {build})",
+            probe_names + (build_names if node["type"] == "inner" else []),
+        )
     child, names = show_node(node["input"])
     if op == "filter":
         return f"filter[{show_expr(node['predicate'], names)}]({child})", names

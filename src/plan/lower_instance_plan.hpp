@@ -52,10 +52,11 @@ struct lowered_instance {
 ///   expression tree.
 /// - A partial aggregate becomes a HASH_GROUP_BY, whose output is the states. A final aggregate
 ///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads. Without keys
-///   the two are an UNGROUPED_AGGREGATE and a MERGE_AGGREGATE.
+///   the two are an UNGROUPED_AGGREGATE and a MERGE_AGGREGATE. With keys and no measure they
+///   give the distinct keys.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it.
 /// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
-///   the planner's PARTITION and CONCAT under each side.
+///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of

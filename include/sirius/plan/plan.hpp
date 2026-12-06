@@ -65,6 +65,15 @@ enum class AggregatePhase : sirius_aggregate_phase {
   final   = SIRIUS_AGGREGATE_FINAL,
   single  = SIRIUS_AGGREGATE_SINGLE
 };
+/// The rows PlanNode::hash_join() returns: inner gives the pairs of rows with equal keys, and
+/// left_semi each probe row that has a match in the build input, one time.
+/// @code{.cpp}
+/// auto type = sirius::JoinType::left_semi;
+/// @endcode
+enum class JoinType : sirius_join_type {
+  inner     = SIRIUS_JOIN_INNER,
+  left_semi = SIRIUS_JOIN_LEFT_SEMI
+};
 /// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
 /// Int64 or Float64 input column, and avg reads a Float64 one. In the final phase, the column
 /// is the input column that holds the measure's partial state. A count is Int64 and a sum has
@@ -679,7 +688,8 @@ class PlanNode {
   /// columns in the given order followed by one Int64 column per measure, so a partial
   /// aggregate's output is the state a final aggregate reads. A key or measure column out
   /// of range, a repeated key, a measure column that is not Int64, a repeated output name,
-  /// or neither a key nor a measure returns ErrorCode::invalid_argument.
+  /// or neither a key nor a measure returns ErrorCode::invalid_argument. With keys and no
+  /// measure, every phase gives the distinct keys.
   /// @code{.cpp}
   /// std::size_t keys[] = {0};
   /// sirius::Measure measures[] = {{sirius::AggregateFunction::count_star, 0, "cnt"}};
@@ -767,19 +777,22 @@ class PlanNode {
     return PlanNode(result);
   }
 
-  /// Inner hash join of this node, the probe side, with @p build, whose rows make the hash
-  /// table. Row pairs with equal, non-NULL keys are joined; the sides are not swapped. The
-  /// output is this node's columns, then the build's. Key spans of different sizes or no key,
-  /// a key out of range, keys of different types, or a column name on both sides returns
-  /// ErrorCode::invalid_argument.
+  /// Hash join of this node, the probe side, with @p build, whose rows make the hash table.
+  /// An inner join gives the row pairs with equal, non-NULL keys: this node's columns, then
+  /// the build's. A left semi join gives each row of this node that has such a match, one
+  /// time: this node's columns only. The sides are not swapped. Key spans of different sizes
+  /// or no key, a key out of range, keys of different types, or, for an inner join, a column
+  /// name on both sides returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, order_key, line_key);
+  /// auto with_lines = orders->hash_join(*lines, order_key, line_key, sirius::JoinType::left_semi);
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> hash_join(
     const PlanNode& build,
     std::span<const std::size_t> probe_keys,
-    std::span<const std::size_t> build_keys) const noexcept
+    std::span<const std::size_t> build_keys,
+    JoinType type = JoinType::inner) const noexcept
   {
     if (probe_keys.size() != build_keys.size())
       return std::unexpected(Error{ErrorCode::invalid_argument, {}});
@@ -787,6 +800,7 @@ class PlanNode {
     sirius_error* diagnostic = nullptr;
     const auto status        = sirius_plan_hash_join(handle_,
                                               build.handle_,
+                                              static_cast<sirius_join_type>(type),
                                               probe_keys.data(),
                                               build_keys.data(),
                                               probe_keys.size(),

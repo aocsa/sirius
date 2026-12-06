@@ -11,6 +11,7 @@
 #include "exchange/fragment_edges.hpp"
 #include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
+#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
 #include "sirius/exception.hpp"
@@ -32,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -530,6 +532,108 @@ std::vector<std::vector<duckdb::Value>> q3_expected()
   REQUIRE(rows[9][1].GetValue<double>() > rows[10][1].GetValue<double>());
   rows.pop_back();
   return rows;
+}
+
+// ---- Query 4: the orders of a quarter that have a line received after its commit date, counted
+// ---- by priority.
+
+constexpr std::int32_t kQ4FirstOrderdate = 8582;  // 1993-07-01
+constexpr std::int32_t kQ4EndOrderdate   = 8674;  // 1993-10-01
+
+/// The orders of the quarter, as (o_orderkey, o_orderpriority); or their keys alone, without
+/// the NULL ones, as the frontend states the build side of a join.
+sirius::PlanNode q4_orders(std::vector<sirius::ScanSplit> splits, bool keys_only)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_orderkey", DataType::int64, true},
+                     {"o_orderdate", DataType::date, true},
+                     {"o_orderpriority", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits(
+      "orders", splits, Schema::create(std::span(columns).first(keys_only ? 2 : 3)).value())
+      .value();
+  auto date      = [](std::int32_t days) { return Expression::literal_date(days).value(); };
+  auto orderdate = scan.column(1).value();
+  auto quarter   = orderdate.compare(Comparison::greater_equal, date(kQ4FirstOrderdate))
+                   .value()
+                   .and_(orderdate.compare(Comparison::less, date(kQ4EndOrderdate)).value())
+                   .value();
+  if (keys_only) {
+    auto rows =
+      scan.filter(scan.column(0).value().is_not_null().value().and_(quarter).value()).value();
+    NamedExpression key[] = {{"o_orderkey", rows.column(0).value()}};
+    return rows.project(key).value();
+  }
+  auto rows                      = scan.filter(quarter).value();
+  NamedExpression kept_columns[] = {{"o_orderkey", rows.column(0).value()},
+                                    {"o_orderpriority", rows.column(2).value()}};
+  return rows.project(kept_columns).value();
+}
+
+/// The lineitem rows received after their commit date, scanned by the join's own worker, that
+/// have an order in @p orders: a left semi join, which gives (l_orderkey). Their distinct keys,
+/// as a partial aggregate without measures.
+sirius::PlanNode q4_late_keys(std::vector<sirius::ScanSplit> splits, const sirius::PlanNode& orders)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_orderkey", DataType::int64, true},
+                     {"l_commitdate", DataType::date, true},
+                     {"l_receiptdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto kept =
+    scan.column(0)
+      .value()
+      .is_not_null()
+      .value()
+      .and_(scan.column(1).value().compare(Comparison::less, scan.column(2).value()).value())
+      .value();
+  auto rows              = scan.filter(kept).value();
+  NamedExpression line[] = {{"l_orderkey", rows.column(0).value()}};
+  std::size_t key[]      = {0};
+  auto const with_an_order =
+    rows.project(line).value().hash_join(orders, key, key, JoinType::left_semi).value();
+  return with_an_order.aggregate(AggregatePhase::partial, key, {}).value();
+}
+
+/// The distinct keys of @p states, as a final aggregate without measures, are the build side
+/// of a left semi join that @p orders probes; the partial count of its rows by priority.
+sirius::PlanNode q4_partial(const sirius::PlanNode& orders, const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t key[]          = {0};
+  auto const late            = states.aggregate(AggregatePhase::final, key, {}).value();
+  auto const joined          = orders.hash_join(late, key, key, JoinType::left_semi).value();
+  NamedExpression priority[] = {{"o_orderpriority", joined.column(1).value()}};
+  Measure count[]            = {{AggregateFunction::count_star, 0, "order_count"}};
+  return joined.project(priority).value().aggregate(AggregatePhase::partial, key, count).value();
+}
+
+sirius::PlanNode q4_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{0, false, true}};
+  return rows.sort(keys).value();
+}
+
+/// The final counts over the partial states, in the order of the priority.
+sirius::PlanNode q4_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0};
+  Measure count[]    = {{AggregateFunction::count_star, 1, "order_count"}};
+  return q4_sorted(states.aggregate(AggregatePhase::final, keys, count).value());
+}
+
+std::vector<std::vector<duckdb::Value>> q4_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query(
+    "SELECT o_orderpriority, count(*) AS order_count FROM read_parquet('" + tpch().orders() +
+    "') WHERE o_orderdate >= DATE '1993-07-01' AND o_orderdate < DATE '1993-10-01' AND EXISTS "
+    "(SELECT * FROM read_parquet('" +
+    tpch().lineitem() +
+    "') WHERE l_orderkey = o_orderkey AND l_commitdate < l_receiptdate) "
+    "GROUP BY o_orderpriority ORDER BY o_orderpriority"));
 }
 
 // ---- Query 10: the 20 customers with the largest revenue of returned items, of the orders of a
@@ -2242,6 +2346,206 @@ TEST_CASE("TPC-H query 19 as stages on 4 workers returns DuckDB's row", "[plan][
       {{"lineitem", {0, 1, 2, 3}}, {"part", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {3}}},
       192),
     expected);
+}
+
+TEST_CASE("TPC-H query 4 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it: 4 scans of the quarter's order
+  // keys, broadcast to 4 left semi joins that each scan lineitem, so only the late lines of the
+  // quarter's orders leave the scan; their distinct order keys, partial, hashed on the key to
+  // the 4 workers that have the final distinct keys. Those are the build side of a second left
+  // semi join, which the quarter's orders, scanned by 4 workers and hashed on the key, probe;
+  // the partial counts by priority, hashed on it to 4 final counts that sort; gathered to the
+  // root, which sorts again (the frontend merges ordered streams there; see query 1).
+  auto const key_scans   = WorkerSet::create("keys", 4).value();
+  auto const line_joins  = WorkerSet::create("lineitem", 4).value();
+  auto const order_scans = WorkerSet::create("orders", 4).value();
+  auto const joins       = WorkerSet::create("join", 4).value();
+  auto const finals      = WorkerSet::create("final", 4).value();
+  auto const root        = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> order_keys;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q4_orders({share_of(tpch().orders(), worker, 4)}, true);
+    order_keys      = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             key_scans.at(worker),
+                             rows.exchange_sink(7, Exchange::broadcast(line_joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> late_keys;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q4_late_keys({share_of(tpch().lineitem(), worker, 4)},
+                   PlanNode::exchange_source(7, *order_keys, key_scans, "S1").value());
+    late_keys = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             line_joins.at(worker),
+                             partial.exchange_sink(11, Exchange::hash({0}, joins), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  REQUIRE(late_keys->size() == 1);
+  std::optional<Schema> orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q4_orders({share_of(tpch().orders(), worker, 4)}, false);
+    orders          = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             order_scans.at(worker),
+                             rows.exchange_sink(2, Exchange::hash({0}, joins), "S4").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q4_partial(PlanNode::exchange_source(2, *orders, order_scans, "S3").value(),
+                 PlanNode::exchange_source(11, *late_keys, line_joins, "S2").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S4",
+                             joins.at(worker),
+                             partial.exchange_sink(16, Exchange::hash({0}, finals), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> counts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const sorted = q4_final(PlanNode::exchange_source(16, *states, joins, "S4").value());
+    counts            = sorted.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S5", finals.at(worker), sorted.exchange_sink(19, Exchange::gather(root), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q4_sorted(PlanNode::exchange_source(19, *counts, finals, "S5").value());
+  stages.push_back(
+    {Plan::create_instance("S6", root.at(0), result.output("result").value()).value(), 2, true});
+
+  auto const line_text = stages[4].plan.describe().value();
+  INFO(line_text);
+  CHECK(
+    line_text.contains("└─ Aggregate partial keys=[l_orderkey] measures=[]\n"
+                       "   └─ HashJoin left_semi [l_orderkey] = build [o_orderkey]\n"));
+  CHECK(line_text.contains("      └─ ExchangeSource x7 <- S1 senders=[keys#0..3]\n"));
+  auto const join_text = stages[12].plan.describe().value();
+  INFO(join_text);
+  CHECK(
+    join_text.contains("      └─ HashJoin left_semi [o_orderkey] = build [l_orderkey]\n"
+                       "         ├─ ExchangeSource x2 <- S3 senders=[orders#0..3]\n"
+                       "         └─ Aggregate final keys=[l_orderkey] measures=[]\n"
+                       "            └─ ExchangeSource x11 <- S2 senders=[lineitem#0..3]\n"));
+
+  // Both joins are SEMI joins that keep the sides the plan states, and the aggregates without
+  // measures are the halves of a GROUP BY: the join stage's body, lowered over the scans in
+  // place of the exchanges, which only a built fragment declares.
+  {
+    auto const body = q4_partial(q4_orders({share_of(tpch().orders(), 0, 1)}, false),
+                                 q4_late_keys({share_of(tpch().lineitem(), 0, 1)},
+                                              q4_orders({share_of(tpch().orders(), 0, 1)}, true)));
+    auto const plan =
+      Plan::create_instance("S1", root.at(0), body.output("result").value()).value();
+    auto con = engine_connection();
+    con.BeginTransaction();
+    {
+      auto const lowered =
+        lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+      CHECK(operator_types(*lowered) == std::vector{T::HASH_GROUP_BY,
+                                                    T::PROJECTION,
+                                                    T::HASH_JOIN,
+                                                    T::CONCAT,
+                                                    T::PARTITION,
+                                                    T::PROJECTION,
+                                                    T::FILTER,
+                                                    T::GPU_SCAN});
+      auto const& join = lowered->children[0]->children[0]->Cast<op::sirius_physical_hash_join>();
+      CHECK(join.join_type == duckdb::JoinType::SEMI);
+      CHECK(join.types.size() == 2);
+      // Its build side: the final distinct keys over the partial ones, over the first join.
+      CHECK(operator_types(*join.children[1]) == std::vector{T::CONCAT,
+                                                             T::PARTITION,
+                                                             T::MERGE_GROUP_BY,
+                                                             T::PARTITION,
+                                                             T::HASH_GROUP_BY,
+                                                             T::HASH_JOIN,
+                                                             T::CONCAT,
+                                                             T::PARTITION,
+                                                             T::PROJECTION,
+                                                             T::FILTER,
+                                                             T::GPU_SCAN});
+    }
+    con.Rollback();
+  }
+
+  auto const expected = q4_expected();
+  REQUIRE(expected.size() == 5);
+  check_rows(run_stages(stages,
+                        4,
+                        {{"keys", {0, 1, 2, 3}},
+                         {"lineitem", {0, 1, 2, 3}},
+                         {"orders", {0, 1, 2, 3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"root", {2}}},
+                        42),
+             expected);
+}
+
+TEST_CASE("a lowered aggregate with keys and no measure returns DuckDB's distinct rows",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  Field columns[] = {{"l_returnflag", DataType::string, true},
+                     {"l_linestatus", DataType::string, true}};
+  auto const scan =
+    PlanNode::scan_parquet_splits(
+      "lineitem", {{share_of(tpch().lineitem(), 0, 1)}}, Schema::create(columns).value())
+      .value();
+  std::size_t keys[] = {0, 1};
+  SortKey order[]    = {{0}, {1}};
+  auto const single  = scan.aggregate(AggregatePhase::single, keys, {}).value();
+  // The partial keys are the state the final phase reads.
+  auto const merged = scan.aggregate(AggregatePhase::partial, keys, {})
+                        .value()
+                        .aggregate(AggregatePhase::final, keys, {})
+                        .value();
+  auto const one      = WorkerSet::create("all", 1).value();
+  auto const instance = [&](const PlanNode& body) {
+    return Plan::create_instance("S1", one.at(0), body.output("result").value()).value();
+  };
+
+  // The planner's shape of a DISTINCT: a GROUP BY with no aggregate.
+  auto con = engine_connection();
+  con.BeginTransaction();
+  for (auto const* body : {&single, &merged}) {
+    CHECK(operator_types(*lower_instance_plan(*instance(*body).c_plan(), instance_bindings{})
+                            .spec.operators(*con.context)) ==
+          std::vector{T::MERGE_GROUP_BY, T::PARTITION, T::HASH_GROUP_BY, T::GPU_SCAN});
+  }
+  con.Rollback();
+
+  auto cpu = cpu_connection();
+  auto const expected =
+    rows_of(*cpu.Query("SELECT DISTINCT l_returnflag, l_linestatus FROM read_parquet('" +
+                       tpch().lineitem() + "') ORDER BY l_returnflag, l_linestatus"));
+  REQUIRE(expected.size() == 4);
+  std::uint64_t query = 43;
+  for (auto const* body : {&single, &merged}) {
+    std::vector<stage> stages;
+    stages.push_back({instance(body->sort(order).value()), 0, false});
+    check_rows(run_stages(stages, 1, {}, query++), expected);
+  }
 }
 
 TEST_CASE("a lowered one-phase aggregate is both halves, and returns DuckDB's rows",

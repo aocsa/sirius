@@ -160,6 +160,20 @@ TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][
   auto refused    = partial.aggregate(AggregatePhase::final, keys, wrong);
   REQUIRE_FALSE(refused.has_value());
   CHECK(refused.error().code == ErrorCode::invalid_argument);
+
+  // Keys and no measure: the distinct keys, which are also the state between the phases.
+  auto distinct = scan.aggregate(AggregatePhase::partial, keys, {})
+                    .value()
+                    .aggregate(AggregatePhase::final, keys, {})
+                    .value();
+  REQUIRE(distinct.schema().size() == 1);
+  CHECK(distinct.schema().field(0).value().name == "RainToday");
+  CHECK(Plan::from_root(distinct).value().describe().value() ==
+        "Aggregate final keys=[RainToday] measures=[]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[]\n"
+        "   └─ Scan FILES [RainToday]  shards=explicit_splits\n");
+  CHECK(scan.aggregate(AggregatePhase::single, keys, {}).has_value());
+  CHECK_FALSE(scan.aggregate(AggregatePhase::single, {}, {}).has_value());
 }
 
 TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][plan]")
@@ -490,6 +504,23 @@ TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks b
   CHECK_FALSE(orders.hash_join(lines, {}, {}).has_value());
   CHECK_FALSE(orders.hash_join(lines, key, text_key).has_value());
   CHECK_FALSE(orders.hash_join(orders, key, key).has_value());
+
+  // A left semi join gives the orders that have a line: the probe's columns, so the build's
+  // names may be the probe's.
+  auto with_lines = orders.hash_join(lines, key, key, JoinType::left_semi).value();
+  CHECK(with_lines.kind() == PlanNodeKind::hash_join);
+  REQUIRE(with_lines.schema().size() == 2);
+  CHECK(with_lines.schema().field(1).value().name == "o_orderpriority");
+  CHECK(with_lines.build_input().value().schema().field(0).value().name == "l_orderkey");
+  CHECK(Plan::from_root(with_lines).value().describe().value() ==
+        "HashJoin left_semi [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan lineitem [l_orderkey, l_shipmode]  shards=explicit_splits\n");
+  CHECK(orders.hash_join(orders, key, key, JoinType::left_semi).has_value());
+  auto unknown = orders.hash_join(lines, key, key, static_cast<JoinType>(0));
+  REQUIRE_FALSE(unknown.has_value());
+  CHECK(unknown.error().code == ErrorCode::invalid_argument);
+  CHECK(unknown.error().message == "Unknown join type");
   CHECK_FALSE(
     urgent.choose(Expression::literal_int64(1).value(), Expression::literal_float64(0).value())
       .has_value());

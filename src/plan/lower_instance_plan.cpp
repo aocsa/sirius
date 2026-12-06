@@ -322,7 +322,8 @@ operator_ptr scan_operator(const sirius_plan_node& node,
 
 /// A partial aggregate is the local half alone, whose output is the states. A final one is the
 /// merge half over its PARTITION, as the planner puts above a local half on the same worker. A
-/// single one is both halves, as the planner wraps a GROUP BY.
+/// single one is both halves, as the planner wraps a GROUP BY. With keys and no measure they give
+/// the distinct keys, as the planner lowers a DISTINCT.
 operator_ptr aggregate_operator(const sirius_plan_node& node,
                                 const ir::aggregate& aggregate,
                                 operator_ptr input,
@@ -499,7 +500,8 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     return merge;
   }
   if (auto join = std::get_if<ir::hash_join>(&node.value)) {
-    // The join takes its output types from a logical operator and nothing else from it.
+    // The join takes its output types from a logical operator and nothing else from it. A
+    // semi join's are the probe's columns, which is the node's schema.
     duckdb::LogicalDummyScan output(duckdb::TableIndex(0));
     output.types = sirius::to_duckdb_vec(logical_types(*node.schema));
     duckdb::vector<sirius::join_condition> conditions;
@@ -511,20 +513,20 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     }
     const auto& params = build.sirius.get_config().get_operator_params();
     // children[0] probes and children[1] builds: the sides stay as the plan states them.
-    auto joined =
-      duckdb::make_uniq<op::sirius_physical_hash_join>(output,
-                                                       node_operator(*join->probe, build),
-                                                       node_operator(*join->build, build),
-                                                       std::move(conditions),
-                                                       duckdb::JoinType::INNER,
-                                                       duckdb::vector<std::size_t>{},
-                                                       duckdb::vector<std::size_t>{},
-                                                       duckdb::vector<sirius::logical_type>{},
-                                                       0,
-                                                       params.max_build_hash_table_bytes,
-                                                       op::dynamic_filter_publish_plan{},
-                                                       params.hash_partition_bytes,
-                                                       params.max_broadcast_join_size);
+    auto joined = duckdb::make_uniq<op::sirius_physical_hash_join>(
+      output,
+      node_operator(*join->probe, build),
+      node_operator(*join->build, build),
+      std::move(conditions),
+      join->type == SIRIUS_JOIN_INNER ? duckdb::JoinType::INNER : duckdb::JoinType::SEMI,
+      duckdb::vector<std::size_t>{},
+      duckdb::vector<std::size_t>{},
+      duckdb::vector<sirius::logical_type>{},
+      0,
+      params.max_build_hash_table_bytes,
+      op::dynamic_filter_publish_plan{},
+      params.hash_partition_bytes,
+      params.max_broadcast_join_size);
     return planner::make_partitioned_join(std::move(joined), params, &build.sirius);
   }
   const auto& aggregate = std::get<ir::aggregate>(node.value);

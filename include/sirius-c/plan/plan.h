@@ -369,7 +369,9 @@ typedef struct sirius_measure {
  * aggregate reads. A partial aggregate may run once per worker; a final aggregate
  * needs every state of a group in its input, and a single aggregate every row of it. At least
  * one key or measure is required, and
- * output names must be unique. input and out_node must not be NULL; keys may be NULL when
+ * output names must be unique. With keys and no measure, every phase gives the distinct keys:
+ * the output schema is the keys, which are also the state between a partial and a final
+ * aggregate. input and out_node must not be NULL; keys may be NULL when
  * key_count is zero, and measures when measure_count is zero.
  * @code{.c}
  * size_t key = 0;
@@ -455,20 +457,27 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of the rows a hash join returns. */
+typedef uint32_t sirius_join_type;
+enum { SIRIUS_JOIN_INNER = 1, SIRIUS_JOIN_LEFT_SEMI = 2 };
 /** Join two inputs on equal keys with a hash table of the second input, the build side; the
- * first input, the probe side, is matched against it. The node is an inner join: its rows are
- * the pairs whose keys are equal and not NULL. probe_keys[i] and build_keys[i] are zero-based
- * columns of one type, and key_count is at least 1. The output is the probe's columns, then
- * the build's; their names are unique together. The two sides are not swapped.
+ * first input, the probe side, is matched against it. probe_keys[i] and build_keys[i] are
+ * zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
+ *
+ * SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
+ * the probe's columns, then the build's, and their names are unique together.
+ * SIRIUS_JOIN_LEFT_SEMI returns each probe row that has such a match in the build input, one
+ * time: the output is the probe's columns only. Any other type is refused.
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;
- * sirius_status status = sirius_plan_hash_join(orders, lines, &order_key, &line_key, 1,
- *                                              &joined, NULL);
+ * sirius_status status = sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, &order_key,
+ *                                              &line_key, 1, &joined, NULL);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                                   const sirius_plan_node* build,
+                                                  sirius_join_type type,
                                                   const size_t* probe_keys,
                                                   const size_t* build_keys,
                                                   size_t key_count,

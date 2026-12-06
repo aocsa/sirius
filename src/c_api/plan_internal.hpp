@@ -120,6 +120,7 @@ struct hash_join {
   owner<sirius_plan_node> build;
   std::vector<size_t> probe_keys;
   std::vector<size_t> build_keys;
+  sirius_join_type type;
 };
 struct measure {
   sirius_aggregate_function function;
