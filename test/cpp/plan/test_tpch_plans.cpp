@@ -721,3 +721,65 @@ TEST_CASE("TPC-H query 12 as stages on 4 workers returns DuckDB's rows", "[plan]
                         122),
              q12_expected());
 }
+
+TEST_CASE("TPC-H query 12 with a broadcast build side on 4 workers returns DuckDB's rows",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks 4.1.8 frontend plans for it over Iceberg tables: 4 scans of lineitem,
+  // each broadcast to 4 joins; each join probes with its own scan of orders.
+  auto const line_scans = WorkerSet::create("lineitem", 4).value();
+  auto const joins      = WorkerSet::create("join", 4).value();
+  auto const finals     = WorkerSet::create("final", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q12_lineitem({share_of(tpch().lineitem(), worker, 4)});
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             line_scans.at(worker),
+                             rows.exchange_sink(1, Exchange::broadcast(joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  CHECK(stages[0].plan.describe().value().contains("ExchangeSink x1 broadcast -> S2 [join#0..3]"));
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q12_partial(q12_orders({share_of(tpch().orders(), worker, 4)}),
+                  PlanNode::exchange_source(1, *lines, line_scans, "S1").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             joins.at(worker),
+                             partial.exchange_sink(2, Exchange::hash({0}, finals), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> merged;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const counts = q12_final(PlanNode::exchange_source(2, *states, joins, "S2").value());
+    merged            = counts.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S3", finals.at(worker), counts.exchange_sink(3, Exchange::gather(root), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const sorted = q12_sorted(PlanNode::exchange_source(3, *merged, finals, "S3").value());
+  stages.push_back(
+    {Plan::create_instance("S4", root.at(0), sorted.output("result").value()).value(), 3, true});
+
+  check_rows(
+    run_stages(
+      stages,
+      4,
+      {{"lineitem", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"final", {0, 1, 2, 3}}, {"root", {3}}},
+      123),
+    q12_expected());
+}
