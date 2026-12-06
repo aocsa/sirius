@@ -308,6 +308,16 @@ keep it apart from the workers of a worker set.
 - **Expressions are the engine's own tree.** A plan expression becomes a `sirius::ast::node`
   (reference, constant, comparison, conjunction, arithmetic call) with the type the plan
   states; no DuckDB expression is bound.
+- **One fragment per worker and query.** `plan::lower_worker_plans(plans, bindings)` takes every
+  stage of a query that one worker runs. Where a stage reads an exchange that another of them
+  sends on, the sender's `EXCHANGE_SINK` becomes the child of the reader's `EXCHANGE_SOURCE`, as
+  `distribute_plan()` places a worker's own sink. The worker then runs its part of the query as
+  one plan in one execution window: one admission and one arrival ticket per query, and no
+  stage waits for a later one to be started. The spec sets `exchange_edges::ends_query`, so
+  `run()` ends the query on the worker when it returns and the host calls no `end_query()`.
+  Stages of one worker that do not feed one another are refused: they would be a plan with two
+  roots. A host that lowers stage by stage (`lower_instance_plan()`) still gets a window per
+  stage and must run the stages in dependency order.
 - **Refused by name:** a single-file scan, and a final aggregate whose input is not its keys
   followed by one state per measure (the merge halves read by position).
 - **Invalid input:** a plan that is not an instance, a target set without a rank for each of its
@@ -360,7 +370,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the workers of one process: hash, gather, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
 | `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange |
-| `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | TPC-H queries 6, 1 and 12 stated with the plan API: one stage on one worker, and stages on 4 workers (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; and query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and a lowered leaf of query 6 is `UNGROUPED_AGGREGATE` over `PROJECTION`, `FILTER` and `GPU_SCAN` |
+| `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | The three stages of query 1 on one worker as one fragment (`lower_worker_plans()`), and TPC-H queries 6, 1 and 12 stated with the plan API: one stage on one worker, and stages on 4 workers (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; and query 12 with the lineitem rows broadcast to 4 joins that each scan orders); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, and a lowered leaf of query 6 is `UNGROUPED_AGGREGATE` over `PROJECTION`, `FILTER` and `GPU_SCAN` |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 

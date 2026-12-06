@@ -365,6 +365,9 @@ void streaming_fragment::run()
     _engine->execute();
     if (is_result()) { _result = _engine->get_result(); }
     exchange::settle_fragment_sends(_spec);
+    if (_spec.edges && _spec.edges->ends_query) {
+      exchange::end_query(*_spec.edges->service, _spec.edges->query);
+    }
     window->finish();
   } catch (...) {
     // Fail every output before the window closes. Otherwise a peer in wait() blocks forever.
