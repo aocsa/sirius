@@ -2706,7 +2706,8 @@ TEST_CASE("the stages of one worker run as one fragment that ends the query", "[
   con.Rollback();
   check_rows(rows, q1_expected());
 
-  // Two stages that do not feed each other would be a plan with two roots.
+  // Two stages that do not feed each other need an exchange source for the first to go under.
+  // These two have none.
   auto const other = Plan::create_instance("S1",
                                            scans.at(0),
                                            q6_partial({share_of(tpch().lineitem(), 0, 1)})
@@ -2714,6 +2715,86 @@ TEST_CASE("the stages of one worker run as one fragment that ends the query", "[
                                              .value())
                        .value();
   const sirius_plan* apart[] = {s1.c_plan(), other.c_plan()};
-  CHECK_THROWS_AS(sirius::plan::lower_worker_plans(apart, bindings),
-                  sirius::not_implemented_exception);
+  auto unrooted              = sirius::plan::lower_worker_plans(apart, bindings);
+  con.BeginTransaction();
+  CHECK_THROWS_AS(unrooted.spec.operators(*con.context), sirius::not_implemented_exception);
+  con.Rollback();
+}
+
+TEST_CASE("a worker's stages that are two chains run as one fragment", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Query 6 two times over two workers. Worker 0 has two stages that do not feed each other:
+  // A, a partial sum that it gathers to worker 1, and B, the final sum of what worker 1 sends
+  // it. Worker 1 has the mirror of them, C and D.
+  auto const left  = WorkerSet::create("left", 1).value();
+  auto const right = WorkerSet::create("right", 1).value();
+  auto const sums  = q6_partial({share_of(tpch().lineitem(), 0, 1)});
+  auto const a     = Plan::create_instance(
+                   "A", left.at(0), sums.exchange_sink(1, Exchange::gather(right), "D").value())
+                   .value();
+  auto const b =
+    Plan::create_instance("B",
+                          left.at(0),
+                          q6_final(PlanNode::exchange_source(2, sums.schema(), right, "C").value())
+                            .output("result")
+                            .value())
+      .value();
+  auto const c = Plan::create_instance("C",
+                                       right.at(0),
+                                       q6_partial({share_of(tpch().lineitem(), 0, 1)})
+                                         .exchange_sink(2, Exchange::gather(left), "B")
+                                         .value())
+                   .value();
+  auto const d =
+    Plan::create_instance("D",
+                          right.at(0),
+                          q6_final(PlanNode::exchange_source(1, sums.schema(), left, "A").value())
+                            .output("result")
+                            .value())
+      .value();
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    2, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  auto const on = [&](worker_t rank) {
+    instance_bindings bindings;
+    bindings.worker_ranks = {{"left", {0}}, {"right", {1}}};
+    bindings.service      = ranks.all[rank].service;
+    bindings.query        = 14;
+    return bindings;
+  };
+
+  std::vector<std::vector<duckdb::Value>> on_left;
+  std::vector<std::vector<duckdb::Value>> on_right;
+  con.BeginTransaction();
+  {
+    // Worker 1 runs C and D as a fragment each, C before worker 0 and D after it.
+    streaming_fragment sender(*con.context,
+                              sirius::plan::lower_instance_plan(*c.c_plan(), on(1)).spec);
+    streaming_fragment receiver(*con.context,
+                                sirius::plan::lower_instance_plan(*d.c_plan(), on(1)).spec);
+    // Worker 0 runs A and B as one fragment: A's sink goes under B's source, which only worker 1
+    // sends to.
+    const sirius_plan* both[] = {a.c_plan(), b.c_plan()};
+    auto lowered              = sirius::plan::lower_worker_plans(both, on(0));
+    CHECK(lowered.spec.edges->ends_query);
+    CHECK_FALSE(lowered.spec.exchange_output.has_value());
+    streaming_fragment one(*con.context, std::move(lowered.spec));
+    sender.build();
+    receiver.build();
+    one.build();
+    sender.run();
+    run_receiver(one, *ranks.all[0].service, 14);
+    on_left = rows_of(*one.take_result());
+    run_receiver(receiver, *ranks.all[1].service, 14);
+    on_right = rows_of(*receiver.take_result());
+  }
+  con.Rollback();
+  // B's sum shows that the fragment read what C sent. D's shows that A's sink ran in it.
+  REQUIRE(on_left.size() == 1);
+  CHECK(on_left[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+  REQUIRE(on_right.size() == 1);
+  CHECK(on_right[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
 }

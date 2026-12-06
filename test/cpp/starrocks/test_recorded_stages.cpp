@@ -3,8 +3,7 @@
 // Runs the stages of one query that a StarRocks frontend planned, one worker per process and GPU
 // over NIXL. stages_from_fragments.py turns the frontend's recorded fragments into stage files;
 // each process builds the plans of its own compute node's stages with the plan API, lowers them
-// to one fragment (lower_worker_plans) and runs it. Where its stages do not all feed one
-// another it runs one fragment per chain of them. The process that has the query's output
+// to one fragment (lower_worker_plans) and runs it. The process that has the query's output
 // writes the rows to result.tsv in the stage folder.
 //
 //   SIRIUS_STAGE_DIR=<folder with query.json> TEST='[recorded_stages_nixl]' <launcher> 4
@@ -24,7 +23,6 @@
 #include <sirius/plan/plan.hpp>
 #include <utils/sirius_test_env.hpp>
 
-#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -37,8 +35,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <numeric>
-#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -262,31 +258,6 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
   fail("unknown node '" + op + "'");
 }
 
-/// The exchange ids that @p node and what is under it read.
-void sources_of(yyjson_val* node, std::set<std::uint64_t>& ids)
-{
-  if (text(node, "op") == "exchange_source") { ids.insert(number(node, "exchange")); }
-  for (auto const* child : {"input", "probe", "build"}) {
-    if (auto* under = yyjson_obj_get(node, child)) { sources_of(under, ids); }
-  }
-}
-
-/// The exchange a stage sends on, if it ends in one, and the exchanges it reads.
-struct stage_exchanges {
-  std::optional<std::uint64_t> sink;
-  std::set<std::uint64_t> sources;
-};
-
-stage_exchanges exchanges_of(const std::filesystem::path& path)
-{
-  document file(path);
-  stage_exchanges found;
-  auto* terminal = member(file.root(), "terminal");
-  if (text(terminal, "kind") == "exchange_sink") { found.sink = number(terminal, "exchange"); }
-  sources_of(member(file.root(), "root"), found.sources);
-  return found;
-}
-
 /// One stage file as an instance plan.
 sirius::Plan stage_plan(const std::filesystem::path& path, const worker_sets& sets)
 {
@@ -400,33 +371,19 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
       sets.emplace(set_name, ok(sirius::WorkerSet::create(set_name, ranks.size())));
     }
   }
+  // In the order of the stage list, which has senders before receivers: lower_worker_plans()
+  // needs that order where the stages are chains that do not feed one another on this worker.
   std::vector<sirius::Plan> plans;
-  std::vector<stage_exchanges> exchanges;
+  bool has_output = false;
   for (auto* stage : list(query_json, "stages")) {
     if (number(stage, "cn") != worker) { continue; }
     plans.push_back(stage_plan(dir / text(stage, "file"), sets));
-    exchanges.push_back(exchanges_of(dir / text(stage, "file")));
+    has_output = has_output || plans.back().root().kind() == sirius::PlanNodeKind::output;
   }
   REQUIRE_FALSE(plans.empty());
-  // A chain is the stages of this worker that feed one another; it becomes one fragment. Most
-  // workers have one chain. A worker has two where a stage between two of its own runs only on
-  // another worker. chain_of[i] is the first stage of the chain of stage i.
-  std::vector<std::size_t> chain_of(plans.size());
-  std::iota(chain_of.begin(), chain_of.end(), std::size_t{0});
-  for (std::size_t from = 0; from < plans.size(); ++from) {
-    for (std::size_t to = 0; to < plans.size(); ++to) {
-      if (exchanges[from].sink && exchanges[to].sources.contains(*exchanges[from].sink)) {
-        auto const joined = std::min(chain_of[from], chain_of[to]);
-        auto const other  = std::max(chain_of[from], chain_of[to]);
-        std::replace(chain_of.begin(), chain_of.end(), other, joined);
-      }
-    }
-  }
-  std::map<std::size_t, std::vector<const sirius_plan*>> chains;
-  std::optional<std::size_t> output_chain;
-  for (std::size_t i = 0; i < plans.size(); ++i) {
-    chains[chain_of[i]].push_back(plans[i].c_plan());
-    if (plans[i].root().kind() == sirius::PlanNodeKind::output) { output_chain = chain_of[i]; }
+  std::vector<const sirius_plan*> mine;
+  for (auto const& plan : plans) {
+    mine.push_back(plan.c_plan());
   }
 
   auto con        = engine_connection();
@@ -445,34 +402,20 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
     std::getenv("SIRIUS_STAGE_MINUTES") ? std::stoul(std::getenv("SIRIUS_STAGE_MINUTES")) : 60};
   con.BeginTransaction();
   {
-    // Every fragment is built before the first runs, so each exchange has its reader. They run
-    // in the order of their first stage, which the stage list gives senders before receivers.
-    std::map<std::size_t, std::unique_ptr<streaming_fragment>> fragments;
-    for (auto const& [first, chain] : chains) {
-      auto spec = sirius::plan::lower_worker_plans(chain, bindings).spec;
-      // With several fragments the query ends on this worker after the last, not after each.
-      if (chains.size() > 1) { spec.edges->ends_query = false; }
-      fragments[first] = std::make_unique<streaming_fragment>(*con.context, std::move(spec));
-      fragments[first]->build();
-    }
+    streaming_fragment fragment(*con.context,
+                                sirius::plan::lower_worker_plans(mine, bindings).spec);
+    fragment.build();
     auto const started = std::chrono::steady_clock::now();
-    for (auto const& [first, fragment] : fragments) {
-      auto run = std::async(std::launch::async, [&] { fragment->run(); });
-      if (run.wait_for(limit) != std::future_status::ready) {
-        service->abort(query, "the fragment did not return in time");
-      }
-      run.get();
+    auto run           = std::async(std::launch::async, [&] { fragment.run(); });
+    if (run.wait_for(limit) != std::future_status::ready) {
+      service->abort(query, "the fragment did not return in time");
     }
-    if (chains.size() > 1) { sirius::exchange::end_query(*service, query); }
+    run.get();
     auto const seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-    std::printf("worker %u: %zu stage(s) in %zu fragment(s) ran in %.1f s\n",
-                worker,
-                plans.size(),
-                fragments.size(),
-                seconds);
-    if (output_chain) {
-      auto result = fragments.at(*output_chain)->take_result();
+    std::printf("worker %u: %zu stage(s) ran in %.1f s\n", worker, plans.size(), seconds);
+    if (has_output) {
+      auto result = fragment.take_result();
       INFO(result->GetError());
       REQUIRE_FALSE(result->HasError());
       std::ofstream out(dir / "result.tsv");

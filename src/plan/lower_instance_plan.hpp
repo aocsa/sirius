@@ -78,11 +78,19 @@ struct lowered_instance {
 /// once, and no stage of it waits for a later one to be started. The fragment ends the query on
 /// the worker when it returns (exec::exchange_edges::ends_query).
 ///
+///
+/// The stages can be two or more chains that do not feed one another on this worker, where a
+/// stage between them runs on other workers only. They are still one plan: @p plans must then
+/// be in dependency order (a stage after the stages that send to it, through other workers
+/// too), and the last sink of an earlier chain goes under an exchange source of a later chain
+/// that only other workers send to. That source gets no row from it; its pipeline stays open
+/// until the sink has finished.
+///
 /// @throws what lower_instance_plan() throws for a stage.
 /// @throws sirius::invalid_input_exception on no stage, two stages with an output, two that send
 ///         on one exchange or two that read one, and stages that feed one another in a circle.
-/// @throws sirius::not_implemented_exception on stages that do not feed one another: they would
-///         be a plan with two roots.
+/// @throws sirius::not_implemented_exception, when the fragment is built, on stages that do not
+///         feed one another where no later stage has such an exchange source.
 [[nodiscard]] lowered_instance lower_worker_plans(std::span<const sirius_plan* const> plans,
                                                   const instance_bindings& bindings);
 
