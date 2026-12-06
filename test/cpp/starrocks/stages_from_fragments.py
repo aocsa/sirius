@@ -15,9 +15,10 @@ list of columns; expressions name their input columns by position.
 The script stops with a message on every node, expression, type or set Thrift field it does
 not translate. Fields it reads past on purpose are listed in the IGNORED_* tables below.
 
-One thing is written that the plain translation has no word for, with a note: an
+Two things are written that the plain translation has no word for, each with a note: an
 UNPARTITIONED stream sink with more than one destination is a broadcast, and its terminal gets
-"mode": "broadcast" (one destination is "gather").
+"mode": "broadcast" (one destination is "gather"); and an inner join's condition beyond its
+equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 A SELECT_NODE is a filter over its child.
@@ -699,13 +700,13 @@ class Translator:
         if node.get("conjuncts"):
             if kind == "EXCHANGE_NODE" or kind == "SORT_NODE" or kind == "PROJECT_NODE":
                 die(f"{where}: conjuncts on this node kind are not supported")
-            out = self.filter(node, out, cols, where)
+            out = self.filter(node["conjuncts"], out, cols, where)
         check_names(cols, where)
         return out, cols
 
-    def filter(self, node, out, cols, where):
+    def filter(self, conjuncts, out, cols, where):
         parts = []
-        for i, conjunct in enumerate(node["conjuncts"]):
+        for i, conjunct in enumerate(conjuncts):
             at = f"{where} conjunct {i}"
             expr, t, _ = translate_expr(tree_of(conjunct["nodes"], at), cols, at)
             if t != "bool":
@@ -1133,7 +1134,12 @@ class Translator:
 
     def join(self, node, join, inputs, where):
         (probe, probe_cols), (build, build_cols) = inputs
-        only(join, where, {"join_op", "eq_join_conjuncts"}, IGNORED_JOIN)
+        only(
+            join,
+            where,
+            {"join_op", "eq_join_conjuncts", "other_join_conjuncts"},
+            IGNORED_JOIN,
+        )
         if enum_name(join["join_op"], "TJoinOp", where) != "INNER_JOIN":
             die(f"{where}: only an inner join is supported")
         if join.get("build_runtime_filters"):
@@ -1154,13 +1160,25 @@ class Translator:
                 die(f"{at}: the key types differ")
         if not probe_keys:
             die(f"{where}: a join without an equality is not supported")
-        return {
+        out = {
             "op": "join",
             "probe": probe,
             "build": build,
             "probe_keys": probe_keys,
             "build_keys": build_keys,
-        }, copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+        }
+        cols = copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+        if join.get("other_join_conjuncts"):
+            # For an inner join, which this is, the filter keeps the rows the join would.
+            note(
+                where,
+                "the join's condition beyond its equalities is written as a filter above "
+                "the join",
+            )
+            out = self.filter(
+                join["other_join_conjuncts"], out, cols, f"{where} other join"
+            )
+        return out, cols
 
     def select(self, node, select, inputs, where):
         """A carrier of conjuncts: its child, which node() then filters."""

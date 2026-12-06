@@ -77,7 +77,7 @@ struct tpch_files {
       "COPY (SELECT l_orderkey, l_partkey, l_suppkey, l_quantity::DOUBLE AS l_quantity, "
       "l_extendedprice::DOUBLE AS l_extendedprice, l_discount::DOUBLE AS l_discount, "
       "l_tax::DOUBLE AS l_tax, l_returnflag, l_linestatus, l_shipdate, l_commitdate, "
-      "l_receiptdate, l_shipmode FROM read_parquet('" +
+      "l_receiptdate, l_shipmode, l_shipinstruct FROM read_parquet('" +
       source + "/lineitem.parquet')) TO '" + lineitem() +
       "' (FORMAT parquet, ROW_GROUP_SIZE 60000)");
     INFO(copied->GetError());
@@ -100,9 +100,10 @@ struct tpch_files {
                 source + "/nation.parquet')) TO '" + nation() + "' (FORMAT parquet)");
     INFO(nation_copied->GetError());
     REQUIRE_FALSE(nation_copied->HasError());
-    auto const part_copied =
-      con.Query("COPY (SELECT p_partkey, p_type FROM read_parquet('" + source +
-                "/part.parquet')) TO '" + part() + "' (FORMAT parquet, ROW_GROUP_SIZE 4000)");
+    auto const part_copied = con.Query(
+      "COPY (SELECT p_partkey, p_type, p_brand, p_container, p_size::INTEGER AS p_size "
+      "FROM read_parquet('" +
+      source + "/part.parquet')) TO '" + part() + "' (FORMAT parquet, ROW_GROUP_SIZE 4000)");
     INFO(part_copied->GetError());
     REQUIRE_FALSE(part_copied->HasError());
     // supplier's 1000 rows are one row group whatever ROW_GROUP_SIZE says, so it is 4 files.
@@ -1121,6 +1122,163 @@ std::vector<std::vector<duckdb::Value>> q18_expected()
     "ORDER BY o_totalprice DESC, o_orderdate LIMIT 100"));
 }
 
+// ---- Query 19: lineitem joined to part on the part key and on one of three conditions that
+// read both, the revenue. The constants are those of the recorded plan.
+
+/// @p column is one of @p values: the equalities an IN list is, ORed.
+sirius::Expression one_of(const sirius::Expression& column,
+                          std::initializer_list<std::string_view> values)
+{
+  using namespace sirius;
+  std::optional<Expression> any;
+  for (auto const value : values) {
+    auto const equal =
+      column.compare(Comparison::equal, Expression::literal_string(value).value()).value();
+    any = any ? any->or_(equal).value() : equal;
+  }
+  return *any;
+}
+
+/// The lineitem rows of query 19, as (l_partkey, l_quantity, l_extendedprice, l_discount). The
+/// frontend states at the scan what the three conditions share, and the range that holds their
+/// three ranges of the quantity.
+sirius::PlanNode q19_lineitem(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_partkey", DataType::int64, true},
+                     {"l_quantity", DataType::float64, true},
+                     {"l_extendedprice", DataType::float64, true},
+                     {"l_discount", DataType::float64, true},
+                     {"l_shipinstruct", DataType::string, true},
+                     {"l_shipmode", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto number   = [](double value) { return Expression::literal_float64(value).value(); };
+  auto quantity = scan.column(1).value();
+  auto kept     = quantity.compare(Comparison::greater_equal, number(2))
+                .value()
+                .and_(quantity.compare(Comparison::less_equal, number(33)).value())
+                .value()
+                .and_(one_of(scan.column(5).value(), {"AIR", "AIR REG"}))
+                .value()
+                .and_(one_of(scan.column(4).value(), {"DELIVER IN PERSON"}))
+                .value();
+  auto rows                      = scan.filter(kept).value();
+  NamedExpression kept_columns[] = {{"l_partkey", rows.column(0).value()},
+                                    {"l_quantity", rows.column(1).value()},
+                                    {"l_extendedprice", rows.column(2).value()},
+                                    {"l_discount", rows.column(3).value()}};
+  return rows.project(kept_columns).value();
+}
+
+/// The part rows of query 19, as (p_partkey, p_brand, p_size, p_container): those of any of the
+/// three conditions' brands, containers and sizes. p_size is an Int32.
+sirius::PlanNode q19_part(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"p_partkey", DataType::int64, true},
+                     {"p_brand", DataType::string, true},
+                     {"p_size", DataType::int32, true},
+                     {"p_container", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
+  auto size = [&](Comparison op, std::int32_t value) {
+    return scan.column(2).value().compare(op, Expression::literal_int32(value).value()).value();
+  };
+  auto kept = one_of(scan.column(1).value(), {"Brand#41", "Brand#13", "Brand#55"})
+                .and_(size(Comparison::less_equal, 15))
+                .value()
+                .and_(one_of(scan.column(3).value(),
+                             {"SM CASE",
+                              "SM BOX",
+                              "SM PACK",
+                              "SM PKG",
+                              "MED BAG",
+                              "MED BOX",
+                              "MED PKG",
+                              "MED PACK",
+                              "LG CASE",
+                              "LG BOX",
+                              "LG PACK",
+                              "LG PKG"}))
+                .value()
+                .and_(size(Comparison::greater_equal, 1))
+                .value();
+  return scan.filter(kept).value();
+}
+
+/// lineitem probes a hash table of part on the part key. The rest of the join's condition, which
+/// reads both sides, is a filter over the joined rows (lineitem's 4 columns, then part's 4);
+/// each row it keeps adds its revenue to the sum.
+sirius::PlanNode q19_partial(const sirius::PlanNode& lineitem, const sirius::PlanNode& part)
+{
+  using namespace sirius;
+  std::size_t line_key[] = {0};
+  std::size_t part_key[] = {0};
+  auto joined            = lineitem.hash_join(part, line_key, part_key).value();
+  auto number            = [](double value) { return Expression::literal_float64(value).value(); };
+  auto quantity          = joined.column(1).value();
+  auto either            = [&](std::string_view brand,
+                    std::initializer_list<std::string_view> containers,
+                    double least,
+                    double most,
+                    std::int32_t largest) {
+    return one_of(joined.column(5).value(), {brand})
+      .and_(one_of(joined.column(7).value(), containers))
+      .value()
+      .and_(quantity.compare(Comparison::greater_equal, number(least))
+              .value()
+              .and_(quantity.compare(Comparison::less_equal, number(most)).value())
+              .value())
+      .value()
+      .and_(joined.column(6)
+              .value()
+              .compare(Comparison::less_equal, Expression::literal_int32(largest).value())
+              .value())
+      .value();
+  };
+  auto kept = either("Brand#41", {"SM CASE", "SM BOX", "SM PACK", "SM PKG"}, 2, 12, 5)
+                .or_(either("Brand#13", {"MED BAG", "MED BOX", "MED PKG", "MED PACK"}, 14, 24, 10))
+                .value()
+                .or_(either("Brand#55", {"LG CASE", "LG BOX", "LG PACK", "LG PKG"}, 23, 33, 15))
+                .value();
+  auto rows                 = joined.filter(kept).value();
+  NamedExpression revenue[] = {
+    {"revenue",
+     rows.column(2).value().multiply(number(1).subtract(rows.column(3).value()).value()).value()}};
+  Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
+  return rows.project(revenue).value().aggregate(AggregatePhase::partial, {}, sum).value();
+}
+
+sirius::PlanNode q19_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
+  return states.aggregate(AggregatePhase::final, {}, sum).value();
+}
+
+std::vector<std::vector<duckdb::Value>> q19_expected()
+{
+  auto con = cpu_connection();
+  auto const shipping =
+    std::string(" AND l_shipmode IN ('AIR', 'AIR REG') AND l_shipinstruct = 'DELIVER IN PERSON')");
+  return rows_of(
+    *con.Query("SELECT sum(l_extendedprice * (1 - l_discount)) FROM read_parquet('" +
+               tpch().lineitem() + "'), read_parquet('" + tpch().part() +
+               "') WHERE (p_partkey = l_partkey AND p_brand = 'Brand#41' AND "
+               "p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG') AND "
+               "l_quantity >= 2 AND l_quantity <= 2 + 10 AND p_size BETWEEN 1 AND 5" +
+               shipping +
+               " OR (p_partkey = l_partkey AND p_brand = 'Brand#13' AND "
+               "p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK') AND "
+               "l_quantity >= 14 AND l_quantity <= 14 + 10 AND p_size BETWEEN 1 AND 10" +
+               shipping +
+               " OR (p_partkey = l_partkey AND p_brand = 'Brand#55' AND "
+               "p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG') AND "
+               "l_quantity >= 23 AND l_quantity <= 23 + 10 AND p_size BETWEEN 1 AND 15" +
+               shipping));
+}
+
 /// @p actual equals @p expected row by row: strings and integers exactly, doubles closely.
 void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
                 const std::vector<std::vector<duckdb::Value>>& expected)
@@ -1988,6 +2146,102 @@ TEST_CASE("TPC-H query 10 as stages on 4 workers returns DuckDB's rows", "[plan]
                          {"root", {1}}},
                         102),
              q10_expected());
+}
+
+TEST_CASE("TPC-H query 19 as stages on 4 workers returns DuckDB's row", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for it: 4 scans of lineitem and 4 of part, each hashed
+  // on the part key to 4 joins. The join's condition beyond the part key is a filter above it,
+  // under the partial sum; gathered to the root, which has the final sum.
+  auto const line_scans = WorkerSet::create("lineitem", 4).value();
+  auto const part_scans = WorkerSet::create("part", 4).value();
+  auto const joins      = WorkerSet::create("join", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> lines;
+  std::optional<Schema> parts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q19_lineitem({share_of(tpch().lineitem(), worker, 4)});
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             line_scans.at(worker),
+                             rows.exchange_sink(2, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q19_part({share_of(tpch().part(), worker, 4)});
+    parts           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             part_scans.at(worker),
+                             rows.exchange_sink(4, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  REQUIRE(parts->field(2).value().type == DataType::int32);
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q19_partial(PlanNode::exchange_source(2, *lines, line_scans, "S1").value(),
+                  PlanNode::exchange_source(4, *parts, part_scans, "S2").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S3", joins.at(worker), partial.exchange_sink(8, Exchange::gather(root), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const sum = q19_final(PlanNode::exchange_source(8, *states, joins, "S3").value());
+  stages.push_back(
+    {Plan::create_instance("S4", root.at(0), sum.output("result").value()).value(), 3, true});
+
+  auto const join_text = stages[8].plan.describe().value();
+  INFO(join_text);
+  CHECK(
+    join_text.contains("      └─ Filter(e5)\n"
+                       "         └─ HashJoin inner [l_partkey] = build [p_partkey]\n"
+                       "            ├─ ExchangeSource x2 <- S1 senders=[lineitem#0..3]\n"
+                       "            └─ ExchangeSource x4 <- S2 senders=[part#0..3]\n"));
+
+  // The filter is its own operator, directly above the join, which has the CONCAT and PARTITION
+  // of each of its sides under it: the join stage's body, lowered over the scans in place of the
+  // exchanges, which only a built fragment declares.
+  {
+    auto const body = q19_partial(q19_lineitem({share_of(tpch().lineitem(), 0, 1)}),
+                                  q19_part({share_of(tpch().part(), 0, 1)}));
+    auto const plan =
+      Plan::create_instance("S1", root.at(0), body.output("result").value()).value();
+    auto con = engine_connection();
+    con.BeginTransaction();
+    CHECK(operator_types(*lower_instance_plan(*plan.c_plan(), instance_bindings{})
+                            .spec.operators(*con.context)) == std::vector{T::UNGROUPED_AGGREGATE,
+                                                                          T::PROJECTION,
+                                                                          T::FILTER,
+                                                                          T::HASH_JOIN,
+                                                                          T::CONCAT,
+                                                                          T::PARTITION,
+                                                                          T::PROJECTION,
+                                                                          T::FILTER,
+                                                                          T::GPU_SCAN});
+    con.Rollback();
+  }
+
+  auto const expected = q19_expected();
+  REQUIRE(expected.size() == 1);
+  REQUIRE_FALSE(expected[0][0].IsNull());
+  check_rows(
+    run_stages(
+      stages,
+      4,
+      {{"lineitem", {0, 1, 2, 3}}, {"part", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {3}}},
+      192),
+    expected);
 }
 
 TEST_CASE("a lowered one-phase aggregate is both halves, and returns DuckDB's rows",
