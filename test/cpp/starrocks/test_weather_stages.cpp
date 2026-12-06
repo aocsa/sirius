@@ -292,9 +292,9 @@ TEST_CASE("the 7 recorded weather fragments run as stages on 4 ranks and return 
   CHECK(rows == duckdb_rows);
 }
 
-// One rank per process and GPU, over NIXL. Each process runs the fragments of its own rank, as a
-// compute node runs the instances the FE sent it. The rank that runs the gather compares the
-// result with DuckDB.
+// One rank per process and GPU, over NIXL. Each process runs the instances of its own rank, as a
+// compute node runs the instances the FE sent it, in one fragment. The rank that runs the gather
+// compares the result with DuckDB.
 TEST_CASE("one rank per process runs its recorded weather fragments over NIXL",
           "[.][weather_stages_nixl]")
 {
@@ -325,31 +325,28 @@ TEST_CASE("one rank per process runs its recorded weather fragments over NIXL",
 
   con.BeginTransaction();
   {
-    // This rank's instances, in kInstances' order: a leaf before a merge before the gather.
-    std::vector<std::size_t> mine;
-    std::vector<std::unique_ptr<streaming_fragment>> stages;
+    // This rank's instances as one fragment: a compute node runs its part of the query as one
+    // plan, in one execution window, whatever order the frontend sent the instances in.
+    std::vector<const sirius_plan*> mine;
+    bool gathers = false;
     for (std::size_t i = 0; i < weather.plans.size(); ++i) {
       if (weather.ranks[i] != rank) { continue; }
-      mine.push_back(i);
-      stages.push_back(
-        std::make_unique<streaming_fragment>(*con.context, weather.lower(i, service)));
+      mine.push_back(weather.plans[i].c_plan());
+      gathers = gathers || std::string_view(kInstances[i].fixture) == "gather";
     }
     REQUIRE_FALSE(mine.empty());
-
-    // Receivers are built first, then the fragments run in dependency order. A merge waits for
-    // the leaves of the other processes; what they sent before it was built was held for it.
-    for (std::size_t at = stages.size(); at-- > 0;) {
-      stages[at]->build();
-    }
-    for (std::size_t at = 0; at < stages.size(); ++at) {
-      if (std::string_view(kInstances[mine[at]].fixture).starts_with("leaf")) {
-        stages[at]->run();
-      } else {
-        run_receiver(*stages[at], *service, query);
-      }
-    }
-    if (std::string_view(kInstances[mine.back()].fixture) == "gather") {
-      auto result = stages.back()->take_result();
+    sirius::plan::instance_bindings bindings;
+    bindings.worker_ranks = weather.worker_ranks;
+    bindings.service      = service;
+    bindings.query        = query;
+    streaming_fragment fragment(*con.context,
+                                sirius::plan::lower_worker_plans(mine, bindings).spec);
+    fragment.build();
+    // A merge waits for the leaves of the other processes; what they sent before it was built
+    // was held for it.
+    run_receiver(fragment, *service, query);
+    if (gathers) {
+      auto result = fragment.take_result();
       REQUIRE_FALSE(result->HasError());
       CHECK(counts(*result) == duckdb_answer());
     }
@@ -368,6 +365,6 @@ TEST_CASE("one rank per process runs its recorded weather fragments over NIXL",
     }));
     REQUIRE_FALSE(finished->error);
   }
+  // The fragment ended the query on this rank when it returned.
   service->detach(finished_stream);
-  sirius::exchange::end_query(*service, query);
 }

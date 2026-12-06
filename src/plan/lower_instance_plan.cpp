@@ -31,7 +31,9 @@
 #include <algorithm>
 #include <array>
 #include <numeric>
+#include <optional>
 #include <set>
+#include <span>
 #include <utility>
 
 namespace sirius::plan {
@@ -216,9 +218,18 @@ void check_node(const sirius_plan_node& node,
 
 // ---- The operators, built when the fragment is.
 
+/// A stage of this worker whose exchange sink another of its stages reads.
+struct producer {
+  std::shared_ptr<const sirius_plan_node> body;
+  exec::exchange_output output;
+};
+
 struct build_state {
   duckdb::ClientContext& context;
   duckdb::SiriusContext& sirius;
+  /// By exchange id. The sink of each goes under the source that reads it.
+  const std::map<uint32_t, producer>& producers;
+  exec::exchange_edges edges;
   /// The contracts of the body's scans.
   std::shared_ptr<transparent::read_view_registry> read_views =
     std::make_shared<transparent::read_view_registry>();
@@ -352,14 +363,32 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
   return merge;
 }
 
+operator_ptr node_operator(const sirius_plan_node& node, build_state& build);
+
+/// The source of exchange @p id. Where a stage of this worker sends on that exchange, its sink
+/// is the source's child, as distribute_plan() puts a worker's own sink: one plan then runs both
+/// stages, and the source still reads what the other workers send.
+operator_ptr source_operator(uint32_t id, build_state& build)
+{
+  auto source =
+    exchange::make_fragment_source(build.context, *exec::catalog_for(build.context), id, 0);
+  if (auto found = build.producers.find(id); found != build.producers.end()) {
+    exec::fragment_spec sender;
+    sender.exchange_output = found->second.output;
+    sender.edges           = build.edges;
+    source->children.push_back(
+      exchange::make_fragment_sink(sender, node_operator(*found->second.body, build)));
+  }
+  return source;
+}
+
 operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
 {
   if (auto scan = std::get_if<ir::parquet_split_scan>(&node.value)) {
     return scan_operator(node, *scan, build);
   }
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
-    return exchange::make_fragment_source(
-      build.context, *exec::catalog_for(build.context), source->exchange_id, 0);
+    return source_operator(source->exchange_id, build);
   }
   if (auto filter = std::get_if<ir::filter>(&node.value)) {
     auto kept = duckdb::make_uniq<op::sirius_physical_filter>(
@@ -448,39 +477,114 @@ op::exchange_spec routing(const ir::exchange_sink& sink, const instance_bindings
   return spec;
 }
 
-}  // namespace
-
-lowered_instance lower_instance_plan(const sirius_plan& plan, const instance_bindings& bindings)
+/// The body under @p plan's terminal, and its exchange output if the terminal is a sink.
+std::pair<const sirius_plan_node*, std::optional<exec::exchange_output>> stage_of(
+  const sirius_plan& plan, const instance_bindings& bindings)
 {
   if (!plan.instance) {
     throw sirius::invalid_input_exception("lower_instance_plan: the plan is not an instance plan");
   }
+  if (auto sink = std::get_if<ir::exchange_sink>(&plan.root->value)) {
+    return {sink->input.get(), exec::exchange_output{sink->exchange_id, routing(*sink, bindings)}};
+  }
+  return {std::get<ir::output>(plan.root->value).input.get(), std::nullopt};
+}
+
+/// The exchange ids that @p node and what is under it read.
+void sources_of(const sirius_plan_node& node, std::set<uint32_t>& ids)
+{
+  if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
+    ids.insert(source->exchange_id);
+  }
+  if (auto join = std::get_if<ir::hash_join>(&node.value)) { sources_of(*join->build, ids); }
+  if (auto* input = sirius_plan_node_input(&node)) { sources_of(*input, ids); }
+}
+
+lowered_instance lower(std::span<const sirius_plan* const> plans,
+                       const instance_bindings& bindings,
+                       bool ends_query)
+{
   lowered_instance lowered;
-  const auto& terminal          = plan.root->value;
-  const sirius_plan_node* input = nullptr;
-  if (auto sink = std::get_if<ir::exchange_sink>(&terminal)) {
-    input = sink->input.get();
-    lowered.spec.exchange_output =
-      exec::exchange_output{sink->exchange_id, routing(*sink, bindings)};
-  } else {
-    input = std::get<ir::output>(terminal).input.get();
+  auto producers = std::make_shared<std::map<uint32_t, producer>>();
+  std::set<uint32_t> read;
+  std::shared_ptr<const sirius_plan_node> root;
+  for (const auto* plan : plans) {
+    auto [body, output] = stage_of(*plan, bindings);
+    sources_of(*body, read);
+    std::map<exec::stream_id_t, exec::stream_input_spec> inputs;
+    check_node(*body, bindings, inputs);
+    // merge() leaves behind what the spec already has.
+    lowered.spec.inputs.merge(inputs);
+    if (!inputs.empty()) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: two stages of the worker read exchange " +
+        std::to_string(inputs.begin()->first));
+    }
+    auto owned = std::shared_ptr<const sirius_plan_node>(ir::acquire(body));
+    if (!output) {
+      if (root) {
+        throw sirius::invalid_input_exception(
+          "lower_worker_plans: two stages of the worker have an output");
+      }
+      root = std::move(owned);
+    } else if (!producers->emplace(output->exchange_id, producer{std::move(owned), *output})
+                  .second) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: two stages of the worker send on "
+        "exchange " +
+        std::to_string(output->exchange_id));
+    }
   }
-  check_node(*input, bindings, lowered.spec.inputs);
+  // The stage no other stage of the worker reads is the root. With an output it is the query's
+  // result; else its sink is the fragment's exchange output.
+  for (auto found = producers->begin(); found != producers->end();) {
+    if (read.contains(found->first)) {
+      ++found;
+      continue;
+    }
+    if (root) {
+      throw sirius::not_implemented_exception(
+        "lower_worker_plans: stages of one worker that do not feed one another");
+    }
+    root                         = found->second.body;
+    lowered.spec.exchange_output = found->second.output;
+    found                        = producers->erase(found);
+  }
+  if (!root) {
+    throw sirius::invalid_input_exception(
+      "lower_worker_plans: the stages feed one another in a "
+      "circle");
+  }
   if (lowered.spec.exchange_output || !lowered.spec.inputs.empty()) {
-    lowered.spec.edges = exec::exchange_edges{bindings.service, bindings.query};
+    lowered.spec.edges = exec::exchange_edges{bindings.service, bindings.query, ends_query};
   }
-  // The spec outlives the caller's plan handle.
-  lowered.spec.operators = [body = std::shared_ptr<const sirius_plan_node>(ir::acquire(input))](
-                             duckdb::ClientContext& context) {
+  auto edges = lowered.spec.edges.value_or(exec::exchange_edges{});
+  // The spec outlives the caller's plan handles.
+  lowered.spec.operators = [root, producers, edges](duckdb::ClientContext& context) {
     auto sirius = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     if (!sirius) {
       throw sirius::invalid_input_exception(
         "lower_instance_plan: Sirius is not registered on this connection");
     }
-    build_state build{context, *sirius};
-    return node_operator(*body, build);
+    build_state build{context, *sirius, *producers, edges};
+    return node_operator(*root, build);
   };
   return lowered;
+}
+
+}  // namespace
+
+lowered_instance lower_instance_plan(const sirius_plan& plan, const instance_bindings& bindings)
+{
+  const sirius_plan* one[] = {&plan};
+  return lower(one, bindings, false);
+}
+
+lowered_instance lower_worker_plans(std::span<const sirius_plan* const> plans,
+                                    const instance_bindings& bindings)
+{
+  if (plans.empty()) { throw sirius::invalid_input_exception("lower_worker_plans: no stage"); }
+  return lower(plans, bindings, true);
 }
 
 }  // namespace sirius::plan

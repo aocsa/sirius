@@ -13,6 +13,7 @@
 #include "exec/streaming_fragment.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
+#include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
 #include <catch.hpp>
@@ -720,4 +721,74 @@ TEST_CASE("TPC-H query 12 as stages on 4 workers returns DuckDB's rows", "[plan]
                          {"root", {3}}},
                         122),
              q12_expected());
+}
+
+TEST_CASE("the stages of one worker run as one fragment that ends the query", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Query 1 as three stages, all on the one worker of a world of one: the partial aggregates,
+  // hashed to the final aggregates, gathered to the sort.
+  auto const scans   = WorkerSet::create("scan", 1).value();
+  auto const finals  = WorkerSet::create("final", 1).value();
+  auto const root    = WorkerSet::create("root", 1).value();
+  auto const partial = q1_partial({share_of(tpch().lineitem(), 0, 1)});
+  auto const s1 =
+    Plan::create_instance(
+      "S1", scans.at(0), partial.exchange_sink(1, Exchange::hash({0, 1}, finals), "S2").value())
+      .value();
+  auto const final_rows =
+    q1_final(PlanNode::exchange_source(1, partial.schema(), scans, "S1").value());
+  auto const s2 =
+    Plan::create_instance(
+      "S2", finals.at(0), final_rows.exchange_sink(2, Exchange::gather(root), "S3").value())
+      .value();
+  auto const s3 =
+    Plan::create_instance(
+      "S3",
+      root.at(0),
+      q1_sorted(PlanNode::exchange_source(2, final_rows.schema(), finals, "S2").value())
+        .output("result")
+        .value())
+      .value();
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"scan", {0}}, {"final", {0}}, {"root", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 13;
+
+  // In any order: the stage no other reads is the root.
+  const sirius_plan* stages[] = {s2.c_plan(), s3.c_plan(), s1.c_plan()};
+  auto lowered                = sirius::plan::lower_worker_plans(stages, bindings);
+  REQUIRE(lowered.spec.edges.has_value());
+  CHECK(lowered.spec.edges->ends_query);
+  CHECK_FALSE(lowered.spec.exchange_output.has_value());
+  CHECK(lowered.spec.inputs.size() == 2);
+
+  std::vector<std::vector<duckdb::Value>> rows;
+  con.BeginTransaction();
+  {
+    // One fragment, so one execution window. Its rows can only be right if the sinks of S1 and
+    // S2 ran under the sources that read them.
+    streaming_fragment fragment(*con.context, std::move(lowered.spec));
+    fragment.build();
+    run_receiver(fragment, *ranks.all[0].service, bindings.query);
+    rows = rows_of(*fragment.take_result());
+  }
+  con.Rollback();
+  check_rows(rows, q1_expected());
+
+  // Two stages that do not feed each other would be a plan with two roots.
+  auto const other = Plan::create_instance("S1",
+                                           scans.at(0),
+                                           q6_partial({share_of(tpch().lineitem(), 0, 1)})
+                                             .exchange_sink(7, Exchange::gather(root), "S9")
+                                             .value())
+                       .value();
+  const sirius_plan* apart[] = {s1.c_plan(), other.c_plan()};
+  CHECK_THROWS_AS(sirius::plan::lower_worker_plans(apart, bindings),
+                  sirius::not_implemented_exception);
 }

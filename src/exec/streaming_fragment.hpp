@@ -65,6 +65,11 @@ struct exchange_output {
 struct exchange_edges {
   std::shared_ptr<exchange::exchange_service> service;
   std::uint64_t query;
+  /// This fragment is all of the query on this worker. run() then ends the query here when it
+  /// returns (exchange::end_query), as a distributed SQL query's window does at its end, and the
+  /// host ends nothing. Unset, the worker may run further fragments of the query, and the host
+  /// ends it.
+  bool ends_query = false;
 };
 
 struct stream_input_spec {

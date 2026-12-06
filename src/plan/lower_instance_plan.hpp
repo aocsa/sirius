@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -69,5 +70,19 @@ struct lowered_instance {
 ///         one state per measure.
 [[nodiscard]] lowered_instance lower_instance_plan(const sirius_plan& plan,
                                                    const instance_bindings& bindings);
+
+/// Lowers every stage of one query that one worker runs, as one fragment. Where a stage reads
+/// an exchange that another of these stages sends on, that stage's sink goes under the source,
+/// so the worker runs its part of the query as one plan in one execution window: it is admitted
+/// once, and no stage of it waits for a later one to be started. The fragment ends the query on
+/// the worker when it returns (exec::exchange_edges::ends_query).
+///
+/// @throws what lower_instance_plan() throws for a stage.
+/// @throws sirius::invalid_input_exception on no stage, two stages with an output, two that send
+///         on one exchange or two that read one, and stages that feed one another in a circle.
+/// @throws sirius::not_implemented_exception on stages that do not feed one another: they would
+///         be a plan with two roots.
+[[nodiscard]] lowered_instance lower_worker_plans(std::span<const sirius_plan* const> plans,
+                                                  const instance_bindings& bindings);
 
 }  // namespace sirius::plan
