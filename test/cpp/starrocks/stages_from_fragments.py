@@ -22,6 +22,10 @@ equalities (other_join_conjuncts) is a filter above the join, over the join's ou
 
 A join is an inner join or a left semi join ("type"); its first child probes and its second
 builds, as StarRocks runs it. A left semi join's output is its probe's columns.
+An inner join's output is its probe's columns, then its build's, and the names are unique: a
+build column that has the name of a probe column (the query reads a table twice) is named with
+its slot id, "n_name_52", by the project or the exchange source that brings it to the join, and
+keeps that name from there on. No other column's name changes.
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 A SELECT_NODE is a filter over its child.
@@ -581,6 +585,17 @@ def check_names(cols, where):
     slots = [c["slot"] for c in cols if c["slot"] is not None]
     if len(set(slots)) != len(slots):
         die(f"{where}: output slots are not unique: {slots}")
+
+
+def rename(node, index, name, where):
+    """Name output column `index` of a NODE `name`, in the project or the exchange source that
+    names it."""
+    if node["op"] in ("filter", "sort", "top_n"):
+        rename(node["input"], index, name, where)
+    elif node["op"] in ("project", "exchange_source"):
+        node["columns"][index]["name"] = name
+    else:
+        die(f"{where}: a column of a {node['op']} cannot be named {name}")
 
 
 def sort_keys(info, cols, where):
@@ -1214,7 +1229,13 @@ class Translator:
         }
         cols = copy.deepcopy(probe_cols)
         if kind == "inner":
-            cols += copy.deepcopy(build_cols)
+            taken = {c["name"] for c in cols}
+            for i, c in enumerate(copy.deepcopy(build_cols)):
+                if c["name"] in taken:
+                    note(where, f"build column {c['name']} is named with its slot id")
+                    c["name"] = f"{c['name']}_{c['slot']}"
+                    rename(build, i, c["name"], where)
+                cols.append(c)
         if join.get("other_join_conjuncts"):
             # Only for an inner join does a filter above it keep the rows the join would: a
             # left semi join's output has no build columns for the filter to read.

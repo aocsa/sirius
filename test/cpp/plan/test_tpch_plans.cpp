@@ -862,6 +862,177 @@ std::vector<std::vector<duckdb::Value>> q5_expected()
   return rows;
 }
 
+// ---- Query 7: the revenue of what one of two nations shipped to the other in two years, by the
+// ---- supplier's nation, the customer's nation and the year.
+
+constexpr std::int32_t kQ7LastShipdate = 9861;  // 1996-12-31
+
+/// The query's two nations, as (n_nationkey, n_name); the key is an Int32. The recorded plan's
+/// scan for the customers states the IN list @p twice, the second time the other way round.
+sirius::PlanNode q7_nation(std::vector<sirius::ScanSplit> splits, bool twice)
+{
+  using namespace sirius;
+  Field columns[] = {{"n_nationkey", DataType::int32, true}, {"n_name", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("nation", splits, Schema::create(columns).value()).value();
+  auto named = [&](std::string_view nation) {
+    return scan.column(1)
+      .value()
+      .compare(Comparison::equal, Expression::literal_string(nation).value())
+      .value();
+  };
+  auto either = named("FRANCE").or_(named("GERMANY")).value();
+  if (twice) { either = named("GERMANY").or_(named("FRANCE")).value().and_(either).value(); }
+  return scan.filter(either.and_(scan.column(0).value().is_not_null().value()).value()).value();
+}
+
+/// @p table, scanned by the join's own worker as (@p key, @p nation_key), probes a hash table of
+/// @p nations, as (the key, the nation's name as @p name). The query's last join has a nation's
+/// name on each side and a join's column names are distinct, so each side names its own here.
+sirius::PlanNode q7_with_nation(const std::string& table,
+                                const std::string& key,
+                                const std::string& nation_key,
+                                const std::string& name,
+                                std::vector<sirius::ScanSplit> splits,
+                                const sirius::PlanNode& nations)
+{
+  using namespace sirius;
+  Field columns[] = {{key, DataType::int64, true}, {nation_key, DataType::int32, true}};
+  auto scan = PlanNode::scan_parquet_splits(table, splits, Schema::create(columns).value()).value();
+  auto rows = scan
+                .filter(scan.column(0)
+                          .value()
+                          .is_not_null()
+                          .value()
+                          .and_(scan.column(1).value().is_not_null().value())
+                          .value())
+                .value();
+  std::size_t row_nation[]       = {1};
+  std::size_t nation_key_of[]    = {0};
+  auto joined                    = rows.hash_join(nations, row_nation, nation_key_of).value();
+  NamedExpression kept_columns[] = {{key, joined.column(0).value()},
+                                    {name, joined.column(3).value()}};
+  return joined.project(kept_columns).value();
+}
+
+/// lineitem's rows of the two years, scanned by the join's own worker, probe a hash table of
+/// @p suppliers, as (l_orderkey, supp_nation, l_year, volume); the year is an Int64.
+sirius::PlanNode q7_lineitem(std::vector<sirius::ScanSplit> splits,
+                             const sirius::PlanNode& suppliers)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_orderkey", DataType::int64, true},
+                     {"l_suppkey", DataType::int64, true},
+                     {"l_extendedprice", DataType::float64, true},
+                     {"l_discount", DataType::float64, true},
+                     {"l_shipdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto date     = [](std::int32_t days) { return Expression::literal_date(days).value(); };
+  auto shipdate = scan.column(4).value();
+  auto rows =
+    scan
+      .filter(shipdate.compare(Comparison::greater_equal, date(k1995))
+                .value()
+                .and_(shipdate.compare(Comparison::less_equal, date(kQ7LastShipdate)).value())
+                .value())
+      .value();
+  std::size_t line_supplier[]    = {1};
+  std::size_t supplier_key[]     = {0};
+  auto joined                    = rows.hash_join(suppliers, line_supplier, supplier_key).value();
+  auto one                       = Expression::literal_float64(1).value();
+  NamedExpression kept_columns[] = {
+    {"l_orderkey", joined.column(0).value()},
+    {"supp_nation", joined.column(6).value()},
+    {"l_year", joined.column(4).value().year().value()},
+    {"volume",
+     joined.column(2).value().multiply(one.subtract(joined.column(3).value()).value()).value()}};
+  return joined.project(kept_columns).value();
+}
+
+/// orders, scanned by the join's own worker, probes a hash table of @p customers, as (o_orderkey,
+/// cust_nation).
+sirius::PlanNode q7_orders(std::vector<sirius::ScanSplit> splits, const sirius::PlanNode& customers)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_orderkey", DataType::int64, true}, {"o_custkey", DataType::int64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+  auto rows                    = scan.filter(scan.column(1).value().is_not_null().value()).value();
+  std::size_t order_customer[] = {1};
+  std::size_t customer_key[]   = {0};
+  auto joined                  = rows.hash_join(customers, order_customer, customer_key).value();
+  NamedExpression kept_columns[] = {{"o_orderkey", joined.column(0).value()},
+                                    {"cust_nation", joined.column(3).value()}};
+  return joined.project(kept_columns).value();
+}
+
+/// @p lines probes a hash table of @p orders on the order key. The rest of the join's condition,
+/// that the two nations are the query's two, either way round, is a filter over the joined rows
+/// (the lines' 4 columns, then the orders' 2); the partial sum of the volume by the supplier's
+/// nation, the customer's nation and the year.
+sirius::PlanNode q7_partial(const sirius::PlanNode& lines, const sirius::PlanNode& orders)
+{
+  using namespace sirius;
+  std::size_t key[] = {0};
+  auto joined       = lines.hash_join(orders, key, key).value();
+  auto from_to      = [&](std::string_view supplier, std::string_view customer) {
+    auto is = [&](std::size_t column, std::string_view nation) {
+      return joined.column(column)
+        .value()
+        .compare(Comparison::equal, Expression::literal_string(nation).value())
+        .value();
+    };
+    return is(1, supplier).and_(is(5, customer)).value();
+  };
+  auto rows =
+    joined.filter(from_to("FRANCE", "GERMANY").or_(from_to("GERMANY", "FRANCE")).value()).value();
+  NamedExpression kept_columns[] = {{"supp_nation", rows.column(1).value()},
+                                    {"l_year", rows.column(2).value()},
+                                    {"volume", rows.column(3).value()},
+                                    {"cust_nation", rows.column(5).value()}};
+  std::size_t keys[]             = {0, 3, 1};
+  Measure sum[]                  = {{AggregateFunction::sum, 2, "revenue"}};
+  return rows.project(kept_columns).value().aggregate(AggregatePhase::partial, keys, sum).value();
+}
+
+sirius::PlanNode q7_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{0, false, true}, {1, false, true}, {2, false, true}};
+  return rows.sort(keys).value();
+}
+
+/// The final sums over the partial states, by the two nations and the year.
+sirius::PlanNode q7_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0, 1, 2};
+  Measure sum[]      = {{AggregateFunction::sum, 3, "revenue"}};
+  return q7_sorted(states.aggregate(AggregatePhase::final, keys, sum).value());
+}
+
+/// The query as the benchmark states it; the recorded plan is of a form with join hints, and of
+/// two other nations.
+std::vector<std::vector<duckdb::Value>> q7_expected()
+{
+  auto con  = cpu_connection();
+  auto rows = rows_of(*con.Query(
+    "SELECT supp_nation, cust_nation, l_year, sum(volume) AS revenue FROM (SELECT "
+    "n1.n_name AS supp_nation, n2.n_name AS cust_nation, extract(year FROM l_shipdate) AS l_year, "
+    "l_extendedprice * (1 - l_discount) AS volume FROM read_parquet('" +
+    tpch().suppliers() + "'), read_parquet('" + tpch().lineitem() + "'), read_parquet('" +
+    tpch().orders() + "'), read_parquet('" + tpch().customer() + "'), read_parquet('" +
+    tpch().nation() + "') n1, read_parquet('" + tpch().nation() +
+    "') n2 WHERE s_suppkey = l_suppkey AND o_orderkey = l_orderkey AND c_custkey = o_custkey AND "
+    "s_nationkey = n1.n_nationkey AND c_nationkey = n2.n_nationkey AND "
+    "((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY') OR "
+    "(n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE')) AND "
+    "l_shipdate BETWEEN DATE '1995-01-01' AND DATE '1996-12-31') AS shipping "
+    "GROUP BY supp_nation, cust_nation, l_year ORDER BY supp_nation, cust_nation, l_year"));
+  REQUIRE(rows.size() == 4);
+  return rows;
+}
+
 // ---- Query 8: a nation's share of the revenue of a part type sold in a region, by the year of
 // ---- the order.
 
@@ -3336,6 +3507,170 @@ TEST_CASE("TPC-H query 8 as stages on 4 workers returns DuckDB's rows", "[plan][
                          {"root", {3}}},
                         82),
              q8_expected());
+}
+
+TEST_CASE("TPC-H query 7 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it: one worker scans the two
+  // nations, broadcast to 4 joins that each scan supplier, whose rows are broadcast, by 4
+  // senders, to 4 joins that each scan the two years' lineitem and take the year of the ship
+  // date. The same worker scans the two nations again, broadcast to 4 joins that each scan
+  // customer, broadcast to 4 joins that each scan orders. The lines and the orders are hashed on
+  // the order key to 4 joins, whose condition beyond the key, on the two nations' names, is a
+  // filter above the join; their partial sums by the two names and the year are hashed on the
+  // three to 4 final sums that sort; gathered to the root, which sorts again (the frontend merges
+  // ordered streams there; see query 1).
+  auto const supplier_nation = WorkerSet::create("supplier_nation", 1).value();
+  auto const suppliers       = WorkerSet::create("supplier", 4).value();
+  auto const line_joins      = WorkerSet::create("lineitem", 4).value();
+  auto const customer_nation = WorkerSet::create("customer_nation", 1).value();
+  auto const customers       = WorkerSet::create("customer", 4).value();
+  auto const order_joins     = WorkerSet::create("orders", 4).value();
+  auto const joins           = WorkerSet::create("join", 4).value();
+  auto const finals          = WorkerSet::create("final", 4).value();
+  auto const root            = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  auto const supplier_nations = q7_nation({share_of(tpch().nation(), 0, 1)}, false);
+  stages.push_back(
+    {Plan::create_instance(
+       "S1",
+       supplier_nation.at(0),
+       supplier_nations.exchange_sink(3, Exchange::broadcast(suppliers), "S2").value())
+       .value(),
+     2,
+     false});
+  // Every supplier is joined once: supplier is 4 files, and every worker has the two nations.
+  std::optional<Schema> named_suppliers;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q7_with_nation(
+      "supplier",
+      "s_suppkey",
+      "s_nationkey",
+      "supp_nation",
+      {share_of(tpch().supplier(worker), 0, 1)},
+      PlanNode::exchange_source(3, supplier_nations.schema(), supplier_nation, "S1").value());
+    named_suppliers = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             suppliers.at(worker),
+                             rows.exchange_sink(6, Exchange::broadcast(line_joins), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q7_lineitem({share_of(tpch().lineitem(), worker, 4)},
+                  PlanNode::exchange_source(6, *named_suppliers, suppliers, "S2").value());
+    lines = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             line_joins.at(worker),
+                             rows.exchange_sink(9, Exchange::hash({0}, joins), "S7").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const customer_nations = q7_nation({share_of(tpch().nation(), 0, 1)}, true);
+  stages.push_back(
+    {Plan::create_instance(
+       "S4",
+       customer_nation.at(0),
+       customer_nations.exchange_sink(13, Exchange::broadcast(customers), "S5").value())
+       .value(),
+     2,
+     false});
+  std::optional<Schema> named_customers;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q7_with_nation(
+      "customer",
+      "c_custkey",
+      "c_nationkey",
+      "cust_nation",
+      {share_of(tpch().customer(), worker, 4)},
+      PlanNode::exchange_source(13, customer_nations.schema(), customer_nation, "S4").value());
+    named_customers = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S5",
+                             customers.at(worker),
+                             rows.exchange_sink(16, Exchange::broadcast(order_joins), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q7_orders({share_of(tpch().orders(), worker, 4)},
+                PlanNode::exchange_source(16, *named_customers, customers, "S5").value());
+    orders = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S6",
+                             order_joins.at(worker),
+                             rows.exchange_sink(19, Exchange::hash({0}, joins), "S7").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q7_partial(PlanNode::exchange_source(9, *lines, line_joins, "S3").value(),
+                 PlanNode::exchange_source(19, *orders, order_joins, "S6").value());
+    states = partial.schema();
+    stages.push_back({Plan::create_instance(
+                        "S7",
+                        joins.at(worker),
+                        partial.exchange_sink(23, Exchange::hash({0, 1, 2}, finals), "S8").value())
+                        .value(),
+                      worker,
+                      true});
+  }
+  REQUIRE(states->field(2).value().type == DataType::int64);
+  std::optional<Schema> sums;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const sorted = q7_final(PlanNode::exchange_source(23, *states, joins, "S7").value());
+    sums              = sorted.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S8", finals.at(worker), sorted.exchange_sink(26, Exchange::gather(root), "S9").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q7_sorted(PlanNode::exchange_source(26, *sums, finals, "S8").value());
+  stages.push_back(
+    {Plan::create_instance("S9", root.at(0), result.output("result").value()).value(), 2, true});
+
+  REQUIRE(stages.size() == 27);
+  CHECK(stages[5].plan.describe().value().contains(" = year(e"));
+  auto const join_text = stages[18].plan.describe().value();
+  INFO(join_text);
+  CHECK(join_text.contains(
+    "ExchangeSink x23 hash(supp_nation, cust_nation, l_year) -> S8 [final#0..3]\n"
+    "└─ Aggregate partial keys=[supp_nation, cust_nation, l_year] measures=[sum(volume)]\n"
+    "   └─ Project [supp_nation := "));
+  CHECK(join_text.contains("      └─ Filter(e"));
+  CHECK(
+    join_text.contains("         └─ HashJoin inner [l_orderkey] = build [o_orderkey]\n"
+                       "            ├─ ExchangeSource x9 <- S3 senders=[lineitem#0..3]\n"
+                       "            └─ ExchangeSource x19 <- S6 senders=[orders#0..3]\n"));
+
+  check_rows(run_stages(stages,
+                        4,
+                        {{"supplier_nation", {2}},
+                         {"supplier", {0, 1, 2, 3}},
+                         {"lineitem", {0, 1, 2, 3}},
+                         {"customer_nation", {2}},
+                         {"customer", {0, 1, 2, 3}},
+                         {"orders", {0, 1, 2, 3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"root", {2}}},
+                        72),
+             q7_expected());
 }
 
 TEST_CASE("a lowered year of a date is an Int64 that is grouped by and sorted by",
