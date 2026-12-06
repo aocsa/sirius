@@ -89,12 +89,17 @@ struct tpch_files {
     INFO(orders_copied->GetError());
     REQUIRE_FALSE(orders_copied->HasError());
     auto const customer_copied = con.Query(
-      "COPY (SELECT c_custkey, c_name, c_mktsegment, c_nationkey::INTEGER AS c_nationkey FROM "
-      "read_parquet('" +
+      "COPY (SELECT c_custkey, c_name, c_address, c_nationkey::INTEGER AS c_nationkey, c_phone, "
+      "c_acctbal::DOUBLE AS c_acctbal, c_mktsegment, c_comment FROM read_parquet('" +
       source + "/customer.parquet')) TO '" + customer() +
       "' (FORMAT parquet, ROW_GROUP_SIZE 2000)");
     INFO(customer_copied->GetError());
     REQUIRE_FALSE(customer_copied->HasError());
+    auto const nation_copied =
+      con.Query("COPY (SELECT n_nationkey::INTEGER AS n_nationkey, n_name FROM read_parquet('" +
+                source + "/nation.parquet')) TO '" + nation() + "' (FORMAT parquet)");
+    INFO(nation_copied->GetError());
+    REQUIRE_FALSE(nation_copied->HasError());
     auto const part_copied =
       con.Query("COPY (SELECT p_partkey, p_type FROM read_parquet('" + source +
                 "/part.parquet')) TO '" + part() + "' (FORMAT parquet, ROW_GROUP_SIZE 4000)");
@@ -122,6 +127,7 @@ struct tpch_files {
   [[nodiscard]] std::string orders() const { return (directory / "orders.parquet").string(); }
   [[nodiscard]] std::string part() const { return (directory / "part.parquet").string(); }
   [[nodiscard]] std::string customer() const { return (directory / "customer.parquet").string(); }
+  [[nodiscard]] std::string nation() const { return (directory / "nation.parquet").string(); }
   /// File @p file of supplier's 4, or all of them.
   [[nodiscard]] std::string supplier(int file) const
   {
@@ -521,6 +527,194 @@ std::vector<std::vector<duckdb::Value>> q3_expected()
     "LIMIT 11"));
   REQUIRE(rows.size() == 11);
   REQUIRE(rows[9][1].GetValue<double>() > rows[10][1].GetValue<double>());
+  rows.pop_back();
+  return rows;
+}
+
+// ---- Query 10: the 20 customers with the largest revenue of returned items, of the orders of a
+// ---- quarter.
+
+constexpr std::int32_t kQ10FirstOrderdate = 8674;  // 1993-10-01
+constexpr std::int32_t kQ10EndOrderdate   = 8766;  // 1994-01-01
+
+/// The orders of the quarter, as (o_orderkey, o_custkey).
+sirius::PlanNode q10_orders(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_orderkey", DataType::int64, true},
+                     {"o_custkey", DataType::int64, true},
+                     {"o_orderdate", DataType::date, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+  auto date      = [](std::int32_t days) { return Expression::literal_date(days).value(); };
+  auto orderdate = scan.column(2).value();
+  auto kept =
+    scan.column(1)
+      .value()
+      .is_not_null()
+      .value()
+      .and_(orderdate.compare(Comparison::greater_equal, date(kQ10FirstOrderdate)).value())
+      .value()
+      .and_(orderdate.compare(Comparison::less, date(kQ10EndOrderdate)).value())
+      .value()
+      .and_(scan.column(0).value().is_not_null().value())
+      .value();
+  auto rows                      = scan.filter(kept).value();
+  NamedExpression kept_columns[] = {{"o_orderkey", rows.column(0).value()},
+                                    {"o_custkey", rows.column(1).value()}};
+  return rows.project(kept_columns).value();
+}
+
+/// The returned rows of lineitem, scanned by the join's own worker, probe a hash table of
+/// @p orders; the partial sum of the revenue by customer.
+sirius::PlanNode q10_partial_revenue(std::vector<sirius::ScanSplit> splits,
+                                     const sirius::PlanNode& orders)
+{
+  using namespace sirius;
+  Field columns[] = {{"l_returnflag", DataType::string, true},
+                     {"l_orderkey", DataType::int64, true},
+                     {"l_extendedprice", DataType::float64, true},
+                     {"l_discount", DataType::float64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value()).value();
+  auto kept = scan.column(0)
+                .value()
+                .compare(Comparison::equal, Expression::literal_string("R").value())
+                .value()
+                .and_(scan.column(1).value().is_not_null().value())
+                .value();
+  auto rows                      = scan.filter(kept).value();
+  NamedExpression kept_columns[] = {{"l_orderkey", rows.column(1).value()},
+                                    {"l_extendedprice", rows.column(2).value()},
+                                    {"l_discount", rows.column(3).value()}};
+  std::size_t key[]              = {0};
+  auto joined = rows.project(kept_columns).value().hash_join(orders, key, key).value();
+  auto one    = Expression::literal_float64(1).value();
+  NamedExpression projected[] = {
+    {"o_custkey", joined.column(4).value()},
+    {"revenue",
+     joined.column(1).value().multiply(one.subtract(joined.column(2).value()).value()).value()}};
+  Measure sum[] = {{AggregateFunction::sum, 1, "revenue"}};
+  return joined.project(projected).value().aggregate(AggregatePhase::partial, key, sum).value();
+}
+
+/// The final sums over the partial states, as (o_custkey, revenue).
+sirius::PlanNode q10_revenue(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "revenue"}};
+  return states.aggregate(AggregatePhase::final, keys, sum).value();
+}
+
+/// The nations, as (n_nationkey, n_name); the key is an Int32.
+sirius::PlanNode q10_nation(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"n_nationkey", DataType::int32, true}, {"n_name", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("nation", splits, Schema::create(columns).value()).value();
+  return scan.filter(scan.column(0).value().is_not_null().value()).value();
+}
+
+/// The first 20 rows by revenue, largest first, of rows that are (c_custkey, c_name, c_acctbal,
+/// c_phone, n_name, c_address, c_comment, revenue).
+sirius::PlanNode q10_first(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{7, true}};
+  return rows.top_n(keys, 20).value();
+}
+
+/// customer, scanned by the join's own worker, probes a hash table of @p revenues, and its rows
+/// one of @p nations; the partial sums by the query's 7 keys.
+sirius::PlanNode q10_partial(std::vector<sirius::ScanSplit> splits,
+                             const sirius::PlanNode& revenues,
+                             const sirius::PlanNode& nations)
+{
+  using namespace sirius;
+  Field columns[] = {{"c_custkey", DataType::int64, true},
+                     {"c_name", DataType::string, true},
+                     {"c_address", DataType::string, true},
+                     {"c_nationkey", DataType::int32, true},
+                     {"c_phone", DataType::string, true},
+                     {"c_acctbal", DataType::float64, true},
+                     {"c_comment", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(columns).value()).value();
+  auto rows                     = scan.filter(scan.column(3).value().is_not_null().value()).value();
+  std::size_t customer_key[]    = {0};
+  std::size_t revenue_key[]     = {0};
+  auto with_revenue             = rows.hash_join(revenues, customer_key, revenue_key).value();
+  NamedExpression customers[]   = {{"c_custkey", with_revenue.column(0).value()},
+                                   {"c_name", with_revenue.column(1).value()},
+                                   {"c_address", with_revenue.column(2).value()},
+                                   {"c_nationkey", with_revenue.column(3).value()},
+                                   {"c_phone", with_revenue.column(4).value()},
+                                   {"c_acctbal", with_revenue.column(5).value()},
+                                   {"c_comment", with_revenue.column(6).value()},
+                                   {"revenue", with_revenue.column(8).value()}};
+  std::size_t customer_nation[] = {3};
+  std::size_t nation_key[]      = {0};
+  auto joined =
+    with_revenue.project(customers).value().hash_join(nations, customer_nation, nation_key).value();
+  NamedExpression kept_columns[] = {{"c_custkey", joined.column(0).value()},
+                                    {"c_name", joined.column(1).value()},
+                                    {"c_address", joined.column(2).value()},
+                                    {"c_phone", joined.column(4).value()},
+                                    {"c_acctbal", joined.column(5).value()},
+                                    {"c_comment", joined.column(6).value()},
+                                    {"revenue", joined.column(7).value()},
+                                    {"n_name", joined.column(9).value()}};
+  std::size_t keys[]             = {0, 1, 4, 3, 7, 2, 5};
+  Measure sum[]                  = {{AggregateFunction::sum, 6, "revenue"}};
+  return joined.project(kept_columns).value().aggregate(AggregatePhase::partial, keys, sum).value();
+}
+
+/// The final sums over the partial states, and the first 20 of them.
+sirius::PlanNode q10_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0, 1, 2, 3, 4, 5, 6};
+  Measure sum[]      = {{AggregateFunction::sum, 7, "revenue"}};
+  return q10_first(states.aggregate(AggregatePhase::final, keys, sum).value());
+}
+
+/// The first 20 of the workers' first rows, with the columns in the query's order.
+sirius::PlanNode q10_result(const sirius::PlanNode& firsts)
+{
+  using namespace sirius;
+  auto const first          = q10_first(firsts);
+  NamedExpression columns[] = {{"c_custkey", first.column(0).value()},
+                               {"c_name", first.column(1).value()},
+                               {"revenue", first.column(7).value()},
+                               {"c_acctbal", first.column(2).value()},
+                               {"n_name", first.column(4).value()},
+                               {"c_address", first.column(5).value()},
+                               {"c_phone", first.column(3).value()},
+                               {"c_comment", first.column(6).value()}};
+  return first.project(columns).value();
+}
+
+/// The form of the query the recorded plan is of: the revenue by customer key, then joined to
+/// customer and nation. The 21st row has another revenue, so the 20 are one set.
+std::vector<std::vector<duckdb::Value>> q10_expected()
+{
+  auto con  = cpu_connection();
+  auto rows = rows_of(*con.Query(
+    "SELECT c_custkey, c_name, sum(rev) AS revenue, c_acctbal, n_name, c_address, c_phone, "
+    "c_comment FROM read_parquet('" +
+    tpch().customer() +
+    "') JOIN (SELECT o_custkey, sum(l_extendedprice * (1 - l_discount)) AS rev FROM "
+    "read_parquet('" +
+    tpch().lineitem() + "') JOIN read_parquet('" + tpch().orders() +
+    "') ON l_orderkey = o_orderkey WHERE o_orderdate >= DATE '1993-10-01' AND "
+    "o_orderdate < DATE '1994-01-01' AND l_returnflag = 'R' GROUP BY o_custkey) "
+    "ON c_custkey = o_custkey JOIN read_parquet('" +
+    tpch().nation() +
+    "') ON c_nationkey = n_nationkey GROUP BY c_custkey, c_name, c_acctbal, c_phone, n_name, "
+    "c_address, c_comment ORDER BY revenue DESC LIMIT 21"));
+  REQUIRE(rows.size() == 21);
+  REQUIRE(rows[19][2].GetValue<double>() > rows[20][2].GetValue<double>());
   rows.pop_back();
   return rows;
 }
@@ -1668,6 +1862,132 @@ TEST_CASE("TPC-H query 3 as stages on 4 workers returns DuckDB's rows", "[plan][
                          {"root", {1}}},
                         32),
              q3_expected());
+}
+
+TEST_CASE("TPC-H query 10 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it: 4 scans of orders, broadcast
+  // to 4 joins that each scan lineitem, with the partial sums of the revenue by customer; hashed
+  // on the customer key to 4 final sums, broadcast to 4 joins that each scan customer. Their
+  // rows probe the nations, which one worker scans and broadcasts, for the partial sums by the
+  // query's 7 keys; hashed on the keys to 4 final sums that keep their first 20, gathered to the
+  // root, which keeps the first 20 of them all (the frontend merges ordered streams there; see
+  // query 1).
+  auto const order_scans = WorkerSet::create("orders", 4).value();
+  auto const line_joins  = WorkerSet::create("lineitem", 4).value();
+  auto const revenues    = WorkerSet::create("revenue", 4).value();
+  auto const nation_scan = WorkerSet::create("nation", 1).value();
+  auto const customers   = WorkerSet::create("customer", 4).value();
+  auto const finals      = WorkerSet::create("final", 4).value();
+  auto const root        = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> orders;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q10_orders({share_of(tpch().orders(), worker, 4)});
+    orders          = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             order_scans.at(worker),
+                             rows.exchange_sink(5, Exchange::broadcast(line_joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> revenue_states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q10_partial_revenue({share_of(tpch().lineitem(), worker, 4)},
+                          PlanNode::exchange_source(5, *orders, order_scans, "S1").value());
+    revenue_states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             line_joins.at(worker),
+                             partial.exchange_sink(9, Exchange::hash({0}, revenues), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> revenue;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const sums =
+      q10_revenue(PlanNode::exchange_source(9, *revenue_states, line_joins, "S2").value());
+    revenue = sums.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             revenues.at(worker),
+                             sums.exchange_sink(11, Exchange::broadcast(customers), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const nations = q10_nation({share_of(tpch().nation(), 0, 1)});
+  stages.push_back(
+    {Plan::create_instance("S4",
+                           nation_scan.at(0),
+                           nations.exchange_sink(15, Exchange::broadcast(customers), "S5").value())
+       .value(),
+     2,
+     false});
+  // Every customer is joined once: the shares of customer are disjoint, and every worker has all
+  // of both build sides.
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q10_partial({share_of(tpch().customer(), worker, 4)},
+                  PlanNode::exchange_source(11, *revenue, revenues, "S3").value(),
+                  PlanNode::exchange_source(15, nations.schema(), nation_scan, "S4").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S5",
+         customers.at(worker),
+         partial.exchange_sink(19, Exchange::hash({0, 1, 2, 3, 4, 5, 6}, finals), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  REQUIRE(states->field(2).value().type == DataType::float64);
+  std::optional<Schema> firsts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const first = q10_final(PlanNode::exchange_source(19, *states, customers, "S5").value());
+    firsts           = first.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S6", finals.at(worker), first.exchange_sink(22, Exchange::gather(root), "S7").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q10_result(PlanNode::exchange_source(22, *firsts, finals, "S6").value());
+  stages.push_back(
+    {Plan::create_instance("S7", root.at(0), result.output("result").value()).value(), 1, true});
+
+  auto const nation_text = stages[12].plan.describe().value();
+  INFO(nation_text);
+  CHECK(
+    nation_text.contains("ExchangeSink x15 broadcast -> S5 [customer#0..3]\n"
+                         "└─ Filter(e0)\n"));
+  auto const customer_text = stages[13].plan.describe().value();
+  INFO(customer_text);
+  CHECK(customer_text.contains(
+    "└─ Aggregate partial keys=[c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, "
+    "c_comment] measures=[sum(revenue)]\n"));
+  CHECK(customer_text.contains("      └─ HashJoin inner [c_nationkey] = build [n_nationkey]\n"));
+  CHECK(customer_text.contains("         │  └─ HashJoin inner [c_custkey] = build [o_custkey]\n"));
+  CHECK(customer_text.contains("         └─ ExchangeSource x15 <- S4 senders=[nation#0]\n"));
+
+  check_rows(run_stages(stages,
+                        4,
+                        {{"orders", {0, 1, 2, 3}},
+                         {"lineitem", {0, 1, 2, 3}},
+                         {"revenue", {0, 1, 2, 3}},
+                         {"nation", {2}},
+                         {"customer", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"root", {1}}},
+                        102),
+             q10_expected());
 }
 
 TEST_CASE("a lowered one-phase aggregate is both halves, and returns DuckDB's rows",
