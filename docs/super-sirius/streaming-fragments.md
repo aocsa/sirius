@@ -133,6 +133,7 @@ struct bound_plan {
 
 struct fragment_spec {
   logical_plan_source plan_source;                   // ClientContext& -> bound_plan, called once
+  operator_source operators;                          // or: ClientContext& -> physical operators
   std::map<stream_id_t, stream_input_spec> inputs;    // schema + expected senders per input
   std::vector<stream_id_t> outputs;                   // outputs[i] = partition i; empty = result
   std::optional<op::partition_spec> partitioning;     // illegal when outputs.size() < 2
@@ -141,7 +142,7 @@ struct fragment_spec {
 };
 ```
 
-**Constructor.** A plan source is required. Empty `outputs` is a `RESULT_COLLECTOR`. More than one
+**Constructor.** Exactly one of `plan_source` and `operators` is required. Empty `outputs` is a `RESULT_COLLECTOR`. More than one
 output requires `partitioning` (a gather to N outputs would leave N-1 empty). `partitioning` on
 fewer than two outputs is rejected, so `declare_output_broadcast()` or `declare_output_hash_key()`
 on 0 or 1 outputs fails at `build()` instead of silently routing every row to one destination.
@@ -150,14 +151,17 @@ on 0 or 1 outputs fails at `build()` instead of silently routing every row to on
 physical plan, and roots it in a `sirius_physical_streaming_sink` or
 `sirius_physical_materialized_collector`. The root waits in `_plan_root` until `run()`.
 
+With `operators` set, `build()` calls it instead: the caller returns the body as physical
+operators, and nothing binds, optimizes or plans it. The body then runs the operators, in the
+order, that the caller built. `exchange::make_fragment_source()` makes the leaf of an exchange
+input; the inputs are already declared when `operators` runs.
+
 - **No query window.** It holds the query-lifecycle slot (`SlotGuard`) only around
   `create_plan()`, which reads the pinned-table registry, and records that registry's epoch. The
   transparent path usually plans this way too, but re-plans inside the window when the epoch
   changed or a prepared statement executes again. Any number of fragments can be built before any runs.
 - **A failed `build()` cannot be retried.** The session keeps partial registrations; create a new
   fragment.
-- **Byte ranges last for one build.** A plan source may register its scans' byte ranges in
-  `planner::scan_byte_ranges_state`. `build()` removes that state on every exit.
 - **Every declared input must be read by the plan.** An unread input throws; nothing would ever
   close it.
 - **`prepared` types must match the plan's output types**, because the collector decodes GPU
@@ -272,24 +276,29 @@ An instance plan of the public plan API (`sirius_plan_create_instance()`,
 | Exchange source | An input with `exchange`: stream id and exchange id are the node's id, the sender count is its sender set's size |
 | Exchange sink | `exchange_output`: a hash on its keys to the ranks of its target set, or a gather to the rank of its one target |
 | Output | A result fragment |
-| Split scan, partial or final aggregate | The body, as SQL text |
+| Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges |
+| Partial aggregate | `HASH_GROUP_BY`, whose output is the states |
+| Final aggregate | `PARTITION` on the keys under `MERGE_GROUP_BY` of the states |
 
 `instance_bindings` supplies what a plan leaves open: the rank of each worker of a worker set,
-this rank's `exchange_service`, the host's query number, and a function that plans SQL text. A
-rank is the exchange's number for a process (`exchange::worker_t`, which the exchange calls a
-worker); this section says rank to keep it apart from the workers of a worker set.
+this rank's `exchange_service`, and the host's query number. A rank is the exchange's number for
+a process (`exchange::worker_t`, which the exchange calls a worker); this section says rank to
+keep it apart from the workers of a worker set.
 
-- **The body is SQL text**, planned by the existing planner: `read_parquet([...])` for a split
-  scan, `count(*) ... GROUP BY` for a partial aggregate, `CAST(sum(state) AS BIGINT) ... GROUP
-  BY` for a final one. It shows that a built plan carries enough to run; it is a stand-in for a
-  lowering to operators.
-- **Splits are byte ranges.** They do not fit in SQL, so the spec's plan source registers them
-  in `planner::scan_byte_ranges_state` before it plans the body, and the scan claims them as it
-  does for a Substrait plan. `build()` removes that state on every exit, so neither claimed
-  ranges nor those of a failed build reach the next plan on the connection.
-- **Refused by name:** a filter, a single-file scan, a split path with a glob character (the
-  plan's path is literal, `read_parquet` would expand it), and two columns of a node that differ
-  only in case (SQL names are case-insensitive).
+- **Each node becomes the operator it names.** The spec carries an operator source, so the
+  fragment runs no DuckDB binder or optimizer and no plan generator: a stage keeps the operators,
+  the aggregate phase and the order its host stated. A leaf of the recorded weather query runs
+  `GPU_SCAN -> HASH_GROUP_BY -> EXCHANGE_SINK`; its merge stage runs `EXCHANGE_SOURCE ->
+  PARTITION -> MERGE_GROUP_BY -> EXCHANGE_SINK`.
+- **The two aggregate halves are the planner's.** `HASH_GROUP_BY` is the local half the planner
+  puts under a `PARTITION`, and `MERGE_GROUP_BY` the half above it; the SQL distributed path
+  puts its exchange between the same two.
+- **A scan states its own contract.** A planned scan validates its splits against the contract
+  DuckDB's bind gave it. This one allocates a contract from the plan's schema, with no bound
+  read view, and reads its columns by name.
+- **Refused by name:** a filter, a single-file scan, an aggregate without keys, and a final
+  aggregate whose input is not its keys followed by one state per measure (`MERGE_GROUP_BY`
+  reads by position).
 - **Invalid input:** a plan that is not an instance, a target set without a rank for each of its
   workers, and a sender set whose workers put two workers on one rank: an exchange source counts
   the ranks that ended its stream.
@@ -339,7 +348,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_stream_bind_catalog.cpp` | `[stream_bind_catalog]` | Catalog verbs |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the workers of one process: hash, gather, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
-| `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's SQL, edges and refusals; a lowered leaf stage sends the partial counts of its splits through its exchange |
+| `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange |
 | `test/cpp/starrocks/test_weather_stages.cpp` | `[starrocks][weather_stages]` | The 7 fragment instances a StarRocks frontend sent for a `GROUP BY` on 4 compute nodes, translated to instance plans, lowered and run on 4 workers of one process: the result equals DuckDB's. Skipped where the recorded query's files are absent |
 | the same file | `[weather_stages_nixl]` (hidden) | The same fragments, one worker per process and GPU over NIXL, each process running its own worker's fragments: `TEST='[weather_stages_nixl]' pixi run scripts/distributed_test_nixl.sh 4` |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |

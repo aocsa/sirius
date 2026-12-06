@@ -2,11 +2,21 @@
 #include "plan/lower_instance_plan.hpp"
 
 #include "c_api/plan_internal.hpp"
+#include "exchange/fragment_edges.hpp"
+#include "exec/stream_bind_catalog.hpp"
+#include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
-#include "planner/substrait_scan_ranges.hpp"
+#include "op/partition/consumer_partition_policy.hpp"
+#include "op/scan/parquet_gpu_ingestible.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
+#include "op/sirius_physical_grouped_aggregate_merge.hpp"
+#include "op/sirius_physical_partition.hpp"
+#include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
+#include "sirius_context.hpp"
+#include "transparent/read_view_registry.hpp"
 
-#include <absl/strings/ascii.h>
 #include <duckdb/main/client_context.hpp>
 
 #include <algorithm>
@@ -18,87 +28,46 @@ namespace {
 
 namespace ir = sirius::c_api::plan;
 
-using byte_ranges = std::map<std::string, std::vector<planner::scan_byte_range>>;
+using operator_ptr = duckdb::unique_ptr<op::sirius_physical_operator>;
 
-std::string identifier(const std::string& name)
-{
-  std::string quoted = "\"";
-  for (char c : name) {
-    quoted += c;
-    if (c == '"') { quoted += c; }
-  }
-  return quoted + "\"";
-}
-
-std::string literal(const std::string& text)
-{
-  std::string quoted = "'";
-  for (char c : text) {
-    quoted += c;
-    if (c == '\'') { quoted += c; }
-  }
-  return quoted + "'";
-}
-
-/// A plan's names are case-sensitive and SQL's are not: two columns that differ only in case
-/// would name one SQL column.
-void require_sql_names(const sirius_schema& schema)
-{
-  std::set<std::string> folded;
-  for (const auto& field : schema.fields) {
-    if (!folded.insert(absl::AsciiStrToLower(field.name)).second) {
-      throw sirius::not_implemented_exception(
-        "lower_instance_plan: columns that differ only in case, such as '" + field.name + "'");
-    }
-  }
-}
-
-std::string column_list(const sirius_schema& schema)
-{
-  require_sql_names(schema);
-  std::string columns;
-  for (const auto& field : schema.fields) {
-    columns += (columns.empty() ? "" : ", ") + identifier(field.name);
-  }
-  return columns;
-}
-
-duckdb::LogicalType logical_type(sirius_data_type type)
+sirius::logical_type logical_type(sirius_data_type type)
 {
   switch (type) {
-    case SIRIUS_TYPE_BOOLEAN: return duckdb::LogicalType::BOOLEAN;
-    case SIRIUS_TYPE_INT64: return duckdb::LogicalType::BIGINT;
-    default: return duckdb::LogicalType::VARCHAR;
+    case SIRIUS_TYPE_BOOLEAN: return sirius::logical_type::make(sirius::type_id::BOOLEAN);
+    case SIRIUS_TYPE_INT64: return sirius::logical_type::make(sirius::type_id::BIGINT);
+    default: return sirius::logical_type::make(sirius::type_id::VARCHAR);
   }
 }
 
-/// The body under an instance's terminal, as it is lowered node by node from the leaf up.
-struct body {
-  std::string sql;
-  byte_ranges ranges;
-  std::map<exec::stream_id_t, exec::stream_input_spec> inputs;
-};
-
-std::string scan_sql(const sirius_plan_node& node, const ir::parquet_split_scan& scan, body& out)
+duckdb::vector<sirius::logical_type> logical_types(const sirius_schema& schema)
 {
-  std::string files;
-  for (const auto& split : scan.splits) {
-    // A plan's path is literal; read_parquet would expand these.
-    if (split.path.find_first_of("*?[") != std::string::npos) {
-      throw sirius::not_implemented_exception(
-        "lower_instance_plan: a split path with a glob character: " + split.path);
-    }
-    auto [ranges, first] = out.ranges.try_emplace(split.path);
-    if (first) { files += (files.empty() ? "" : ", ") + literal(split.path); }
-    ranges->second.emplace_back(split.offset, split.length);
+  duckdb::vector<sirius::logical_type> types;
+  for (const auto& field : schema.fields) {
+    types.push_back(logical_type(field.type));
   }
-  return "SELECT " + column_list(*node.schema) + " FROM read_parquet([" + files + "])";
+  return types;
 }
 
-std::string source_sql(const sirius_plan_node& node,
-                       const ir::exchange_source& source,
-                       const instance_bindings& bindings,
-                       body& out)
+std::unique_ptr<ast::node> column(const sirius_schema& schema, std::size_t index)
+{
+  return std::make_unique<ast::node>(
+    ast::reference{static_cast<uint32_t>(index), logical_type(schema.fields[index].type)});
+}
+
+const char* node_name(const sirius_plan_node& node)
+{
+  constexpr std::array names{
+    "ParquetScan", "Filter", "Scan", "Aggregate", "ExchangeSink", "ExchangeSource", "Output"};
+  return names[node.value.index()];
+}
+
+// ---- What the fragment's spec needs before it is built: the inputs, and a refusal of what the
+// ---- operators below cannot run.
+
+void declare_source(const sirius_plan_node& node,
+                    const ir::exchange_source& source,
+                    const instance_bindings& bindings,
+                    std::map<exec::stream_id_t, exec::stream_input_spec>& inputs)
 {
   // The exchange source counts the ranks that ended its stream, so two senders on one rank
   // would count as one and the stage would wait for ever.
@@ -112,62 +81,183 @@ std::string source_sql(const sirius_plan_node& node,
       "', which the bindings do not give a rank of its own each");
   }
   exec::stream_input_spec input;
-  duckdb::vector<duckdb::LogicalType> types;
   for (const auto& field : node.schema->fields) {
     input.names.push_back(field.name);
-    types.push_back(logical_type(field.type));
   }
-  input.types    = sirius::from_duckdb_vec(types);
+  input.types    = logical_types(*node.schema);
   input.exchange = exec::exchange_input{source.exchange_id, source.senders->size};
-  out.inputs.emplace(source.exchange_id, std::move(input));
-  return "SELECT " + column_list(*node.schema) + " FROM sirius_stream_source(" +
-         std::to_string(source.exchange_id) + ")";
+  inputs.emplace(source.exchange_id, std::move(input));
 }
 
-std::string aggregate_sql(const sirius_plan_node& node,
-                          const ir::aggregate& aggregate,
-                          const std::string& input_sql)
+void check_aggregate(const ir::aggregate& aggregate)
 {
-  const auto& input = aggregate.input->schema->fields;
-  std::string keys;
-  for (auto key : aggregate.keys) {
-    keys += (keys.empty() ? "" : ", ") + identifier(input[key].name);
+  if (aggregate.keys.empty()) {
+    throw sirius::not_implemented_exception("lower_instance_plan: an Aggregate without keys");
   }
-  std::string select = keys;
+  if (aggregate.phase != SIRIUS_AGGREGATE_FINAL) { return; }
+  // MERGE_GROUP_BY reads its input by position: the keys, then one state per measure.
+  for (std::size_t i = 0; i < aggregate.keys.size(); ++i) {
+    if (aggregate.keys[i] != i) {
+      throw sirius::not_implemented_exception(
+        "lower_instance_plan: a final Aggregate whose keys are not its first input columns");
+    }
+  }
   for (std::size_t i = 0; i < aggregate.measures.size(); ++i) {
-    const auto& measure = aggregate.measures[i];
-    // A partial count counts rows; every other measure adds up an Int64 column: the input of a
-    // partial sum, or the states of a final count or sum. DuckDB's sum of BIGINT is a HUGEINT,
-    // and the plan's column is Int64.
-    auto value =
-      aggregate.phase == SIRIUS_AGGREGATE_PARTIAL && measure.function == SIRIUS_AGGREGATE_COUNT_STAR
-        ? std::string("count(*)")
-        : "CAST(sum(" + identifier(input[measure.column].name) + ") AS BIGINT)";
-    select += (select.empty() ? "" : ", ") + value + " AS " +
-              identifier(node.schema->fields[aggregate.keys.size() + i].name);
+    if (aggregate.measures[i].column != aggregate.keys.size() + i) {
+      throw sirius::not_implemented_exception(
+        "lower_instance_plan: a final Aggregate whose states do not follow its keys in order");
+    }
   }
-  return "SELECT " + select + " FROM (" + input_sql + ")" +
-         (keys.empty() ? "" : " GROUP BY " + keys);
 }
 
-/// The SQL of @p node and everything under it.
-std::string node_sql(const sirius_plan_node& node, const instance_bindings& bindings, body& out)
+void check_node(const sirius_plan_node& node,
+                const instance_bindings& bindings,
+                std::map<exec::stream_id_t, exec::stream_input_spec>& inputs)
 {
-  if (auto scan = std::get_if<ir::parquet_split_scan>(&node.value)) {
-    return scan_sql(node, *scan, out);
-  }
+  if (std::holds_alternative<ir::parquet_split_scan>(node.value)) { return; }
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
-    return source_sql(node, *source, bindings, out);
+    return declare_source(node, *source, bindings, inputs);
   }
   if (auto aggregate = std::get_if<ir::aggregate>(&node.value)) {
-    require_sql_names(*node.schema);
-    return aggregate_sql(node, *aggregate, node_sql(*aggregate->input, bindings, out));
+    check_aggregate(*aggregate);
+    return check_node(*aggregate->input, bindings, inputs);
   }
-  const char* name = std::holds_alternative<ir::filter>(node.value)         ? "Filter"
-                     : std::holds_alternative<ir::parquet_scan>(node.value) ? "ParquetScan"
-                                                                            : "a terminal";
-  throw sirius::not_implemented_exception(std::string("lower_instance_plan: ") + name +
+  throw sirius::not_implemented_exception(std::string("lower_instance_plan: ") + node_name(node) +
                                           " is not supported in a stage body");
+}
+
+// ---- The operators, built when the fragment is.
+
+struct build_state {
+  duckdb::ClientContext& context;
+  duckdb::SiriusContext& sirius;
+  /// The contracts of the body's scans.
+  std::shared_ptr<transparent::read_view_registry> read_views =
+    std::make_shared<transparent::read_view_registry>();
+  uint64_t generation     = planner::reserve_standalone_plan_generation();
+  uint64_t next_scan_node = 1;
+};
+
+operator_ptr scan_operator(const sirius_plan_node& node,
+                           const ir::parquet_split_scan& scan,
+                           build_state& build)
+{
+  auto info = std::make_unique<op::scan::parquet_ingestible_table_info>();
+  // One entry per file, holding all the ranges of it that this scan owns.
+  std::map<std::string, std::size_t> file_of;
+  for (const auto& split : scan.splits) {
+    auto [file, first] = file_of.try_emplace(split.path, info->resolved_file_paths.size());
+    if (first) {
+      info->resolved_file_paths.push_back(split.path);
+      info->resolved_file_ranges.emplace_back();
+    }
+    info->resolved_file_ranges[file->second].emplace_back(split.offset, split.length);
+  }
+  for (std::size_t i = 0; i < node.schema->fields.size(); ++i) {
+    info->names.push_back(node.schema->fields[i].name);
+    info->column_ids.emplace_back(i);
+    // A scan without a projection reads the file's columns by position. With one it reads
+    // these names, wherever the file has them.
+    info->projection_ids.push_back(i);
+  }
+  info->returned_types         = logical_types(*node.schema);
+  info->projected_output_count = node.schema->fields.size();
+
+  // The scan validates each split against a contract. A planned scan gets it from DuckDB's bind
+  // of the table function; this one states it from the plan's schema, with no bound read view.
+  op::scan::column_requirements columns;
+  columns.column_ids = info->column_ids;
+  auto const contract =
+    op::scan::allocate_scan_contract(*build.read_views,
+                                     std::nullopt,
+                                     build.generation,
+                                     build.next_scan_node++,
+                                     nullptr,
+                                     std::move(columns),
+                                     {},
+                                     {op::scan::materializer_kind::parquet, "sirius.plan.v1"},
+                                     sirius::to_duckdb_vec(info->returned_types));
+  op::scan::certification_result supported;
+  supported.verdict      = op::scan::eligibility_verdict::supported;
+  supported.later_checks = op::scan::check_bit(op::scan::later_check::footer_per_file);
+  build.read_views->record_verdict(contract, supported);
+  info->contract_id                = contract;
+  info->read_views                 = build.read_views;
+  info->profiles                   = build.read_views->profiles;
+  info->physical_contract          = build.read_views->entry(contract).contract;
+  info->physical_contract.profiles = info->profiles;
+  // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
+  info->physical_contract.host_export_available = false;
+  return duckdb::make_uniq<op::scan::sirius_gpu_scan_operator>(
+    logical_types(*node.schema),
+    0,
+    op::scan::make_ingestible(std::move(info)),
+    contract,
+    &build.sirius,
+    build.read_views);
+}
+
+/// A partial aggregate is the local half alone, whose output is the states. A final one is the
+/// merge half over its PARTITION, as the planner puts above a local half on the same worker.
+operator_ptr aggregate_operator(const sirius_plan_node& node,
+                                const ir::aggregate& aggregate,
+                                operator_ptr input,
+                                build_state& build)
+{
+  const auto& in = *aggregate.input->schema;
+  duckdb::vector<std::unique_ptr<ast::node>> groups;
+  for (auto key : aggregate.keys) {
+    groups.push_back(column(in, key));
+  }
+  duckdb::vector<std::unique_ptr<ast::node>> measures;
+  for (std::size_t i = 0; i < aggregate.measures.size(); ++i) {
+    const auto& measure = aggregate.measures[i];
+    std::vector<std::unique_ptr<ast::node>> arguments;
+    auto function = sirius::aggregate_id::count_star;
+    if (measure.function == SIRIUS_AGGREGATE_SUM) {
+      function = sirius::aggregate_id::sum;
+      arguments.push_back(column(in, measure.column));
+    }
+    measures.push_back(std::make_unique<ast::node>(
+      ast::aggregate{function,
+                     std::move(arguments),
+                     logical_type(node.schema->fields[aggregate.keys.size() + i].type),
+                     false,
+                     {}}));
+  }
+  auto types = logical_types(*node.schema);
+  if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+    auto local = duckdb::make_uniq<op::sirius_physical_grouped_aggregate>(
+      std::move(types), std::move(measures), std::move(groups), 0);
+    local->children.push_back(std::move(input));
+    return local;
+  }
+  auto partition = duckdb::make_uniq<op::sirius_physical_partition>(
+    input->types,
+    0,
+    op::partition_spec{std::vector<int>(aggregate.keys.begin(), aggregate.keys.end()), {}, true},
+    op::MemoryBarrierType::FULL,
+    &build.sirius,
+    build.sirius.get_config().get_operator_params().enable_runtime_size_estimation);
+  partition->children.push_back(std::move(input));
+  auto merge = duckdb::make_uniq<op::sirius_physical_grouped_aggregate_merge>(
+    std::move(types), std::move(measures), std::move(groups), 0);
+  op::bind_partition_input(*merge, *partition);
+  merge->children.push_back(std::move(partition));
+  return merge;
+}
+
+operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
+{
+  if (auto scan = std::get_if<ir::parquet_split_scan>(&node.value)) {
+    return scan_operator(node, *scan, build);
+  }
+  if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
+    return exchange::make_fragment_source(
+      build.context, *exec::catalog_for(build.context), source->exchange_id, 0);
+  }
+  const auto& aggregate = std::get<ir::aggregate>(node.value);
+  return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);
 }
 
 op::exchange_spec routing(const ir::exchange_sink& sink, const instance_bindings& bindings)
@@ -197,34 +287,30 @@ lowered_instance lower_instance_plan(const sirius_plan& plan, const instance_bin
   if (!plan.instance) {
     throw sirius::invalid_input_exception("lower_instance_plan: the plan is not an instance plan");
   }
-  if (!bindings.plan_sql) {
-    throw sirius::invalid_input_exception("lower_instance_plan: the bindings have no SQL planner");
-  }
   lowered_instance lowered;
-  body stage;
-  const auto& terminal = plan.root->value;
+  const auto& terminal          = plan.root->value;
+  const sirius_plan_node* input = nullptr;
   if (auto sink = std::get_if<ir::exchange_sink>(&terminal)) {
-    lowered.sql = node_sql(*sink->input, bindings, stage);
+    input = sink->input.get();
     lowered.spec.exchange_output =
       exec::exchange_output{sink->exchange_id, routing(*sink, bindings)};
   } else {
-    lowered.sql = node_sql(*std::get<ir::output>(terminal).input, bindings, stage);
+    input = std::get<ir::output>(terminal).input.get();
   }
-  lowered.spec.inputs = std::move(stage.inputs);
+  check_node(*input, bindings, lowered.spec.inputs);
   if (lowered.spec.exchange_output || !lowered.spec.inputs.empty()) {
     lowered.spec.edges = exec::exchange_edges{bindings.service, bindings.query};
   }
-  lowered.spec.plan_source = [planned = bindings.plan_sql(lowered.sql),
-                              ranges  = std::move(stage.ranges)](duckdb::ClientContext& context) {
-    // streaming_fragment::build() removes the state once the plan is built, or has failed to
-    // build. It is replaced here too, in case something else left one behind.
-    auto& state = *context.registered_state;
-    state.Remove(planner::scan_byte_ranges_state::kStateKey);
-    if (!ranges.empty()) {
-      state.Insert(planner::scan_byte_ranges_state::kStateKey,
-                   duckdb::make_shared_ptr<planner::scan_byte_ranges_state>(ranges));
+  // The spec outlives the caller's plan handle.
+  lowered.spec.operators = [body = std::shared_ptr<const sirius_plan_node>(ir::acquire(input))](
+                             duckdb::ClientContext& context) {
+    auto sirius = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    if (!sirius) {
+      throw sirius::invalid_input_exception(
+        "lower_instance_plan: Sirius is not registered on this connection");
     }
-    return planned(context);
+    build_state build{context, *sirius};
+    return node_operator(*body, build);
   };
   return lowered;
 }

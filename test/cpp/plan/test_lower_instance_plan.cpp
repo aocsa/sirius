@@ -6,8 +6,8 @@
 #include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
-#include "planner/substrait_scan_ranges.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
@@ -33,14 +33,6 @@ using sirius::plan::lower_instance_plan;
 using sirius::test::exchange_utils::loopback_workers;
 
 namespace {
-
-/// The bindings of a plan that runs on no exchange: enough to lower its body.
-instance_bindings sql_bindings()
-{
-  instance_bindings bindings;
-  bindings.plan_sql = sirius::test::sql_plan_source;
-  return bindings;
-}
 
 /// Key to count, as a `(VARCHAR, BIGINT)` result holds them. A key in two rows fails the test.
 std::map<std::string, std::int64_t> counts(duckdb::QueryResult& result)
@@ -83,18 +75,18 @@ sirius::Plan leaf_stage(std::vector<sirius::ScanSplit> splits)
 
 }  // namespace
 
-TEST_CASE("an instance plan lowers to SQL, exchange edges and byte ranges", "[plan][lower_plan]")
+TEST_CASE("an instance plan lowers to exchange edges and refuses what it cannot run",
+          "[plan][lower_plan]")
 {
   using namespace sirius;
   auto const s1 = leaf_stage(
     {{"/data/a.parquet", 0, 100}, {"/data/b.parquet", 50, 10}, {"/data/a.parquet", 100, 8}});
-  auto bindings                   = sql_bindings();
+  instance_bindings bindings;
   bindings.worker_ranks["merges"] = {2};
   bindings.query                  = 9;
   auto const leaf                 = lower_instance_plan(*s1.c_plan(), bindings);
-  CHECK(leaf.sql ==
-        "SELECT \"l_returnflag\", count(*) AS \"cnt\" FROM (SELECT \"l_returnflag\" FROM "
-        "read_parquet(['/data/a.parquet', '/data/b.parquet'])) GROUP BY \"l_returnflag\"");
+  CHECK(leaf.spec.operators);
+  CHECK_FALSE(leaf.spec.plan_source);
   REQUIRE(leaf.spec.exchange_output.has_value());
   CHECK(leaf.spec.exchange_output->exchange_id == 3);
   CHECK(leaf.spec.exchange_output->routing.routing == op::exchange_spec::mode::hash);
@@ -120,9 +112,6 @@ TEST_CASE("an instance plan lowers to SQL, exchange edges and byte ranges", "[pl
     Plan::create_instance("S2", WorkerSet::create("merges", 1).value().at(0), final_sink).value();
   bindings.worker_ranks["root"] = {1};
   auto const merge              = lower_instance_plan(*s2.c_plan(), bindings);
-  CHECK(merge.sql ==
-        "SELECT \"l_returnflag\", CAST(sum(\"cnt\") AS BIGINT) AS \"cnt\" FROM (SELECT "
-        "\"l_returnflag\", \"cnt\" FROM sirius_stream_source(3)) GROUP BY \"l_returnflag\"");
   REQUIRE(merge.spec.inputs.contains(3));
   auto const& input = merge.spec.inputs.at(3);
   CHECK(input.names == std::vector<std::string>{"l_returnflag", "cnt"});
@@ -155,23 +144,24 @@ TEST_CASE("an instance plan lowers to SQL, exchange edges and byte ranges", "[pl
   CHECK_THROWS_WITH(lower_instance_plan(*with_filter.c_plan(), bindings),
                     ContainsSubstring("Filter"));
 
-  // What SQL text cannot say is refused too: a split path that read_parquet would expand, and
-  // columns that differ only in case.
-  bindings.worker_ranks["merges"] = {2};
-  CHECK_THROWS_WITH(
-    lower_instance_plan(*leaf_stage({{"/data/part-[0].parquet", 0, 100}}).c_plan(), bindings),
-    ContainsSubstring("glob"));
-  Field cased[] = {{"k", DataType::int64, false}, {"K", DataType::int64, false}};
-  auto const twin =
-    Plan::create_instance("S3",
-                          root.at(0),
-                          PlanNode::exchange_source(3, Schema::create(cased).value(), leaves, "S1")
-                            .value()
-                            .output("result")
-                            .value())
+  // A final aggregate reads its input by position: the keys, then one state per measure.
+  Field reversed[] = {{"cnt", DataType::int64, false}, {"l_returnflag", DataType::string, true}};
+  std::size_t late_key[] = {1};
+  Measure first_state[]  = {{AggregateFunction::count_star, 0, "cnt"}};
+  auto const unordered =
+    Plan::create_instance(
+      "S2",
+      WorkerSet::create("merges", 1).value().at(0),
+      PlanNode::exchange_source(3, Schema::create(reversed).value(), leaves, "S1")
+        .value()
+        .aggregate(AggregatePhase::final, late_key, first_state)
+        .value()
+        .exchange_sink(5, Exchange::gather(root), "S3")
+        .value())
       .value();
-  CHECK_THROWS_WITH(lower_instance_plan(*twin.c_plan(), bindings),
-                    ContainsSubstring("differ only in case"));
+  bindings.worker_ranks["root"] = {1};
+  CHECK_THROWS_WITH(lower_instance_plan(*unordered.c_plan(), bindings),
+                    ContainsSubstring("keys are not its first input columns"));
 
   // An exchange source counts the ranks that ended its stream, so the 4 senders of S2 need 4
   // ranks. Bindings without the sender set are not checked.
@@ -222,7 +212,7 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
       receive.edges              = sirius::exec::exchange_edges{ranks.all[1].service, query};
       sirius::exec::streaming_fragment receiver(*con.context, std::move(receive));
 
-      auto bindings                   = sql_bindings();
+      instance_bindings bindings;
       bindings.worker_ranks["merges"] = {1};
       bindings.service                = ranks.all[0].service;
       bindings.query                  = query;
@@ -233,9 +223,14 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
       // The receiver is built first, so its source is attached before the first batch arrives.
       receiver.build();
       sender.build();
-      // The splits were registered for that build only.
-      CHECK_FALSE(con.context->registered_state->Get<sirius::planner::scan_byte_ranges_state>(
-        sirius::planner::scan_byte_ranges_state::kStateKey));
+      // The stage runs the operators its plan names: no merge half on the sender.
+      auto const body = lower_instance_plan(*leaf_stage({{path, 0, half}}).c_plan(), bindings)
+                          .spec.operators(*con.context);
+      using T = sirius::op::SiriusPhysicalOperatorType;
+      CHECK(body->type == T::HASH_GROUP_BY);
+      REQUIRE(body->children.size() == 1);
+      CHECK(body->children[0]->type == T::GPU_SCAN);
+      CHECK(body->children[0]->children.empty());
       sender.run();
       auto received = std::async(std::launch::async, [&] { receiver.run(); });
       if (received.wait_for(std::chrono::minutes{1}) != std::future_status::ready) {
@@ -258,21 +253,4 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
   CHECK(total(first) < total(whole));
   auto const second = run({{path, half, size - half}}, 13);
   CHECK(total(first) + total(second) == total(whole));
-
-  // A build that fails leaves no byte ranges for the connection's next plan to claim.
-  con.BeginTransaction();
-  {
-    loopback_workers ranks(2, gpu);
-    auto bindings                   = sql_bindings();
-    bindings.worker_ranks["merges"] = {1};
-    bindings.service                = ranks.all[0].service;
-    bindings.query                  = 14;
-    auto const absent               = leaf_stage({{path + ".absent", 0, 100}});
-    sirius::exec::streaming_fragment sender(*con.context,
-                                            lower_instance_plan(*absent.c_plan(), bindings).spec);
-    CHECK_THROWS(sender.build());
-    CHECK_FALSE(con.context->registered_state->Get<sirius::planner::scan_byte_ranges_state>(
-      sirius::planner::scan_byte_ranges_state::kStateKey));
-  }
-  con.Rollback();
 }

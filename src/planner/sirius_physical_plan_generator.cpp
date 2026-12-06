@@ -178,13 +178,6 @@ bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry c
   return false;
 }
 
-uint64_t reserve_standalone_plan_generation()
-{
-  auto const generation = next_standalone_plan_generation.fetch_add(1, std::memory_order_relaxed);
-  if (generation == 0) { throw std::overflow_error("standalone plan generation space exhausted"); }
-  return generation;
-}
-
 bool is_nested_logical_type(duckdb::LogicalType const& type)
 {
   auto const id = type.id();
@@ -418,6 +411,13 @@ void collect_iceberg_schema(std::vector<duckdb::MultiFileColumnDefinition> const
 }
 
 }  // namespace
+
+uint64_t reserve_standalone_plan_generation()
+{
+  auto const generation = next_standalone_plan_generation.fetch_add(1, std::memory_order_relaxed);
+  if (generation == 0) { throw std::overflow_error("standalone plan generation space exhausted"); }
+  return generation;
+}
 
 //! Make every equality-delete key readable by the scan without changing what it outputs. Keys
 //! the query does not read are appended behind `projected_output_count`, so the plan gives them

@@ -90,6 +90,10 @@ std::size_t rewrite_correlated_inequality_exists(duckdb::ClientContext& context,
 /// Attribution attached to every scan contract created by one plan build.
 /// Execution-time plans carry a window id; plans built before an execution
 /// window carry a non-zero planning/finalize generation instead.
+/// A finalize generation for the scan contracts of a plan that no execution window owns yet:
+/// one per plan, so a split certified for one plan never validates against another.
+[[nodiscard]] uint64_t reserve_standalone_plan_generation();
+
 struct scan_contract_provenance {
   std::optional<uint64_t> window_id;
   uint64_t finalize_generation = 0;

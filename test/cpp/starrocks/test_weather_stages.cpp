@@ -125,7 +125,6 @@ struct weather_query {
     bindings.worker_ranks = worker_ranks;
     bindings.service      = std::move(service);
     bindings.query        = number;
-    bindings.plan_sql     = sirius::test::sql_plan_source;
     return sirius::plan::lower_instance_plan(*plans[i].c_plan(), bindings).spec;
   }
 };
