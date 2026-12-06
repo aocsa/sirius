@@ -73,6 +73,9 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_byte_ranges.cpp
     test/cpp/exchange/test_exchange_collectives.cpp
     test/cpp/exchange/test_exchange_distribute_plan.cpp
+    test/cpp/exchange/test_exchange_fragment_edges.cpp
+    test/cpp/starrocks/fe_fragment.cpp
+    test/cpp/starrocks/test_fe_fragment.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
     test/cpp/exchange/test_exchange_operators.cpp
     test/cpp/exchange/test_exchange_path.cpp
@@ -362,6 +365,7 @@ set(TEST_SOURCES
     test/cpp/planner/test_equal_join_sharing.cpp
     test/cpp/planner/test_exists_minmax_rewrite.cpp
     test/cpp/planner/test_distributed_scan_refusals.cpp
+    test/cpp/planner/test_sql_scan_byte_ranges.cpp
     test/cpp/planner/test_one_worker_parity.cpp
     test/cpp/planner/test_partial_aggregate_pushdown.cpp
     test/cpp/planner/test_gpu_admission.cpp

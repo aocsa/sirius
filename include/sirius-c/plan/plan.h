@@ -20,10 +20,12 @@ extern "C" {
  * Non-NULL pointers must refer to live handles or accessible storage of the stated size.
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
- * The initial subset supports one Parquet scan of a local file or an S3 object followed by
- * filters. Each node retains its input. Nodes are never fused or reordered. Operator-specific
- * properties and additional operators can be introduced separately. Node chains and expression
- * trees are limited to 256 levels to bound traversal and destruction stack use.
+ * The initial subset supports leaves, a Parquet scan (of a local file, of an S3 object or of a
+ * list of byte-range splits of local files) or an exchange source, followed by filters and
+ * aggregates, and optionally ended by a terminal: an exchange sink or a named output. Each node
+ * retains its input. Nodes are never fused or reordered. Operator-specific properties and
+ * additional operators can be introduced separately. Node chains and expression trees are
+ * limited to 256 levels to bound traversal and destruction stack use.
  *
  * @par Thread safety
  * Handles may be transferred between threads. Concurrent reads and construction are safe.
@@ -40,9 +42,26 @@ typedef struct sirius_expression sirius_expression;
  * Ownership, thread safety and failure rules are those of sirius_plan_node.
  */
 typedef struct sirius_plan sirius_plan;
+/** Immutable named group of a fixed number of workers, numbered from zero. A stage runs once
+ * on every worker of its set, and an exchange names the set it sends to or receives from. The
+ * set does not say where its workers run; that is bound when a plan is prepared.
+ * Ownership, thread safety and failure rules are those of sirius_plan_node.
+ */
+typedef struct sirius_worker_set sirius_worker_set;
 /** Fixed-width physical operator kind. Zero is reserved for null-handle inspection. */
 typedef uint32_t sirius_plan_node_kind;
-enum { SIRIUS_NODE_PARQUET_SCAN = 1, SIRIUS_NODE_FILTER = 2 };
+enum {
+  SIRIUS_NODE_PARQUET_SCAN       = 1,
+  SIRIUS_NODE_FILTER             = 2,
+  SIRIUS_NODE_PARQUET_SPLIT_SCAN = 3,
+  SIRIUS_NODE_AGGREGATE          = 4,
+  SIRIUS_NODE_EXCHANGE_SINK      = 5,
+  SIRIUS_NODE_EXCHANGE_SOURCE    = 6,
+  SIRIUS_NODE_OUTPUT             = 7,
+  SIRIUS_NODE_PROJECT            = 8,
+  SIRIUS_NODE_SORT               = 9,
+  SIRIUS_NODE_HASH_JOIN          = 10
+};
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
 enum {
@@ -89,6 +108,37 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet(const char* location,
                                                      const sirius_schema* schema,
                                                      sirius_plan_node** out_node,
                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed description of one split: the byte range [offset, offset + length) of one local
+ * Parquet file. path follows the rules of sirius_plan_scan_parquet. length is nonzero and
+ * offset + length does not overflow. A split owns the row groups that start inside its range,
+ * so splits that cover a file without overlap read each of its rows once. Factories copy paths.
+ */
+typedef struct sirius_scan_split {
+  const char* path;
+  size_t path_size;
+  uint64_t offset;
+  uint64_t length;
+} sirius_scan_split;
+/** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
+ * nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
+ * order; they are matched to file columns by name, and other file columns are not read. Two
+ * splits of one path must not overlap. No file is opened; preparation must bind the files and
+ * check their schemas. splits, schema, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_scan_split split = {"data.parquet", 12, 0, 4096};
+ * sirius_plan_node *scan = NULL;
+ * sirius_status status =
+ *   sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &scan, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
+                                                            size_t table_size,
+                                                            const sirius_scan_split* splits,
+                                                            size_t split_count,
+                                                            const sirius_schema* schema,
+                                                            sirius_plan_node** out_node,
+                                                            sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Create a reference scoped to input at a zero-based column position. Its type and
  * nullability come from the schema. input and out_expression must not be NULL.
  * @code{.c}
@@ -117,9 +167,75 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_int64(
  */
 SIRIUS_EXPORT sirius_status sirius_expression_literal_boolean(
   uint32_t value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Float64 literal with no input scope. value is finite; out_expression must
+ * not be NULL.
+ * @code{.c}
+ * sirius_expression *rate = NULL;
+ * sirius_status status = sirius_expression_literal_float64(0.05, &rate, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_float64(
+  double value, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null Date literal with no input scope: days since 1970-01-01. out_expression
+ * must not be NULL.
+ * @code{.c}
+ * sirius_expression *day = NULL;
+ * sirius_status status = sirius_expression_literal_date(8766, &day, NULL);  // 1994-01-01
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_date(
+  int32_t days, sirius_expression** out_expression, sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a non-null String literal with no input scope. text is UTF-8 of text_size bytes
+ * without NUL, and may be empty with text_size 0; out_expression must not be NULL. The literal
+ * owns a copy.
+ * @code{.c}
+ * sirius_expression *mode = NULL;
+ * sirius_status status = sirius_expression_literal_string("MAIL", 4, &mode, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_string(const char* text,
+                                                             size_t text_size,
+                                                             sirius_expression** out_expression,
+                                                             sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of a logical connective. */
+typedef uint32_t sirius_logical;
+enum { SIRIUS_LOGICAL_AND = 0, SIRIUS_LOGICAL_OR = 1 };
+/** Combine two Boolean expressions of compatible scopes with SQL three-valued AND or OR. The
+ * result is Boolean, nullable if either operand is nullable.
+ * @code{.c}
+ * sirius_expression *both = NULL;
+ * sirius_status status = sirius_expression_logical(first, SIRIUS_LOGICAL_AND, second, &both,
+ *                                                  NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_logical(const sirius_expression* left,
+                                                      sirius_logical operation,
+                                                      const sirius_expression* right,
+                                                      sirius_expression** out_expression,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of an arithmetic operation. */
+typedef uint32_t sirius_arithmetic;
+enum { SIRIUS_ARITHMETIC_ADD = 0, SIRIUS_ARITHMETIC_SUBTRACT = 1, SIRIUS_ARITHMETIC_MULTIPLY = 2 };
+/** Add, subtract or multiply two expressions of one type, Int64 or Float64, and of compatible
+ * scopes. Operands are not coerced. The result has the operands' type and is nullable if either
+ * operand is nullable.
+ * @code{.c}
+ * sirius_expression *revenue = NULL;
+ * sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
+ *                                                     discount, &revenue, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_arithmetic(const sirius_expression* left,
+                                                         sirius_arithmetic operation,
+                                                         const sirius_expression* right,
+                                                         sirius_expression** out_expression,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Compare two expressions with identical types and compatible scopes. An unscoped
  * expression is compatible with either scope; otherwise both must reference the same input node.
- * Int64 supports all comparisons; Boolean supports equality and inequality. The result is
+ * Int64, Float64, Date and String support all comparisons, strings by byte order; Boolean
+ * supports equality and inequality. The result is
  * Boolean, nullable if either operand is nullable. SQL NULL comparisons produce NULL.
  * left, right, and out_expression must not be NULL.
  * @code{.c}
@@ -145,6 +261,215 @@ SIRIUS_EXPORT sirius_status sirius_plan_filter(const sirius_plan_node* input,
                                                const sirius_expression* predicate,
                                                sirius_plan_node** out_node,
                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Choose between two expressions of one type and of compatible scopes: then where the Boolean
+ * condition is true, otherwise where it is false or NULL. The result has that type and is
+ * nullable if either choice is.
+ * @code{.c}
+ * sirius_expression *urgent = NULL;
+ * sirius_status status = sirius_expression_case(is_urgent, one, zero, &urgent, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_expression* condition,
+                                                   const sirius_expression* then,
+                                                   const sirius_expression* otherwise,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrowed descriptor of one output column of a project node: an expression and its name, as
+ * for a field name. */
+typedef struct sirius_named_expression {
+  const sirius_expression* expression;
+  const char* name;
+  size_t name_size;
+} sirius_named_expression;
+/** Compute one output column per expression, in the given order, for each row of the input.
+ * Column references must belong to this exact input node. An output column has its
+ * expression's type and nullability. column_count is at least 1 and names are unique.
+ * @code{.c}
+ * sirius_named_expression columns[] = {{revenue, "revenue", 7}};
+ * sirius_plan_node *projected = NULL;
+ * sirius_status status = sirius_plan_project(filtered, columns, 1, &projected, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_project(const sirius_plan_node* input,
+                                                const sirius_named_expression* columns,
+                                                size_t column_count,
+                                                sirius_plan_node** out_node,
+                                                sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Fixed-width aggregate function selector. */
+typedef uint32_t sirius_aggregate_function;
+enum { SIRIUS_AGGREGATE_COUNT_STAR = 1, SIRIUS_AGGREGATE_SUM = 2, SIRIUS_AGGREGATE_AVG = 3 };
+/** Fixed-width selector of the half of a two-phase aggregation a node computes. */
+typedef uint32_t sirius_aggregate_phase;
+enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2 };
+/** Borrowed description of one aggregate output column. name follows the rules of a field
+ * name; factories copy it.
+ *
+ * In the partial phase, COUNT_STAR counts the rows of a group and ignores column, SUM adds the
+ * Int64 or Float64 input column at column, and AVG reads a Float64 one. In the final phase,
+ * column is the input column that holds the measure's partial state, and the states of a group
+ * are merged. A COUNT_STAR is Int64 and not nullable; a SUM has its column's type and is
+ * nullable. An AVG is Float64 and nullable: its partial phase gives its sum under the measure's
+ * name and its Int64 count under `<name>.count`, and its final phase reads the sum at column
+ * and the count after it.
+ */
+typedef struct sirius_measure {
+  sirius_aggregate_function function;
+  size_t column;
+  const char* name;
+  size_t name_size;
+} sirius_measure;
+/** Create one phase of a grouped aggregation. keys are distinct zero-based input column
+ * positions. The output schema is the key columns in the given order, as the input declares
+ * them, followed by one column per measure (two for a partial SIRIUS_AGGREGATE_AVG: its sum,
+ * then its count as `<name>.count`), so the output of a partial aggregate is the state a final
+ * aggregate reads. A partial aggregate may run once per worker; a final aggregate
+ * needs every state of a group in its input. At least one key or measure is required, and
+ * output names must be unique. input and out_node must not be NULL; keys may be NULL when
+ * key_count is zero, and measures when measure_count is zero.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+ * sirius_plan_node *partial = NULL;
+ * sirius_status status = sirius_plan_aggregate(scan, SIRIUS_AGGREGATE_PARTIAL, &key, 1,
+ * &count, 1, &partial, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
+                                                  sirius_aggregate_phase phase,
+                                                  const size_t* keys,
+                                                  size_t key_count,
+                                                  const sirius_measure* measures,
+                                                  size_t measure_count,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create a worker set. name is nonempty UTF-8 without NUL and is copied; size is at least 1.
+ * out_set must not be NULL.
+ * @code{.c}
+ * sirius_worker_set *workers = NULL;
+ * sirius_status status = sirius_worker_set_create("frag1", 5, 2, &workers, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_worker_set_create(const char* name,
+                                                     size_t name_size,
+                                                     size_t size,
+                                                     sirius_worker_set** out_set,
+                                                     sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Return the number of workers; zero for NULL.
+ * @code{.c}
+ * size_t workers_in_set = sirius_worker_set_size(workers);
+ * @endcode
+ */
+SIRIUS_EXPORT size_t sirius_worker_set_size(const sirius_worker_set* set) SIRIUS_C_NOEXCEPT;
+/** Fixed-width selector of how an exchange routes rows to its target workers. */
+typedef uint32_t sirius_exchange_mode;
+enum { SIRIUS_EXCHANGE_HASH = 1, SIRIUS_EXCHANGE_GATHER = 2, SIRIUS_EXCHANGE_BROADCAST = 3 };
+/** Borrowed description of an exchange's routing. HASH sends each row to the worker of targets
+ * chosen by a hash of the key columns, which are one or more distinct zero-based positions in
+ * the sink's input, so equal keys reach the same worker. GATHER sends every row to the one
+ * worker of targets, which must have size 1, and takes no keys. BROADCAST sends every row to
+ * every worker of targets and takes no keys. Factories copy the keys and retain targets.
+ */
+typedef struct sirius_exchange {
+  sirius_exchange_mode mode;
+  const size_t* keys;
+  size_t key_count;
+  const sirius_worker_set* targets;
+} sirius_exchange;
+/** End a stage by sending its rows through exchange exchange_id. The exchange id is the number
+ * the two ends of an exchange share; it is not checked against any other plan. stage is a
+ * nonempty UTF-8 display name of the stage that receives. The node is a terminal: it keeps its
+ * input's schema, which is what crosses the exchange, and cannot be the input of another node.
+ * input, exchange, exchange->targets, and out_node must not be NULL.
+ * @code{.c}
+ * size_t key = 0;
+ * sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, workers};
+ * sirius_plan_node *sink = NULL;
+ * sirius_status status = sirius_plan_exchange_sink(partial, 2, &hash, "S2", 2, &sink, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
+                                                      uint32_t exchange_id,
+                                                      const sirius_exchange* exchange,
+                                                      const char* stage,
+                                                      size_t stage_size,
+                                                      sirius_plan_node** out_node,
+                                                      sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Start a stage with the rows of exchange exchange_id. schema declares the columns that
+ * arrive, by position. senders is the set whose workers send; the source ends once that many
+ * workers have ended the exchange. stage is a nonempty UTF-8 display name of the stage that
+ * sends. schema, senders, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *source = NULL;
+ * sirius_status status = sirius_plan_exchange_source(2, state, leaves, "S1", 2, &source, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
+                                                        const sirius_schema* schema,
+                                                        const sirius_worker_set* senders,
+                                                        const char* stage,
+                                                        size_t stage_size,
+                                                        sirius_plan_node** out_node,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Join two inputs on equal keys with a hash table of the second input, the build side; the
+ * first input, the probe side, is matched against it. The node is an inner join: its rows are
+ * the pairs whose keys are equal and not NULL. probe_keys[i] and build_keys[i] are zero-based
+ * columns of one type, and key_count is at least 1. The output is the probe's columns, then
+ * the build's; their names are unique together. The two sides are not swapped.
+ * @code{.c}
+ * size_t order_key = 0, line_key = 0;
+ * sirius_plan_node *joined = NULL;
+ * sirius_status status = sirius_plan_hash_join(orders, lines, &order_key, &line_key, 1,
+ *                                              &joined, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
+                                                  const sirius_plan_node* build,
+                                                  const size_t* probe_keys,
+                                                  const size_t* build_keys,
+                                                  size_t key_count,
+                                                  sirius_plan_node** out_node,
+                                                  sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Borrow the build input of a hash join; NULL for any other node. sirius_plan_node_input()
+ * returns its probe input. The returned node is owned by node.
+ * @code{.c}
+ * sirius_plan_node *build = sirius_plan_node_build_input(joined);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_plan_node* sirius_plan_node_build_input(const sirius_plan_node* node)
+  SIRIUS_C_NOEXCEPT;
+/** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
+ * its NULLs go. descending and nulls_first are exactly 0 or 1. */
+typedef struct sirius_sort_key {
+  size_t column;
+  uint32_t descending;
+  uint32_t nulls_first;
+} sirius_sort_key;
+/** Order the rows of the input by the keys, the first key most significant. The node keeps
+ * its input's schema. key_count is at least 1, and a column is a key at most once.
+ * @code{.c}
+ * sirius_sort_key keys[] = {{0, 0, 0}, {1, 0, 0}};
+ * sirius_plan_node *sorted = NULL;
+ * sirius_status status = sirius_plan_sort(merged, keys, 2, &sorted, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_sort(const sirius_plan_node* input,
+                                             const sirius_sort_key* keys,
+                                             size_t key_count,
+                                             sirius_plan_node** out_node,
+                                             sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** End a stage by returning its rows to the caller under a nonempty UTF-8 name. The node is a
+ * terminal: it keeps its input's schema and cannot be the input of another node. input and
+ * out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *result = NULL;
+ * sirius_status status = sirius_plan_output(source, "result", 6, &result, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_output(const sirius_plan_node* input,
+                                               const char* name,
+                                               size_t name_size,
+                                               sirius_plan_node** out_node,
+                                               sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Return the expression result type; zero for NULL.
  * @code{.c}
  * sirius_data_type type = sirius_expression_type(predicate);
@@ -166,7 +491,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a filter; NULL for a scan or NULL node. The returned node is
+/** Borrow the input of a node that has one, or the probe input of a hash join; NULL for a
+ * scan, an exchange source or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);
@@ -192,6 +518,38 @@ SIRIUS_EXPORT sirius_schema* sirius_plan_node_schema(const sirius_plan_node* nod
 SIRIUS_EXPORT sirius_status sirius_plan_from_root(const sirius_plan_node* root,
                                                   sirius_plan** out_plan,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Create the instance form of one stage: the plan that worker number worker of workers runs.
+ * terminal is the stage's exchange sink or output, stage a nonempty UTF-8 display name of the
+ * stage, and worker is less than the size of workers. Every worker of the set gets its own
+ * instance; instances of one stage differ in what the host gives each worker, such as its scan
+ * splits. Nothing is checked against the other stages of the query: the two ends of an
+ * exchange agree by exchange id. terminal, workers, and out_plan must not be NULL. The result
+ * retains terminal and workers independently.
+ * @code{.c}
+ * sirius_plan *instance = NULL;
+ * sirius_status status =
+ *   sirius_plan_create_instance(sink, "S1", 2, leaves, 3, &instance, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_create_instance(const sirius_plan_node* terminal,
+                                                        const char* stage,
+                                                        size_t stage_size,
+                                                        const sirius_worker_set* workers,
+                                                        size_t worker,
+                                                        sirius_plan** out_plan,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Return 1 for a plan made by sirius_plan_create_instance(), otherwise 0, also for NULL.
+ * @code{.c}
+ * uint32_t is_instance = sirius_plan_is_instance(instance);
+ * @endcode
+ */
+SIRIUS_EXPORT uint32_t sirius_plan_is_instance(const sirius_plan* plan) SIRIUS_C_NOEXCEPT;
+/** Return the worker number an instance plan runs as; zero for another plan or NULL.
+ * @code{.c}
+ * size_t worker = sirius_plan_instance_worker(instance);
+ * @endcode
+ */
+SIRIUS_EXPORT size_t sirius_plan_instance_worker(const sirius_plan* plan) SIRIUS_C_NOEXCEPT;
 /** Borrow the immutable root; NULL for a NULL plan. Retain it before releasing plan
  * if it is needed independently.
  * @code{.c}
@@ -202,8 +560,11 @@ SIRIUS_EXPORT sirius_plan_node* sirius_plan_root(const sirius_plan* plan) SIRIUS
 /** Borrow a NUL-terminated, human-readable description until plan is released.
  * Returns an empty string for NULL. Names and local paths are escaped. Only a scan location
  * accepted as S3 is shown as `s3://<redacted>` instead of its bucket or key; a local path that
- * resembles an S3 URI is still displayed as a path. Formatting is diagnostic, not a
- * serialization format or stable machine-readable interface.
+ * resembles an S3 URI is still displayed as a path. A plan of one file scan and filters is
+ * printed as an indented chain followed by its output schema; any other plan is printed as a
+ * tree, one operator per line, root first, and an instance plan starts with a line naming its
+ * stage and worker set. Formatting is diagnostic, not a serialization format or stable
+ * machine-readable interface.
  * @code{.c}
  * const char *description = sirius_plan_describe(plan);
  * @endcode
@@ -235,6 +596,19 @@ SIRIUS_EXPORT void sirius_plan_node_retain(sirius_plan_node* value) SIRIUS_C_NOE
  * @endcode
  */
 SIRIUS_EXPORT void sirius_plan_node_release(sirius_plan_node* value) SIRIUS_C_NOEXCEPT;
+/** Acquire another owning reference without allocating; NULL is allowed.
+ * @code{.c}
+ * sirius_worker_set_retain(workers);
+ * @endcode
+ */
+SIRIUS_EXPORT void sirius_worker_set_retain(sirius_worker_set* value) SIRIUS_C_NOEXCEPT;
+/** Release one owning reference; NULL is allowed.
+ * @code{.c}
+ * sirius_worker_set_release(workers);
+ * workers = NULL;
+ * @endcode
+ */
+SIRIUS_EXPORT void sirius_worker_set_release(sirius_worker_set* value) SIRIUS_C_NOEXCEPT;
 /** Acquire another owning reference without allocating; NULL is allowed.
  * @code{.c}
  * sirius_plan_retain(plan);

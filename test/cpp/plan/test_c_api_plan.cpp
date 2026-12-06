@@ -17,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -705,4 +706,294 @@ TEST_CASE("C shared handles can lose their final references on worker threads", 
     start.count_down();
   }
   CHECK(failures == 0);
+}
+
+TEST_CASE("C split scans check their splits and print the scan line", "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 1, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle strings(raw_schema, sirius_schema_release);
+  char first[]               = "part-0.parquet";
+  sirius_scan_split splits[] = {{first, sizeof(first) - 1, 0, 100},
+                                {first, sizeof(first) - 1, 100, 50},
+                                {"part-1.parquet", 14, 4096, 1}};
+  auto split_scan            = [&](const sirius_scan_split* items, size_t count) {
+    sirius_plan_node* out = nullptr;
+    auto status =
+      sirius_plan_scan_parquet_splits("FILES", 5, items, count, strings.get(), &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  auto [status, node] = split_scan(splits, 3);
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(node.get()) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  CHECK(sirius_plan_node_input(node.get()) == nullptr);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(sirius_plan_node_schema(node.get()), 0, &observed, nullptr) ==
+          SIRIUS_SUCCESS);
+  CHECK(observed.type == SIRIUS_TYPE_STRING);
+  CHECK(std::string(sirius_plan_describe(plan(node.get()).get())) ==
+        "Scan FILES [RainToday]  shards=explicit_splits\n");
+
+  // Strings compare with each other, and with nothing else.
+  auto reference         = column(node.get(), 0);
+  sirius_expression* out = nullptr;
+  REQUIRE(sirius_expression_literal_string("Yes", 3, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle yes{out, sirius_expression_release};
+  out = nullptr;
+  REQUIRE(sirius_expression_compare(
+            reference.get(), SIRIUS_COMPARISON_EQUAL, yes.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle equal{out, sirius_expression_release};
+  CHECK(sirius_expression_type(equal.get()) == SIRIUS_TYPE_BOOLEAN);
+  out = nullptr;
+  CHECK(sirius_expression_compare(
+          reference.get(), SIRIUS_COMPARISON_EQUAL, literal(1).get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+
+  CHECK(split_scan(splits, 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(nullptr, 1).first == SIRIUS_INVALID_ARGUMENT);
+  sirius_scan_split empty[]       = {{"a.parquet", 9, 0, 0}};
+  sirius_scan_split overflowing[] = {{"a.parquet", 9, UINT64_MAX, 1}};
+  sirius_scan_split overlapping[] = {{"a.parquet", 9, 0, 10}, {"a.parquet", 9, 9, 10}};
+  sirius_scan_split remote[]      = {{"s3://bucket/a.parquet", 21, 0, 10}};
+  CHECK(split_scan(empty, 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(overflowing, 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(overlapping, 2).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(split_scan(remote, 1).first == SIRIUS_INVALID_ARGUMENT);
+  sirius_plan_node* unnamed = nullptr;
+  CHECK(sirius_plan_scan_parquet_splits("", 0, splits, 3, strings.get(), &unnamed, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1},
+                                 {"MinTemp", 7, SIRIUS_TYPE_INT64, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle weather(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* raw_scan    = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            "FILES", 5, &split, 1, weather.get(), &raw_scan, nullptr) == SIRIUS_SUCCESS);
+  node_handle leaf(raw_scan, sirius_plan_node_release);
+  auto aggregate = [](const sirius_plan_node* input,
+                      sirius_aggregate_phase phase,
+                      std::vector<size_t> keys,
+                      std::vector<sirius_measure> measures) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_aggregate(
+      input, phase, keys.data(), keys.size(), measures.data(), measures.size(), &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  const sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 99, "cnt", 3};
+  const sirius_measure total = {SIRIUS_AGGREGATE_SUM, 1, "total", 5};
+
+  auto [status, partial] = aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {count, total});
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(partial.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(partial.get()) == leaf.get());
+  // The state a final aggregate reads: the key as declared, then one Int64 per measure.
+  auto* state = sirius_plan_node_schema(partial.get());
+  REQUIRE(sirius_schema_field_count(state) == 3);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(state, 0, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "RainToday");
+  CHECK(observed.type == SIRIUS_TYPE_STRING);
+  CHECK(observed.nullable == 1);
+  REQUIRE(sirius_schema_field(state, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "cnt");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  CHECK(observed.nullable == 0);
+  REQUIRE(sirius_schema_field(state, 2, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(observed.nullable == 1);
+
+  const sirius_measure merged_count = {SIRIUS_AGGREGATE_COUNT_STAR, 1, "cnt", 3};
+  const sirius_measure merged_total = {SIRIUS_AGGREGATE_SUM, 2, "total", 5};
+  auto [final_status, final] =
+    aggregate(partial.get(), SIRIUS_AGGREGATE_FINAL, {0}, {merged_count, merged_total});
+  REQUIRE(final_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
+        "Aggregate final keys=[RainToday] measures=[count(*), sum(total)]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*), sum(MinTemp)]\n"
+        "   └─ Scan FILES [RainToday, MinTemp]  shards=explicit_splits\n");
+
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {count}).first == SIRIUS_SUCCESS);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {1, 0}, {}).first == SIRIUS_SUCCESS);
+  CHECK(aggregate(nullptr, SIRIUS_AGGREGATE_PARTIAL, {0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), 0, {0}, {count}).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {}).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {2}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0, 0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  // A sum over the string column, a final count without an Int64 state, a repeated name, and
+  // a measure named like a key.
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {}, {{SIRIUS_AGGREGATE_SUM, 0, "s", 1}})
+          .first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(partial.get(), SIRIUS_AGGREGATE_FINAL, {0}, {count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {count, count}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(
+    aggregate(
+      leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {{SIRIUS_AGGREGATE_COUNT_STAR, 0, "RainToday", 9}})
+      .first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, {0}, {{7, 0, "x", 1}}).first ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
+TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[public_plan][plan]")
+{
+  using set_handle = handle<sirius_worker_set, sirius_worker_set_release>;
+  auto workers     = [](const char* name, size_t size) {
+    sirius_worker_set* out = nullptr;
+    REQUIRE(sirius_worker_set_create(name, std::string(name).size(), size, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return set_handle(out, sirius_worker_set_release);
+  };
+  sirius_plan_node* out = nullptr;
+  // Reads the node a factory wrote to `out`; a call's status is its only argument, so the
+  // factory has returned by then.
+  auto owned = [&out](sirius_status status) {
+    REQUIRE(status == SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto instance = [](const sirius_plan_node* terminal,
+                     const char* stage,
+                     const sirius_worker_set* set,
+                     size_t worker) {
+    sirius_plan* out = nullptr;
+    auto status      = sirius_plan_create_instance(terminal, stage, 2, set, worker, &out, nullptr);
+    return std::pair{status, plan_handle(out, sirius_plan_release)};
+  };
+  auto frag2 = workers("frag2", 4);
+  auto frag1 = workers("frag1", 2);
+  auto frag0 = workers("frag0", 1);
+  CHECK(sirius_worker_set_size(frag2.get()) == 4);
+  CHECK(sirius_worker_set_size(nullptr) == 0);
+
+  const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 1, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle weather(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  const size_t key              = 0;
+
+  // S1: scan, partial count, hashed on the key to the two workers of frag1.
+  auto leaf =
+    owned(sirius_plan_scan_parquet_splits("weather", 7, &split, 1, weather.get(), &out, nullptr));
+  const sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
+  auto partial               = owned(
+    sirius_plan_aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, &count, 1, &out, nullptr));
+  const sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, frag1.get()};
+  auto hashed = owned(sirius_plan_exchange_sink(partial.get(), 1, &hash, "S2", 2, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(hashed.get()) == SIRIUS_NODE_EXCHANGE_SINK);
+  CHECK(sirius_plan_node_input(hashed.get()) == partial.get());
+  CHECK(sirius_plan_node_schema(hashed.get()) == sirius_plan_node_schema(partial.get()));
+  auto [s1_status, s1] = instance(hashed.get(), "S1", frag2.get(), 3);
+  REQUIRE(s1_status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_is_instance(s1.get()) == 1);
+  CHECK(sirius_plan_instance_worker(s1.get()) == 3);
+  CHECK(std::string(sirius_plan_describe(s1.get())) ==
+        "Stage S1 on frag2[4]\n"
+        "ExchangeSink x1 hash(RainToday) -> S2 [frag1#0..1]\n"
+        "└─ Aggregate partial keys=[RainToday] measures=[count(*)]\n"
+        "   └─ Scan weather [RainToday]  shards=explicit_splits\n");
+
+  // S2: the partial states of all four leaves, merged, gathered to the one worker of frag0.
+  auto states = owned(sirius_plan_exchange_source(
+    1, sirius_plan_node_schema(partial.get()), frag2.get(), "S1", 2, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(states.get()) == SIRIUS_NODE_EXCHANGE_SOURCE);
+  CHECK(sirius_plan_node_input(states.get()) == nullptr);
+  const sirius_measure merged  = {SIRIUS_AGGREGATE_COUNT_STAR, 1, "cnt", 3};
+  auto final_aggregate         = owned(sirius_plan_aggregate(
+    states.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, &merged, 1, &out, nullptr));
+  const sirius_exchange gather = {SIRIUS_EXCHANGE_GATHER, nullptr, 0, frag0.get()};
+  auto gathered =
+    owned(sirius_plan_exchange_sink(final_aggregate.get(), 2, &gather, "S3", 2, &out, nullptr));
+  auto [s2_status, s2] = instance(gathered.get(), "S2", frag1.get(), 0);
+  REQUIRE(s2_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(s2.get())) ==
+        "Stage S2 on frag1[2]\n"
+        "ExchangeSink x2 gather -> S3 [frag0#0]\n"
+        "└─ Aggregate final keys=[RainToday] measures=[count(*)]\n"
+        "   └─ ExchangeSource x1 <- S1 senders=[frag2#0..3]\n");
+
+  // S3: what the two merges send, returned as the query's result.
+  auto merges = owned(sirius_plan_exchange_source(
+    2, sirius_plan_node_schema(final_aggregate.get()), frag1.get(), "S2", 2, &out, nullptr));
+  auto result = owned(sirius_plan_output(merges.get(), "result", 6, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(result.get()) == SIRIUS_NODE_OUTPUT);
+  auto [s3_status, s3] = instance(result.get(), "S3", frag0.get(), 0);
+  REQUIRE(s3_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(s3.get())) ==
+        "Stage S3 on frag0[1]\n"
+        "Output \"result\"\n"
+        "└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]\n");
+
+  // A plan that is not an instance has no stage line and no worker.
+  auto whole = plan(result.get());
+  CHECK(sirius_plan_is_instance(whole.get()) == 0);
+  CHECK(sirius_plan_instance_worker(whole.get()) == 0);
+  CHECK(std::string(sirius_plan_describe(whole.get())) ==
+        "Output \"result\"\n└─ ExchangeSource x2 <- S2 senders=[frag1#0..1]\n");
+  // The instance keeps its nodes after every other reference is gone.
+  hashed.reset();
+  partial.reset();
+  leaf.reset();
+  frag2.reset();
+  auto* retained_sink = sirius_plan_root(s1.get());
+  CHECK(sirius_plan_node_get_kind(retained_sink) == SIRIUS_NODE_EXCHANGE_SINK);
+  auto* retained_scan = sirius_plan_node_input(sirius_plan_node_input(retained_sink));
+  CHECK(sirius_plan_node_get_kind(retained_scan) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  sirius_field retained_field{};
+  REQUIRE(sirius_schema_field(
+            sirius_plan_node_schema(retained_scan), 0, &retained_field, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(retained_field.name, retained_field.name_size) == "RainToday");
+
+  // Refusals: a worker outside its set, a node that is not a terminal, a terminal as an input,
+  // a gather to two workers or with a key, a hash without a key or on a column out of range,
+  // a broadcast with a key,
+  // and an empty set or name.
+  CHECK(instance(result.get(), "S3", frag0.get(), 1).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(instance(merges.get(), "S3", frag0.get(), 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(instance(result.get(), "S3", nullptr, 0).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_output(result.get(), "again", 5, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_sink(gathered.get(), 3, &gather, "S3", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_aggregate(
+          gathered.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, nullptr, 0, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  const sirius_exchange wide_gather     = {SIRIUS_EXCHANGE_GATHER, nullptr, 0, frag1.get()};
+  const sirius_exchange keyed_gather    = {SIRIUS_EXCHANGE_GATHER, &key, 1, frag0.get()};
+  const sirius_exchange keyless_hash    = {SIRIUS_EXCHANGE_HASH, nullptr, 0, frag1.get()};
+  const sirius_exchange keyed_broadcast = {SIRIUS_EXCHANGE_BROADCAST, &key, 1, frag1.get()};
+  CHECK(sirius_plan_exchange_sink(merges.get(), 3, &keyed_broadcast, "S3", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  const size_t missing             = 2;
+  const sirius_exchange wrong_hash = {SIRIUS_EXCHANGE_HASH, &missing, 1, frag1.get()};
+  const sirius_exchange unknown    = {9, &key, 1, frag1.get()};
+  const sirius_exchange untargeted = {SIRIUS_EXCHANGE_HASH, &key, 1, nullptr};
+  for (const auto* refused :
+       {&wide_gather, &keyed_gather, &keyless_hash, &wrong_hash, &unknown, &untargeted}) {
+    CHECK(sirius_plan_exchange_sink(final_aggregate.get(), 2, refused, "S3", 2, &out, nullptr) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+  }
+  CHECK(sirius_plan_exchange_sink(final_aggregate.get(), 2, &gather, "", 0, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_source(2, nullptr, frag1.get(), "S2", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_exchange_source(
+          2, sirius_plan_node_schema(merges.get()), nullptr, "S2", 2, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  sirius_worker_set* empty = nullptr;
+  CHECK(sirius_worker_set_create("frag9", 5, 0, &empty, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_worker_set_create("", 0, 1, &empty, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(empty == nullptr);
+  sirius_worker_set_retain(nullptr);
+  sirius_worker_set_release(nullptr);
 }

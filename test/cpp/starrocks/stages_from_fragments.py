@@ -1,0 +1,1730 @@
+#!/usr/bin/env python3
+"""Turn the recorded plan fragments of one StarRocks query into engine-neutral stage JSON.
+
+usage: stages_from_fragments.py <query dir> <out dir> [--thrift-dir DIR]
+
+<query dir> holds `manifest.json` and `cn<i>/fragment-NNNN.json`, each one
+TExecPlanFragmentParams dumped as JSON (a struct is a dict with "__t__", an enum is
+{"__t__": name, "__v__": [number]}). <out dir> receives `query.json` and one `stage-NN.json`
+per fragment instance; one line per stage is printed to stdout and notes go to stderr.
+
+A worker set is one plan fragment, named F<id of the fragment's root plan node>, and its
+workers are the fragment's instances. Every plan node becomes a NODE whose output is an ordered
+list of columns; expressions name their input columns by position.
+
+The script stops with a message on every node, expression, type or set Thrift field it does
+not translate. Fields it reads past on purpose are listed in the IGNORED_* tables below.
+
+Two things are written that the plain translation has no word for, each with a note:
+- an UNPARTITIONED stream sink with more than one destination is a broadcast, and its
+  terminal gets "mode": "broadcast" (one destination is "gather");
+- `key IS NOT NULL` on a scan is left out when the key is that scan's key in an inner
+  equi-join right above it, or right above the exchange the scan's fragment feeds; the join
+  drops NULL keys anyway. Anywhere else it is an error.
+
+A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
+"""
+
+import copy
+import datetime
+import glob
+import json
+import math
+import os
+import re
+import sys
+
+DEFAULT_THRIFT_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "..",
+    "..",
+    "..",
+    "experimental",
+    "starrocks",
+    "starrocks",
+    "gensrc",
+    "thrift",
+)
+
+ENUMS = {}
+NOTES = []
+
+
+def die(message):
+    sys.exit("stages_from_fragments: error: " + message)
+
+
+def note(where, message):
+    """Print a note once per plan node; `where` starts with the instance's file name."""
+    key = (where.partition(" ")[2], message)
+    if key not in NOTES:
+        NOTES.append(key)
+        print(f"stages_from_fragments: note: {where}: {message}", file=sys.stderr)
+
+
+# ---- Thrift values -------------------------------------------------------------------------
+
+
+def load_enums(thrift_dir):
+    files = sorted(glob.glob(os.path.join(thrift_dir, "*.thrift")))
+    if not files:
+        die(f"no .thrift files in {thrift_dir} (pass --thrift-dir)")
+    for path in files:
+        with open(path) as f:
+            text = f.read()
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        text = re.sub(r"(//|#)[^\n]*", "", text)
+        for match in re.finditer(r"\benum\s+(\w+)\s*\{([^}]*)\}", text):
+            values, following = {}, 0
+            for item in re.split(r"[,;\n]", match.group(2)):
+                item = item.strip()
+                if not item:
+                    continue
+                parsed = re.fullmatch(r"(\w+)(?:\s*=\s*(-?\d+))?", item)
+                if not parsed:
+                    die(f"{path}: cannot parse '{item}' in enum {match.group(1)}")
+                number = (
+                    int(parsed.group(2)) if parsed.group(2) is not None else following
+                )
+                values[number] = parsed.group(1)
+                following = number + 1
+            if ENUMS.get(match.group(1), values) != values:
+                die(f"enum {match.group(1)} is defined twice with different values")
+            ENUMS[match.group(1)] = values
+
+
+def enum_name(value, enum, where):
+    if (
+        not isinstance(value, dict)
+        or value.get("__t__") != enum
+        or not isinstance(value.get("__v__"), list)
+        or len(value["__v__"]) != 1
+    ):
+        die(f"{where}: expected a {enum} value, found {short(value)}")
+    if enum not in ENUMS or value["__v__"][0] not in ENUMS[enum]:
+        die(f"{where}: {enum} has no value {value['__v__'][0]} in the Thrift IDL")
+    return ENUMS[enum][value["__v__"][0]]
+
+
+def short(value):
+    text = json.dumps(value, sort_keys=True)
+    return text if len(text) <= 160 else text[:157] + "..."
+
+
+def is_set(value):
+    return not (value is None or value is False or value == [] or value == {})
+
+
+def only(struct, where, used, ignored=()):
+    """Stop if `struct` sets a field that is neither translated (`used`) nor in `ignored`."""
+    for key, value in struct.items():
+        if key == "__t__" or key in used or key in ignored or not is_set(value):
+            continue
+        die(
+            f"{where}: field {struct.get('__t__', '?')}.{key} is set to {short(value)} "
+            "and this script does not translate it"
+        )
+
+
+def tree_of(nodes, where):
+    """The tree of a pre-order node list whose nodes carry `num_children`."""
+    position = 0
+
+    def take():
+        nonlocal position
+        if position >= len(nodes):
+            die(f"{where}: the pre-order list ends before its tree is complete")
+        node = nodes[position]
+        position += 1
+        return node, [take() for _ in range(node["num_children"])]
+
+    root = take()
+    if position != len(nodes):
+        die(f"{where}: {len(nodes) - position} nodes are left after the tree")
+    return root
+
+
+# ---- types ---------------------------------------------------------------------------------
+
+T_OF = {
+    "BIGINT": "int64",
+    "DOUBLE": "float64",
+    "DATE": "date",
+    "VARCHAR": "string",
+    "CHAR": "string",
+    "BOOLEAN": "bool",
+}
+NARROW_INTS = ("TINYINT", "SMALLINT", "INT")  # accepted for literals only
+
+
+def primitive(type_desc, where):
+    types = type_desc["types"]
+    if (
+        len(types) != 1
+        or enum_name(types[0]["type_"], "TTypeNodeType", where) != "SCALAR"
+    ):
+        die(f"{where}: a nested type is not supported")
+    return enum_name(types[0]["scalar_type"]["type_"], "TPrimitiveType", where)
+
+
+def column_type(type_desc, where):
+    name = primitive(type_desc, where)
+    if name not in T_OF:
+        die(f"{where}: column type {name} is not supported")
+    return T_OF[name]
+
+
+def loose_type(type_desc, where):
+    """The T an expression of this StarRocks type has here; a narrow integer counts as int64
+    because the only narrow integers translated are literals."""
+    name = primitive(type_desc, where)
+    return "int64" if name in NARROW_INTS else T_OF.get(name)
+
+
+# ---- expressions ---------------------------------------------------------------------------
+
+IGNORED_EXPR = {
+    "output_scale",
+    "has_nullable_child",
+    "is_nullable",
+    "is_monotonic",
+    "is_index_only_filter",
+    "vector_opcode",
+    "child_type",
+    "child_type_desc",
+}
+COMPARE = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge"}
+ARITHMETIC = {"ADD": "add", "SUBTRACT": "sub", "MULTIPLY": "mul"}
+LITERAL_FIELD = {
+    "INT_LITERAL": "int_literal",
+    "FLOAT_LITERAL": "float_literal",
+    "DATE_LITERAL": "date_literal",
+    "STRING_LITERAL": "string_literal",
+    "BOOL_LITERAL": "bool_literal",
+}
+
+
+def expr_kind(node, where):
+    return enum_name(node["node_type"], "TExprNodeType", where)
+
+
+def slot_of(tree, where):
+    """The slot id of an expression that is one slot reference, else None."""
+    node, kids = tree
+    if expr_kind(node, where) != "SLOT_REF" or kids:
+        return None
+    only(node, where, {"node_type", "type_", "num_children", "slot_ref"}, IGNORED_EXPR)
+    return node["slot_ref"]["slot_id"]
+
+
+def slot_index(cols, slot, where):
+    found = [i for i, c in enumerate(cols) if c["slot"] == slot]
+    if len(found) != 1:
+        die(
+            f"{where}: slot {slot} names {len(found)} columns of the input "
+            f"(input slots: {[c['slot'] for c in cols]})"
+        )
+    return found[0]
+
+
+def not_null_slot(tree, where):
+    """The slot of `slot IS NOT NULL`, else None."""
+    node, kids = tree
+    kind = expr_kind(node, where)
+    is_not_null = (
+        kind == "FUNCTION_CALL"
+        and node["fn_"]["name"]["function_name"] == "is_not_null_pred"
+    ) or (kind == "IS_NULL_PRED" and node["is_null_pred"]["is_not_null"])
+    if not is_not_null or len(kids) != 1:
+        return None
+    return slot_of(kids[0], where)
+
+
+def number(value, where):
+    if (
+        isinstance(value, dict)
+        and set(value) == {"__t__", "__v__"}
+        and len(value["__v__"]) == 1
+    ):
+        value = value["__v__"][0]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+    ):
+        die(f"{where}: {short(value)} is not a finite number")
+    return float(value)
+
+
+def literal(node, kind, where):
+    only(
+        node,
+        where,
+        {"node_type", "type_", "num_children", LITERAL_FIELD[kind]},
+        IGNORED_EXPR,
+    )
+    sr_type = primitive(node["type_"], where)
+    value = node[LITERAL_FIELD[kind]]["value"]
+    if kind == "INT_LITERAL" and sr_type in NARROW_INTS + ("BIGINT",):
+        if isinstance(value, bool) or not isinstance(value, int):
+            die(f"{where}: integer literal {short(value)} is not an integer")
+        return "int64", value
+    if kind == "FLOAT_LITERAL" and sr_type == "DOUBLE":
+        return "float64", number(value, where)
+    if kind == "DATE_LITERAL" and sr_type == "DATE":
+        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            die(f"{where}: date literal {short(value)} is not YYYY-MM-DD")
+        return (
+            "date",
+            (datetime.date.fromisoformat(value) - datetime.date(1970, 1, 1)).days,
+        )
+    if (
+        kind == "STRING_LITERAL"
+        and sr_type in ("VARCHAR", "CHAR")
+        and isinstance(value, str)
+    ):
+        return "string", value
+    if kind == "BOOL_LITERAL" and sr_type == "BOOLEAN" and isinstance(value, bool):
+        return "bool", value
+    die(f"{where}: a {kind} of type {sr_type} is not supported")
+
+
+def translate_expr(tree, cols, where):
+    """(EXPR, T, nullable) of a Thrift expression tree over the input columns `cols`."""
+    node, kids = tree
+    kind = expr_kind(node, where)
+    where = f"{where} / {kind}"
+    base = {"node_type", "type_", "num_children"}
+
+    def children():
+        return [translate_expr(kid, cols, where) for kid in kids]
+
+    def checked(expr, t, nullable):
+        declared = loose_type(node["type_"], where)
+        if declared != t:
+            die(
+                f"{where}: StarRocks types this {primitive(node['type_'], where)} "
+                f"but it translates to {t}"
+            )
+        return expr, t, nullable
+
+    def need(count):
+        if len(kids) != count:
+            die(f"{where}: {len(kids)} operands where {count} are expected")
+
+    if kind == "SLOT_REF":
+        need(0)
+        index = slot_index(cols, slot_of(tree, where), where)
+        return checked(
+            {"e": "col", "index": index}, cols[index]["type"], cols[index]["nullable"]
+        )
+
+    if kind in LITERAL_FIELD:
+        need(0)
+        t, value = literal(node, kind, where)
+        return {"e": "lit", "type": t, "value": value}, t, False
+
+    if kind == "BINARY_PRED":
+        only(node, where, base | {"opcode"}, IGNORED_EXPR)
+        need(2)
+        opcode = enum_name(node["opcode"], "TExprOpcode", where)
+        if opcode not in COMPARE:
+            die(f"{where}: comparison {opcode} is not supported")
+        (l, lt, ln), (r, rt, rn) = children()
+        if lt != rt:
+            die(f"{where}: compares {lt} with {rt}")
+        return checked(
+            {"e": "cmp", "op": COMPARE[opcode], "l": l, "r": r}, "bool", ln or rn
+        )
+
+    if kind == "COMPOUND_PRED":
+        only(node, where, base | {"opcode"}, IGNORED_EXPR)
+        opcode = enum_name(node["opcode"], "TExprOpcode", where)
+        if opcode not in ("COMPOUND_AND", "COMPOUND_OR") or len(kids) < 2:
+            die(f"{where}: {opcode} with {len(kids)} operands is not supported")
+        parts = children()
+        if any(t != "bool" for _, t, _ in parts):
+            die(f"{where}: an operand is not a bool")
+        expr = parts[0][0]
+        for part, _, _ in parts[1:]:
+            expr = {
+                "e": "and" if opcode == "COMPOUND_AND" else "or",
+                "l": expr,
+                "r": part,
+            }
+        return checked(expr, "bool", any(n for _, _, n in parts))
+
+    if kind == "ARITHMETIC_EXPR":
+        only(node, where, base | {"opcode"}, IGNORED_EXPR)
+        need(2)
+        opcode = enum_name(node["opcode"], "TExprOpcode", where)
+        if opcode not in ARITHMETIC:
+            die(f"{where}: arithmetic {opcode} is not supported")
+        (l, lt, ln), (r, rt, rn) = children()
+        if lt != rt or lt not in ("int64", "float64"):
+            die(f"{where}: {opcode} of {lt} and {rt} is not supported")
+        return checked(
+            {"e": "arith", "op": ARITHMETIC[opcode], "l": l, "r": r}, lt, ln or rn
+        )
+
+    if kind == "IN_PRED":
+        only(node, where, base | {"opcode", "in_predicate"}, IGNORED_EXPR)
+        opcode = enum_name(node["opcode"], "TExprOpcode", where)
+        if node["in_predicate"]["is_not_in"] or opcode != "FILTER_IN" or len(kids) < 2:
+            die(
+                f"{where}: {opcode} (not_in={node['in_predicate']['is_not_in']}) with "
+                f"{len(kids)} operands is not supported"
+            )
+        (value, vt, vn), *items = children()
+        expr = None
+        for item, it, _ in items:
+            if it != vt:
+                die(f"{where}: compares {vt} with {it}")
+            equal = {"e": "cmp", "op": "eq", "l": copy.deepcopy(value), "r": item}
+            expr = equal if expr is None else {"e": "or", "l": expr, "r": equal}
+        return checked(expr, "bool", vn or any(n for _, _, n in items))
+
+    if kind == "CASE_EXPR" or (
+        kind == "FUNCTION_CALL" and node["fn_"]["name"]["function_name"] == "if"
+    ):
+        if kind == "CASE_EXPR":
+            only(node, where, base | {"case_expr"}, IGNORED_EXPR)
+            case = node["case_expr"]
+            if case["has_case_expr"] or not case["has_else_expr"] or len(kids) % 2 != 1:
+                die(f"{where}: only CASE WHEN .. THEN .. ELSE .. END is supported")
+        else:
+            only(node, where, base | {"fn_"}, IGNORED_EXPR)
+            need(3)
+        parts = children()
+        expr, t, nullable = parts[-1]
+        for i in range(len(parts) - 3, -1, -2):
+            (when, wt, _), (then, tt, tn) = parts[i], parts[i + 1]
+            if wt != "bool" or tt != t:
+                die(f"{where}: WHEN is {wt}, THEN is {tt}, ELSE is {t}")
+            expr, nullable = {
+                "e": "case",
+                "when": when,
+                "then": then,
+                "else": expr,
+            }, nullable or tn
+        return checked(expr, t, nullable)
+
+    if kind == "CAST_EXPR":
+        only(node, where, base | {"opcode", "fn_"}, IGNORED_EXPR)
+        need(1)
+        target = primitive(node["type_"], where)
+        ((expr, t, nullable),) = children()
+        if expr["e"] == "lit" and t == "int64" and target in NARROW_INTS + ("BIGINT",):
+            return expr, t, nullable
+        if expr["e"] == "lit" and t == "int64" and target == "DOUBLE":
+            return (
+                {"e": "lit", "type": "float64", "value": float(expr["value"])},
+                "float64",
+                False,
+            )
+        if T_OF.get(target) == t:
+            return expr, t, nullable
+        die(f"{where}: a cast of {t} to {target} is not supported")
+
+    if kind == "FUNCTION_CALL":
+        die(
+            f"{where}: function {node['fn_']['name']['function_name']} is not supported"
+        )
+    die(f"{where}: this expression kind is not supported")
+
+
+def substitute(expr, exprs):
+    """`expr` with each column reference replaced by the expression of that position."""
+    if expr["e"] == "col":
+        return copy.deepcopy(exprs[expr["index"]])
+    return {
+        k: substitute(v, exprs) if isinstance(v, dict) else v for k, v in expr.items()
+    }
+
+
+def conjunction(parts):
+    expr = parts[0]
+    for part in parts[1:]:
+        expr = {"e": "and", "l": expr, "r": part}
+    return expr
+
+
+# ---- plan nodes ----------------------------------------------------------------------------
+
+# Read past on purpose. Runtime filters only drop rows the join drops anyway.
+IGNORED_PLAN_NODE = {
+    "row_tuples",
+    "probe_runtime_filters",
+    "local_rf_waiting_set",
+    "connector_scan_node",
+}
+# min_max_conjuncts repeat the conjuncts for row-group pruning; the rest is display text,
+# storage credentials and cache settings.
+IGNORED_SCAN = {
+    "min_max_conjuncts",
+    "min_max_tuple_id",
+    "sql_predicates",
+    "min_max_sql_predicates",
+    "cloud_configuration",
+    "datacache_options",
+}
+IGNORED_SCAN_RANGE = {
+    "partition_id",
+    "modification_time",
+    "table_id",
+    "record_count",
+    "is_first_split",
+    "datacache_options",
+}
+# Execution hints and display text; intermediate_aggr_exprs is checked, not ignored.
+IGNORED_AGG = {
+    "use_streaming_preaggregation",
+    "streaming_preaggregation_mode",
+    "sql_grouping_keys",
+    "sql_aggregate_functions",
+    "agg_func_set_version",
+    "interpolate_passthrough",
+    "enable_pipeline_share_limit",
+}
+# output_columns names the slots a parent reads; the join here outputs every input column.
+IGNORED_JOIN = {
+    "is_push_down",
+    "sql_join_predicates",
+    "build_runtime_filters",
+    "build_runtime_filters_from_planner",
+    "distribution_mode",
+    "output_columns",
+    "enable_partition_hash_join",
+}
+IGNORED_SORT = {
+    "sql_sort_keys",
+    "topn_type",
+    "late_materialization",
+    "enable_parallel_merge",
+    "parallel_merge_late_materialize_mode",
+}
+IGNORED_EXCHANGE = {"enable_parallel_merge", "parallel_merge_late_materialize_mode"}
+# The fragment's own input partitioning; the sinks that feed it say the same.
+IGNORED_FRAGMENT = {"partition"}
+
+
+def public(cols):
+    return [
+        {"name": c["name"], "type": c["type"], "nullable": c["nullable"]} for c in cols
+    ]
+
+
+def column(name, t, nullable, slot, role=None):
+    return {"name": name, "type": t, "nullable": nullable, "slot": slot, "role": role}
+
+
+def check_names(cols, where):
+    names = [c["name"] for c in cols]
+    if len(set(names)) != len(names):
+        die(f"{where}: output column names are not unique: {names}")
+    slots = [c["slot"] for c in cols if c["slot"] is not None]
+    if len(set(slots)) != len(slots):
+        die(f"{where}: output slots are not unique: {slots}")
+
+
+def sort_keys(info, cols, where):
+    only(
+        info,
+        where,
+        {"ordering_exprs", "is_asc_order", "nulls_first", "sort_tuple_slot_exprs"},
+    )
+    exprs, ascending, nulls_first = (
+        info["ordering_exprs"],
+        info["is_asc_order"],
+        info["nulls_first"],
+    )
+    if not exprs or not len(exprs) == len(ascending) == len(nulls_first):
+        die(f"{where}: sort info lists do not agree in length")
+    keys = []
+    for i, expr in enumerate(exprs):
+        slot = slot_of(tree_of(expr["nodes"], where), where)
+        if slot is None:
+            die(f"{where}: sort key {i} is not a plain column")
+        keys.append(
+            {
+                "column": slot_index(cols, slot, where),
+                "desc": not ascending[i],
+                "nulls_first": nulls_first[i],
+            }
+        )
+    return keys
+
+
+class Instance:
+    def __init__(self, query_dir, entry):
+        self.file = entry["file"]
+        match = re.fullmatch(r"cn(\d+)", entry["cn"])
+        if not match:
+            die(f"{self.file}: cannot read a CN index from '{entry['cn']}'")
+        self.cn = int(match.group(1))
+        with open(os.path.join(query_dir, self.file + ".json")) as f:
+            top = json.load(f)
+        if top.get("__t__") != "TExecPlanFragmentParams":
+            die(f"{self.file}: not a TExecPlanFragmentParams")
+        self.fragment, self.params = top["fragment"], top["params"]
+        self.backend_num = top["backend_num"]
+        if self.backend_num != entry["backend_num"]:
+            die(f"{self.file}: backend_num differs from the manifest")
+        self.id = (
+            self.params["fragment_instance_id"]["hi"],
+            self.params["fragment_instance_id"]["lo"],
+        )
+        self.query_id = (self.params["query_id"]["hi"], self.params["query_id"]["lo"])
+        self.sender_id = self.params["sender_id"]
+        self.destinations = [
+            (d["fragment_instance_id"]["hi"], d["fragment_instance_id"]["lo"])
+            for d in self.params["destinations"] or []
+        ]
+        only(
+            self.fragment,
+            self.file,
+            {"plan", "output_exprs", "output_sink"},
+            IGNORED_FRAGMENT,
+        )
+        if is_set(self.params.get("node_to_per_driver_seq_scan_ranges")):
+            die(f"{self.file}: per-driver scan ranges are not supported")
+        self.plan = tree_of(self.fragment["plan"]["nodes"], self.file)
+        self.nodes = {n["node_id"]: n for n in self.fragment["plan"]["nodes"]}
+        self.root_id = self.fragment["plan"]["nodes"][0]["node_id"]
+        self.exchange_ids = [
+            n["node_id"]
+            for n in self.fragment["plan"]["nodes"]
+            if enum_name(n["node_type"], "TPlanNodeType", self.file) == "EXCHANGE_NODE"
+        ]
+        self.slots = {}
+        for slot in top["desc_tbl"]["slot_descriptors"]:
+            self.slots.setdefault(slot["parent"], []).append(slot)
+        self.tuple_table = {
+            t["id"]: t.get("table_id") for t in top["desc_tbl"]["tuple_descriptors"]
+        }
+        self.table_name = {
+            t["id"]: t["table_name"] for t in top["desc_tbl"]["table_descriptors"] or []
+        }
+        self.scans_read = set()
+        self.sends_to = (
+            None  # (an instance of the receiving fragment, its exchange node id)
+        )
+
+    def tuple_slots(self, tuple_id, where):
+        if tuple_id not in self.slots:
+            die(f"{where}: tuple {tuple_id} has no slot descriptors")
+        return self.slots[tuple_id]
+
+    def joined_keys_above(self, scan_id, projects=None):
+        """Slots of scan `scan_id` that an inner equi-join right above it (through projects that
+        pass the slot on unchanged) uses as a key: the join drops their NULLs anyway. The join
+        may be in the fragment this one sends to, right above the exchange that receives.
+        """
+
+        def path(tree, trail):
+            node, kids = tree
+            if node["node_id"] == scan_id:
+                return trail
+            for i, kid in enumerate(kids):
+                found = path(kid, trail + [(node, i)])
+                if found is not None:
+                    return found
+            return None
+
+        projects = [] if projects is None else projects
+        for node, side in reversed(path(self.plan, [])):
+            kind = enum_name(node["node_type"], "TPlanNodeType", self.file)
+            if kind == "PROJECT_NODE":
+                projects.append(node)
+                continue
+            if (
+                kind != "HASH_JOIN_NODE"
+                or enum_name(node["hash_join_node"]["join_op"], "TJoinOp", self.file)
+                != "INNER_JOIN"
+            ):
+                return set()
+            slots = set()
+            for condition in node["hash_join_node"]["eq_join_conjuncts"]:
+                where = f"{self.file} node {node['node_id']}"
+                slot = slot_of(
+                    tree_of(
+                        condition["left" if side == 0 else "right"]["nodes"], where
+                    ),
+                    where,
+                )
+                passed_on = all(
+                    str(slot) in p["project_node"]["slot_map"]
+                    and slot_of(
+                        tree_of(
+                            p["project_node"]["slot_map"][str(slot)]["nodes"], where
+                        ),
+                        where,
+                    )
+                    == slot
+                    for p in projects
+                )
+                if (
+                    slot is not None
+                    and passed_on
+                    and enum_name(condition["opcode"], "TExprOpcode", where) == "EQ"
+                ):
+                    slots.add(slot)
+            return slots
+        if self.sends_to is None:
+            return set()
+        receiver, exchange_id = self.sends_to
+        return receiver.joined_keys_above(exchange_id, projects)
+
+
+class Translator:
+    """Translates the plan of one fragment instance. `exchange_input(node id)` gives
+    (sender set name, sender instance count, sender output columns, sender sink)."""
+
+    def __init__(self, instance, exchange_input):
+        self.inst = instance
+        self.exchange_input = exchange_input
+
+    def node(self, tree):
+        node, kids = tree
+        kind = enum_name(node["node_type"], "TPlanNodeType", self.inst.file)
+        where = f"{self.inst.file} node {node['node_id']} ({kind})"
+        handlers = {
+            "HDFS_SCAN_NODE": ("hdfs_scan_node", self.scan, 0),
+            "FILE_SCAN_NODE": ("file_scan_node", self.file_scan, 0),
+            "PROJECT_NODE": ("project_node", self.project, 1),
+            "AGGREGATION_NODE": ("agg_node", self.aggregate, 1),
+            "HASH_JOIN_NODE": ("hash_join_node", self.join, 2),
+            "SORT_NODE": ("sort_node", self.sort, 1),
+            "EXCHANGE_NODE": ("exchange_node", self.exchange, 0),
+        }
+        if kind not in handlers:
+            die(f"{where}: this plan node kind is not supported")
+        field, handler, arity = handlers[kind]
+        only(
+            node,
+            where,
+            {
+                "node_id",
+                "node_type",
+                "num_children",
+                "limit",
+                "nullable_tuples",
+                "conjuncts",
+                field,
+            },
+            IGNORED_PLAN_NODE,
+        )
+        if node["limit"] != -1:
+            die(f"{where}: limit {node['limit']} is not supported")
+        if any(node["nullable_tuples"]):
+            die(f"{where}: nullable tuples (an outer join) are not supported")
+        if len(kids) != arity or node.get(field) is None:
+            die(f"{where}: {len(kids)} children or a missing {field}")
+        if node.get("probe_runtime_filters"):
+            note(where, "runtime filter probes are left out")
+        out, cols = handler(node, node[field], [self.node(kid) for kid in kids], where)
+        if node.get("conjuncts"):
+            if kind == "EXCHANGE_NODE" or kind == "SORT_NODE" or kind == "PROJECT_NODE":
+                die(f"{where}: conjuncts on this node kind are not supported")
+            out = self.filter(node, out, cols, where)
+        check_names(cols, where)
+        return out, cols
+
+    def filter(self, node, out, cols, where):
+        droppable = set()
+        if out["op"] == "scan":
+            droppable = self.inst.joined_keys_above(node["node_id"])
+        parts = []
+        for i, conjunct in enumerate(node["conjuncts"]):
+            at = f"{where} conjunct {i}"
+            tree = tree_of(conjunct["nodes"], at)
+            slot = not_null_slot(tree, at)
+            if slot is not None:
+                slot_index(cols, slot, at)
+                if slot not in droppable:
+                    die(
+                        f"{at}: IS NOT NULL has no translation, and slot {slot} is not the key "
+                        "of an inner join right above this scan or the exchange it feeds"
+                    )
+                note(
+                    at,
+                    f"'slot {slot} IS NOT NULL' is left out; the inner join above "
+                    "drops NULL keys",
+                )
+                continue
+            expr, t, _ = translate_expr(tree, cols, at)
+            if t != "bool":
+                die(f"{at}: a {t}, not a bool")
+            parts.append(expr)
+        if not parts:
+            return out
+        return {"op": "filter", "input": out, "predicate": conjunction(parts)}
+
+    def scan(self, node, scan, _, where):
+        inst = self.inst
+        only(scan, where, {"tuple_id", "table_name"}, IGNORED_SCAN)
+        tuple_id = scan["tuple_id"]
+        if node["row_tuples"] != [tuple_id]:
+            die(
+                f"{where}: row_tuples {node['row_tuples']} is not the scan tuple {tuple_id}"
+            )
+        table = scan["table_name"]
+        if inst.table_name.get(inst.tuple_table.get(tuple_id)) != table:
+            die(f"{where}: tuple {tuple_id} does not belong to table {table}")
+        cols = []
+        for slot in inst.tuple_slots(tuple_id, where):
+            if not slot["col_name"]:
+                die(f"{where}: slot {slot['id']} has no column name")
+            cols.append(
+                column(
+                    slot["col_name"],
+                    column_type(
+                        slot["slot_type"], f"{where} column {slot['col_name']}"
+                    ),
+                    slot["is_nullable"],
+                    slot["id"],
+                )
+            )
+        ranges = inst.params["per_node_scan_ranges"].get(str(node["node_id"]))
+        if ranges is None:
+            die(f"{where}: no scan ranges for this node")
+        inst.scans_read.add(str(node["node_id"]))
+        splits = []
+        for i, entry in enumerate(ranges):
+            at = f"{where} scan range {i}"
+            only(entry, at, {"scan_range", "empty", "has_more", "volume_id"})
+            if entry.get("has_more"):
+                die(f"{at}: has_more is set, so the scan ranges are incomplete")
+            only(entry["scan_range"], at, {"hdfs_scan_range"})
+            hdfs = entry["scan_range"]["hdfs_scan_range"]
+            if entry.get("empty"):
+                if hdfs is not None:
+                    die(f"{at}: an empty entry holds a scan range")
+                continue
+            if hdfs is None:
+                die(f"{at}: no HDFS scan range")
+            only(
+                hdfs,
+                at,
+                {
+                    "offset",
+                    "length",
+                    "full_path",
+                    "file_format",
+                    "file_length",
+                    "partition_value",
+                },
+                IGNORED_SCAN_RANGE,
+            )
+            only(hdfs.get("partition_value") or {}, at, set())
+            if enum_name(hdfs["file_format"], "THdfsFileFormat", at) != "PARQUET":
+                die(f"{at}: the file is not Parquet")
+            match = re.fullmatch(r"file:(?://)?(/[^/].*)", hdfs["full_path"] or "")
+            if not match:
+                die(f"{at}: '{hdfs['full_path']}' is not a local file: path")
+            offset, length = hdfs["offset"], hdfs["length"]
+            if offset < 0 or length <= 0 or offset + length > hdfs["file_length"]:
+                die(
+                    f"{at}: bytes {offset}+{length} lie outside the file of {hdfs['file_length']}"
+                )
+            splits.append({"path": match.group(1), "offset": offset, "length": length})
+        return {
+            "op": "scan",
+            "table": table,
+            "columns": public(cols),
+            "splits": splits,
+        }, cols
+
+    def file_scan(self, node, scan, _, where):
+        """A scan of FILES(): one broker scan range that lists the files, each read whole or in
+        part, and names the file column each column of the scan's tuple is read from."""
+        inst = self.inst
+        only(scan, where, {"tuple_id"}, {"enable_pipeline_load"})
+        tuple_id = scan["tuple_id"]
+        if node["row_tuples"] != [tuple_id]:
+            die(
+                f"{where}: row_tuples {node['row_tuples']} is not the scan tuple {tuple_id}"
+            )
+        ranges = inst.params["per_node_scan_ranges"].get(str(node["node_id"]))
+        if ranges is None:
+            die(f"{where}: no scan ranges for this node")
+        inst.scans_read.add(str(node["node_id"]))
+        if len(ranges) != 1:
+            die(f"{where}: {len(ranges)} scan ranges, not the one of a FILES() scan")
+        only(ranges[0], where, {"scan_range"})
+        only(ranges[0]["scan_range"], where, {"broker_scan_range"})
+        broker = ranges[0]["scan_range"]["broker_scan_range"]
+        if broker is None:
+            die(f"{where}: no broker scan range")
+        only(broker, where, {"ranges", "params"}, {"broker_addresses"})
+        params = broker["params"]
+        if params["dest_tuple_id"] != tuple_id:
+            die(f"{where}: the scan range fills tuple {params['dest_tuple_id']}")
+        if params.get("use_broker"):
+            die(f"{where}: the scan reads through a broker")
+        source = {
+            slot["id"]: slot for slot in inst.tuple_slots(params["src_tuple_id"], where)
+        }
+        cols = []
+        for slot in inst.tuple_slots(tuple_id, where):
+            name = slot["col_name"]
+            if not name:
+                die(f"{where}: slot {slot['id']} has no column name")
+            at = f"{where} column {name}"
+            expr = (params["expr_of_dest_slot"] or {}).get(str(slot["id"]))
+            ref = (
+                expr["nodes"][0].get("slot_ref")
+                if expr and len(expr["nodes"]) == 1
+                else None
+            )
+            if not ref or ref["tuple_id"] != params["src_tuple_id"]:
+                die(f"{at}: it is not read from a file column as it is")
+            from_file = source.get(ref["slot_id"])
+            if from_file is None or from_file["col_name"] != name:
+                die(f"{at}: it is read from another file column")
+            t = column_type(slot["slot_type"], at)
+            if column_type(from_file["slot_type"], at) != t:
+                die(f"{at}: the file column has another type")
+            cols.append(column(name, t, slot["is_nullable"], slot["id"]))
+        splits, tables = [], set()
+        for i, entry in enumerate(broker["ranges"]):
+            at = f"{where} file {i}"
+            only(
+                entry,
+                at,
+                {"path", "start_offset", "size", "file_size", "format_type"},
+                {"file_type", "splittable", "num_of_columns_from_file"},
+            )
+            if (
+                enum_name(entry["format_type"], "TFileFormatType", at)
+                != "FORMAT_PARQUET"
+            ):
+                die(f"{at}: the file is not Parquet")
+            match = re.fullmatch(r"file:(?://)?(/[^/].*)", entry["path"] or "")
+            if not match:
+                die(f"{at}: '{entry['path']}' is not a local file: path")
+            offset, length = entry["start_offset"], entry["size"]
+            if offset < 0 or length <= 0 or offset + length > entry["file_size"]:
+                die(
+                    f"{at}: bytes {offset}+{length} lie outside the file of {entry['file_size']}"
+                )
+            tables.add(os.path.basename(os.path.dirname(match.group(1))))
+            splits.append({"path": match.group(1), "offset": offset, "length": length})
+        if len(tables) != 1:
+            die(f"{where}: the files are in {len(tables)} folders, not one table's")
+        return {
+            "op": "scan",
+            "table": tables.pop(),
+            "columns": public(cols),
+            "splits": splits,
+        }, cols
+
+    def project(self, node, project, inputs, where):
+        ((child, cols),) = inputs
+        only(project, where, {"slot_map", "common_slot_map"})
+        # A common slot is a sub-expression the slot map names by slot; it is written out
+        # again wherever it is used. `scope` is the input columns, then the common slots.
+        scope = list(cols)
+        inlined = [{"e": "col", "index": i} for i in range(len(cols))]
+        pending = dict(project.get("common_slot_map") or {})
+        while pending:
+            known = {c["slot"] for c in scope}
+            ready = [
+                slot
+                for slot in sorted(pending, key=int)
+                if all(
+                    n["slot_ref"]["slot_id"] in known
+                    for n in pending[slot]["nodes"]
+                    if n.get("slot_ref")
+                )
+            ]
+            if not ready:
+                die(
+                    f"{where}: common slots {sorted(pending)} read slots that nothing defines"
+                )
+            for slot in ready:
+                at = f"{where} common slot {slot}"
+                expr, t, nullable = translate_expr(
+                    tree_of(pending.pop(slot)["nodes"], at), scope, at
+                )
+                inlined.append(substitute(expr, inlined))
+                scope.append(column(f"common_{slot}", t, nullable, int(slot)))
+        out_cols, columns = [], []
+        for slot in sorted(project["slot_map"], key=int):
+            at = f"{where} slot {slot}"
+            expr, t, nullable = translate_expr(
+                tree_of(project["slot_map"][slot]["nodes"], at), scope, at
+            )
+            expr = substitute(expr, inlined)
+            name = cols[expr["index"]]["name"] if expr["e"] == "col" else f"expr_{slot}"
+            columns.append({"name": name, "expr": expr})
+            out_cols.append(column(name, t, nullable, int(slot)))
+        if not columns:
+            die(f"{where}: the projection has no columns")
+        return {"op": "project", "input": child, "columns": columns}, out_cols
+
+    def aggregate(self, node, agg, inputs, where):
+        ((child, cols),) = inputs
+        only(
+            agg,
+            where,
+            {
+                "grouping_exprs",
+                "aggregate_functions",
+                "intermediate_tuple_id",
+                "output_tuple_id",
+                "need_finalize",
+                "intermediate_aggr_exprs",
+            },
+            IGNORED_AGG,
+        )
+        functions = []
+        for i, function in enumerate(agg["aggregate_functions"]):
+            at = f"{where} aggregate {i}"
+            call, args = tree_of(function["nodes"], at)
+            if expr_kind(call, at) != "AGG_EXPR":
+                die(f"{at}: not an aggregate call")
+            only(
+                call,
+                at,
+                {"node_type", "type_", "num_children", "agg_expr", "fn_"},
+                IGNORED_EXPR,
+            )
+            name = call["fn_"]["name"]["function_name"]
+            if (
+                name not in ("sum", "avg", "count")
+                or call["fn_"]["aggregate_fn"]["is_distinct"]
+            ):
+                die(
+                    f"{at}: aggregate function {name} (or its DISTINCT form) is not supported"
+                )
+            functions.append((name, call["agg_expr"]["is_merge_agg"], args, at))
+        if not functions:
+            die(f"{where}: an aggregate without measures is not supported")
+        merges = {merge for _, merge, _, _ in functions}
+        if merges == {False} and not agg["need_finalize"]:
+            phase, out_tuple = "partial", agg["intermediate_tuple_id"]
+        elif merges == {True} and agg["need_finalize"]:
+            phase, out_tuple = "final", agg["output_tuple_id"]
+        else:
+            die(
+                f"{where}: merge={sorted(merges)} with need_finalize={agg['need_finalize']} "
+                "is neither a partial nor a final aggregate"
+            )
+        keys = [tree_of(g["nodes"], where) for g in agg["grouping_exprs"] or []]
+        out_slots = [s["id"] for s in self.inst.tuple_slots(out_tuple, where)]
+        if node["row_tuples"] != [out_tuple] or len(out_slots) != len(keys) + len(
+            functions
+        ):
+            die(
+                f"{where}: tuple {out_tuple} does not have one slot per key and measure"
+            )
+        for i, expr in enumerate(agg.get("intermediate_aggr_exprs") or []):
+            if (
+                slot_of(tree_of(expr["nodes"], where), where)
+                != out_slots[len(keys) + i]
+            ):
+                die(
+                    f"{where}: intermediate_aggr_exprs[{i}] is not slot {out_slots[len(keys) + i]}"
+                )
+        measure_slots = out_slots[len(keys) :]
+        if phase == "partial":
+            return self.partial(
+                child, cols, keys, functions, out_slots, measure_slots, where
+            )
+        return self.final(child, cols, keys, functions, out_slots, measure_slots, where)
+
+    def partial(self, child, cols, keys, functions, out_slots, measure_slots, where):
+        # Each key and each measure argument, as an expression over the input.
+        wanted = [
+            translate_expr(key, cols, f"{where} key {i}") + (None,)
+            for i, key in enumerate(keys)
+        ]
+        measures = []
+        for (name, _, args, at), slot in zip(functions, measure_slots):
+            if name == "count":
+                if args:
+                    die(f"{at}: count of a column is not supported, only count(*)")
+                measures.append(("count_star", None, f"count_{slot}"))
+                continue
+            if len(args) != 1:
+                die(f"{at}: {name} takes one argument")
+            expr, t, nullable = translate_expr(args[0], cols, at)
+            if t not in (("float64",) if name == "avg" else ("int64", "float64")):
+                die(f"{at}: {name} of a {t} is not supported")
+            measures.append((name, len(wanted), f"{name}_{slot}"))
+            wanted.append((expr, t, nullable, f"{name}_{slot}_arg"))
+        if all(expr["e"] == "col" for expr, _, _, _ in wanted):
+            position = [expr["index"] for expr, _, _, _ in wanted]
+            typed = [
+                (cols[i]["name"], t, nullable)
+                for i, (_, t, nullable, _) in zip(position, wanted)
+            ]
+        else:
+            # The engine's measures read a column, so a projection computes the arguments.
+            columns, typed, position = [], [], []
+            for expr, t, nullable, arg_name in wanted:
+                same = [i for i, c in enumerate(columns) if c["expr"] == expr]
+                if same and arg_name is not None:
+                    position.append(same[0])
+                    continue
+                name = cols[expr["index"]]["name"] if expr["e"] == "col" else arg_name
+                if name is None:
+                    name = f"key_{out_slots[len(columns)]}"
+                if any(c["name"] == name for c in columns):
+                    name = f"{name}_{len(columns)}"
+                position.append(len(columns))
+                columns.append({"name": name, "expr": expr})
+                typed.append((name, t, nullable))
+            if child["op"] == "project":
+                inner = [c["expr"] for c in child["columns"]]
+                columns = [
+                    {"name": c["name"], "expr": substitute(c["expr"], inner)}
+                    for c in columns
+                ]
+                child = child["input"]
+            child = {"op": "project", "input": child, "columns": columns}
+        key_positions = position[: len(keys)]
+        out_cols = [
+            column(typed[i][0], typed[i][1], typed[i][2], out_slots[i])
+            for i in range(len(keys))
+        ]
+        out_measures = []
+        for (fn, at_wanted, name), slot in zip(measures, measure_slots):
+            if fn == "count_star":
+                out_measures.append({"fn": fn, "column": 0, "name": name})
+                out_cols.append(column(name, "int64", False, slot))
+                continue
+            out_measures.append({"fn": fn, "column": position[at_wanted], "name": name})
+            if fn == "sum":
+                out_cols.append(column(name, wanted[at_wanted][1], True, slot))
+            else:
+                out_cols.append(column(name, "float64", True, slot))
+                out_cols.append(
+                    column(name + ".count", "int64", False, None, "avg_count")
+                )
+        return {
+            "op": "aggregate",
+            "input": child,
+            "phase": "partial",
+            "keys": key_positions,
+            "measures": out_measures,
+        }, out_cols
+
+    def final(self, child, cols, keys, functions, out_slots, measure_slots, where):
+        out_cols = []
+        for i, key in enumerate(keys):
+            slot = slot_of(key, where)
+            if slot is None or slot_index(cols, slot, where) != i:
+                die(f"{where}: key {i} of a final aggregate must be input column {i}")
+            out_cols.append(
+                column(
+                    cols[i]["name"], cols[i]["type"], cols[i]["nullable"], out_slots[i]
+                )
+            )
+        measures, expected = [], len(keys)
+        for (name, _, args, at), slot in zip(functions, measure_slots):
+            state = slot_of(args[0], at) if len(args) == 1 else None
+            if state is None:
+                die(
+                    f"{at}: the argument of a merging aggregate must be one state column"
+                )
+            at_input = slot_index(cols, state, at)
+            if at_input != expected:
+                die(
+                    f"{at}: its state is input column {at_input}, not {expected}; the states "
+                    "must follow the keys in measure order"
+                )
+            state_type = cols[at_input]["type"]
+            if name == "avg":
+                paired = (
+                    at_input + 1 < len(cols)
+                    and cols[at_input + 1]["role"] == "avg_count"
+                )
+                if state_type != "float64" or not paired:
+                    die(
+                        f"{at}: the avg state is not a float64 sum followed by its count"
+                    )
+                fn, t, nullable, width = "avg", "float64", True, 2
+            elif name == "count":
+                if state_type != "int64":
+                    die(f"{at}: the count state is a {state_type}")
+                fn, t, nullable, width = "count_star", "int64", False, 1
+            else:
+                if state_type not in ("int64", "float64") or cols[at_input]["role"]:
+                    die(f"{at}: the sum state is a {state_type}")
+                fn, t, nullable, width = "sum", state_type, True, 1
+            measures.append({"fn": fn, "column": at_input, "name": f"{name}_{slot}"})
+            out_cols.append(column(f"{name}_{slot}", t, nullable, slot))
+            expected += width
+        if expected != len(cols):
+            die(
+                f"{where}: the input has {len(cols)} columns but keys and states cover {expected}"
+            )
+        return {
+            "op": "aggregate",
+            "input": child,
+            "phase": "final",
+            "keys": list(range(len(keys))),
+            "measures": measures,
+        }, out_cols
+
+    def join(self, node, join, inputs, where):
+        (probe, probe_cols), (build, build_cols) = inputs
+        only(join, where, {"join_op", "eq_join_conjuncts"}, IGNORED_JOIN)
+        if enum_name(join["join_op"], "TJoinOp", where) != "INNER_JOIN":
+            die(f"{where}: only an inner join is supported")
+        if join.get("build_runtime_filters"):
+            note(where, "runtime filter builds are left out")
+        probe_keys, build_keys = [], []
+        for i, condition in enumerate(join["eq_join_conjuncts"]):
+            at = f"{where} condition {i}"
+            only(condition, at, {"left", "right", "opcode"})
+            if enum_name(condition["opcode"], "TExprOpcode", at) != "EQ":
+                die(f"{at}: only '=' is supported")
+            left = slot_of(tree_of(condition["left"]["nodes"], at), at)
+            right = slot_of(tree_of(condition["right"]["nodes"], at), at)
+            if left is None or right is None:
+                die(f"{at}: a join key is not a plain column")
+            probe_keys.append(slot_index(probe_cols, left, at))
+            build_keys.append(slot_index(build_cols, right, at))
+            if probe_cols[probe_keys[-1]]["type"] != build_cols[build_keys[-1]]["type"]:
+                die(f"{at}: the key types differ")
+        if not probe_keys:
+            die(f"{where}: a join without an equality is not supported")
+        return {
+            "op": "join",
+            "probe": probe,
+            "build": build,
+            "probe_keys": probe_keys,
+            "build_keys": build_keys,
+        }, copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+
+    def sort(self, node, sort, inputs, where):
+        ((child, cols),) = inputs
+        only(
+            sort,
+            where,
+            {
+                "sort_info",
+                "offset",
+                "ordering_exprs",
+                "is_asc_order",
+                "nulls_first",
+                "sort_tuple_slot_exprs",
+                "partition_limit",
+            },
+            IGNORED_SORT,
+        )
+        if sort.get("offset") not in (None, 0) or sort.get("partition_limit") not in (
+            None,
+            -1,
+        ):
+            die(f"{where}: an offset or a partition limit is not supported")
+        info = sort["sort_info"]
+        for key in (
+            "ordering_exprs",
+            "is_asc_order",
+            "nulls_first",
+            "sort_tuple_slot_exprs",
+        ):
+            if sort.get(key) is not None and sort[key] != info.get(key):
+                die(f"{where}: {key} differs from sort_info.{key}")
+        # The sort keeps the input columns; its output tuple renames their slots.
+        out_cols = copy.deepcopy(cols)
+        if info.get("sort_tuple_slot_exprs") is not None:
+            if len(node["row_tuples"]) != 1:
+                die(f"{where}: more than one output tuple")
+            sort_slots = self.inst.tuple_slots(node["row_tuples"][0], where)
+            if len(sort_slots) != len(info["sort_tuple_slot_exprs"]):
+                die(
+                    f"{where}: the sort tuple and sort_tuple_slot_exprs differ in length"
+                )
+            for c in out_cols:
+                c["slot"] = None
+            for sort_slot, expr in zip(sort_slots, info["sort_tuple_slot_exprs"]):
+                source = slot_of(tree_of(expr["nodes"], where), where)
+                if source is None:
+                    die(f"{where}: a sort tuple slot is not a plain column")
+                target = out_cols[slot_index(cols, source, where)]
+                if target["slot"] is not None:
+                    die(f"{where}: input slot {source} fills two sort tuple slots")
+                target["slot"] = sort_slot["id"]
+        return {
+            "op": "sort",
+            "input": child,
+            "keys": sort_keys(info, out_cols, where),
+        }, out_cols
+
+    def exchange(self, node, exchange, _, where):
+        inst = self.inst
+        only(
+            exchange,
+            where,
+            {"input_row_tuples", "sort_info", "offset", "partition_type"},
+            IGNORED_EXCHANGE,
+        )
+        if exchange.get("offset") not in (None, 0):
+            die(f"{where}: an offset is not supported")
+        sender_set, sender_count, cols, sink = self.exchange_input(node["node_id"])
+        cols = copy.deepcopy(cols)
+        senders = inst.params["per_exch_num_senders"].get(str(node["node_id"]))
+        if senders != sender_count:
+            die(
+                f"{where}: per_exch_num_senders says {senders} but set {sender_set} has "
+                f"{sender_count} instances"
+            )
+        expected = {
+            s["id"]
+            for t in exchange["input_row_tuples"]
+            for s in inst.tuple_slots(t, where)
+        }
+        if {c["slot"] for c in cols if c["slot"] is not None} != expected:
+            die(
+                f"{where}: the sender's slots {[c['slot'] for c in cols]} are not the slots "
+                f"{sorted(expected)} of the exchange's input tuples"
+            )
+        if bool(sink["is_merge"]) != (exchange.get("sort_info") is not None):
+            die(f"{where}: the sender's is_merge and the exchange's sort_info disagree")
+        if enum_name(exchange["partition_type"], "TPartitionType", where) != enum_name(
+            sink["output_partition"]["type_"], "TPartitionType", where
+        ):
+            die(f"{where}: the exchange's partition type is not the sender's")
+        out = {
+            "op": "exchange_source",
+            "exchange": node["node_id"],
+            "sender_set": sender_set,
+            "sender_stage": sender_set,
+            "senders": senders,
+            "columns": public(cols),
+        }
+        if exchange.get("sort_info") is not None:
+            # The engine has no ordered exchange, so the receiver sorts again.
+            out = {
+                "op": "sort",
+                "input": out,
+                "keys": sort_keys(exchange["sort_info"], cols, where),
+            }
+        return out, cols
+
+
+# ---- fragments -----------------------------------------------------------------------------
+
+
+class Fragment:
+    def __init__(self, root_id, instances):
+        self.name = f"F{root_id}"
+        self.instances = instances
+        first = instances[0]
+        for inst in instances[1:]:
+            if inst.fragment != first.fragment:
+                die(
+                    f"{inst.file} and {first.file} are instances of fragment {self.name} "
+                    "but their plans differ"
+                )
+        self.exchange_ids = first.exchange_ids
+        self.sink = first.fragment["output_sink"]
+        self.sink_kind = enum_name(self.sink["type_"], "TDataSinkType", first.file)
+        self.workers = None  # instances in worker order
+        self.results = None  # per worker: (NODE, cols)
+
+
+class Query:
+    def __init__(self, query_dir):
+        with open(os.path.join(query_dir, "manifest.json")) as f:
+            manifest = json.load(f)
+        instances = [Instance(query_dir, entry) for entry in manifest["fragments"]]
+        if not instances:
+            die("the manifest lists no fragments")
+        query_ids = {inst.query_id for inst in instances}
+        if len(query_ids) != 1:
+            die(f"the fragments belong to {len(query_ids)} queries")
+        hi, lo = (value & (2**64 - 1) for value in query_ids.pop())
+        if f"{hi:016x}-{lo:016x}" != manifest["query_id"]:
+            die(f"the fragments' query id {hi:016x}-{lo:016x} is not the manifest's")
+        self.query = lo & (2**44 - 1)
+        if self.query == 0:
+            die("the low 44 bits of the query id are zero")
+        if len({inst.id for inst in instances}) != len(instances):
+            die("two fragments share a fragment instance id")
+        by_root = {}
+        for inst in instances:
+            by_root.setdefault(inst.root_id, []).append(inst)
+        self.fragments = [
+            Fragment(root, group) for root, group in sorted(by_root.items())
+        ]
+        self.receiver = {}  # exchange node id -> fragment that holds the node
+        for fragment in self.fragments:
+            for exchange in fragment.exchange_ids:
+                if exchange in self.receiver:
+                    die(f"exchange node {exchange} is in two fragments")
+                self.receiver[exchange] = fragment
+        self.sender = {}  # exchange node id -> fragment whose sink sends to it
+        roots = []
+        for fragment in self.fragments:
+            where = fragment.instances[0].file
+            if fragment.sink_kind == "RESULT_SINK":
+                roots.append(fragment)
+            elif fragment.sink_kind == "DATA_STREAM_SINK":
+                only(fragment.sink, where, {"type_", "stream_sink"})
+                target = fragment.sink["stream_sink"]["dest_node_id"]
+                if target not in self.receiver or target in self.sender:
+                    die(
+                        f"{where}: exchange {target} has no receiver or a second sending fragment"
+                    )
+                self.sender[target] = fragment
+                for inst in fragment.instances:
+                    inst.sends_to = (self.receiver[target].instances[0], target)
+            else:
+                die(f"{where}: sink {fragment.sink_kind} is not supported")
+        if len(roots) != 1 or len(roots[0].instances) != 1:
+            die(f"expected one result fragment with one instance, found {len(roots)}")
+        self.root = roots[0]
+        self.order = []  # senders before receivers
+        self.visit(self.root, [])
+        if len(self.order) != len(self.fragments):
+            die("a fragment does not feed the result fragment")
+        for fragment in self.order:
+            self.order_workers(fragment)
+        for fragment in self.order:
+            self.translate(fragment)
+
+    def visit(self, fragment, trail):
+        if fragment in trail:
+            die(f"fragment {fragment.name} feeds itself")
+        if fragment in self.order:
+            return
+        for exchange in fragment.exchange_ids:
+            if exchange not in self.sender:
+                die(f"no fragment sends to exchange {exchange} of {fragment.name}")
+            self.visit(self.sender[exchange], trail + [fragment])
+        self.order.append(fragment)
+
+    def order_workers(self, fragment):
+        """Worker i is the instance senders address as destination i; a fragment no exchange
+        feeds is ordered by sender_id if distinct, else by backend_num."""
+        by_id = {inst.id: inst for inst in fragment.instances}
+        orders = []
+        for exchange in fragment.exchange_ids:
+            sender = self.sender[exchange]
+            destinations = sender.instances[0].destinations
+            for inst in sender.instances:
+                if inst.destinations != destinations:
+                    die(
+                        f"{inst.file}: the senders of exchange {exchange} list their "
+                        "destinations in different orders"
+                    )
+            partition = enum_name(
+                sender.sink["stream_sink"]["output_partition"]["type_"],
+                "TPartitionType",
+                sender.instances[0].file,
+            )
+            if len(set(destinations)) != len(destinations) or set(destinations) != set(
+                by_id
+            ):
+                die(
+                    f"exchange {exchange}: the destinations of {sender.name} are not exactly "
+                    f"the instances of {fragment.name}"
+                )
+            orders.append((partition != "HASH_PARTITIONED", exchange, destinations))
+        if orders:
+            hashed = [o[2] for o in orders if not o[0]]
+            if any(o != hashed[0] for o in hashed):
+                die(
+                    f"{fragment.name}: its hash exchanges order the instances differently"
+                )
+            fragment.workers = [by_id[i] for i in min(orders)[2]]
+        elif len({inst.sender_id for inst in fragment.instances}) == len(
+            fragment.instances
+        ):
+            fragment.workers = sorted(
+                fragment.instances, key=lambda inst: inst.sender_id
+            )
+        else:
+            fragment.workers = sorted(
+                fragment.instances, key=lambda inst: inst.backend_num
+            )
+
+    def exchange_input(self, exchange):
+        sender = self.sender[exchange]
+        columns = [public(cols) for _, cols in sender.results]
+        if any(c != columns[0] for c in columns):
+            die(f"the senders of exchange {exchange} produce different column lists")
+        return (
+            sender.name,
+            len(sender.instances),
+            sender.results[0][1],
+            sender.sink["stream_sink"],
+        )
+
+    def translate(self, fragment):
+        fragment.results = []
+        for inst in fragment.workers:
+            out, cols = Translator(inst, self.exchange_input).node(inst.plan)
+            unread = set(inst.params["per_node_scan_ranges"]) - inst.scans_read
+            if unread:
+                die(
+                    f"{inst.file}: scan ranges for nodes {sorted(unread)} that are not scans here"
+                )
+            if fragment.sink_kind == "RESULT_SINK":
+                out, cols = self.result_columns(inst, out, cols)
+            elif is_set(inst.fragment.get("output_exprs")):
+                die(f"{inst.file}: output_exprs on a fragment with a stream sink")
+            fragment.results.append((out, cols))
+
+    def result_columns(self, inst, out, cols):
+        """Order the result stage's columns as output_exprs, the SELECT list, gives them."""
+        where = f"{inst.file} output_exprs"
+        only(inst.fragment["output_sink"], where, {"type_", "result_sink"})
+        only(inst.fragment["output_sink"]["result_sink"], where, {"type_"})
+        if inst.destinations:
+            die(f"{inst.file}: a result sink with destinations")
+        exprs = inst.fragment.get("output_exprs")
+        if not exprs:
+            die(f"{where}: missing")
+        columns, out_cols = [], []
+        for i, expr in enumerate(exprs):
+            translated, t, nullable = translate_expr(
+                tree_of(expr["nodes"], where), cols, f"{where}[{i}]"
+            )
+            name = (
+                cols[translated["index"]]["name"]
+                if translated["e"] == "col"
+                else f"expr_{i}"
+            )
+            columns.append({"name": name, "expr": translated})
+            out_cols.append(column(name, t, nullable, None))
+        check_names(out_cols, where)
+        if [c["expr"] for c in columns] == [
+            {"e": "col", "index": i} for i in range(len(cols))
+        ]:
+            return out, cols
+        return {"op": "project", "input": out, "columns": columns}, out_cols
+
+    def terminal(self, fragment, cols):
+        inst = fragment.instances[0]
+        if fragment.sink_kind == "RESULT_SINK":
+            return {"kind": "output", "name": "result"}
+        where = f"{inst.file} stream sink"
+        sink = fragment.sink["stream_sink"]
+        only(
+            sink, where, {"dest_node_id", "output_partition", "is_merge"}, {"dest_dop"}
+        )
+        only(sink["output_partition"], where, {"type_", "partition_exprs"})
+        target = self.receiver[sink["dest_node_id"]]
+        partition = enum_name(
+            sink["output_partition"]["type_"], "TPartitionType", where
+        )
+        exprs = sink["output_partition"].get("partition_exprs") or []
+        keys = []
+        if partition == "UNPARTITIONED":
+            if exprs:
+                die(f"{where}: an unpartitioned sink with partition expressions")
+            mode = "gather" if len(inst.destinations) == 1 else "broadcast"
+            if mode == "broadcast":
+                note(
+                    where,
+                    f"an UNPARTITIONED sink with {len(inst.destinations)} destinations "
+                    'is a broadcast; its mode is written as "broadcast"',
+                )
+        elif partition == "HASH_PARTITIONED":
+            mode = "hash"
+            for expr in exprs:
+                slot = slot_of(tree_of(expr["nodes"], where), where)
+                if slot is None:
+                    die(f"{where}: a partition expression is not a plain column")
+                keys.append(slot_index(cols, slot, where))
+            if not keys:
+                die(f"{where}: a hash sink without keys")
+        else:
+            die(f"{where}: partition type {partition} is not supported")
+        return {
+            "kind": "exchange_sink",
+            "exchange": sink["dest_node_id"],
+            "mode": mode,
+            "keys": keys,
+            "target_set": target.name,
+            "receiver_stage": target.name,
+        }
+
+    def stages(self):
+        out = []
+        for fragment in self.order:
+            for worker, (inst, (root, cols)) in enumerate(
+                zip(fragment.workers, fragment.results)
+            ):
+                out.append(
+                    {
+                        "set": fragment.name,
+                        "worker": worker,
+                        "workers": len(fragment.workers),
+                        "cn": inst.cn,
+                        "stage": fragment.name,
+                        "terminal": self.terminal(fragment, cols),
+                        "root": root,
+                    }
+                )
+        return out
+
+
+# ---- one line per stage --------------------------------------------------------------------
+
+SYMBOL = {
+    "eq": "=",
+    "ne": "<>",
+    "lt": "<",
+    "le": "<=",
+    "gt": ">",
+    "ge": ">=",
+    "add": "+",
+    "sub": "-",
+    "mul": "*",
+}
+
+
+def show_expr(expr, names):
+    kind = expr["e"]
+    if kind == "col":
+        return names[expr["index"]]
+    if kind == "lit":
+        if expr["type"] == "date":
+            day = datetime.date(1970, 1, 1) + datetime.timedelta(days=expr["value"])
+            return f"date'{day.isoformat()}'({expr['value']})"
+        return json.dumps(expr["value"]) + ("" if expr["type"] != "int64" else "i")
+    if kind == "case":
+        return (
+            f"case({show_expr(expr['when'], names)} ? {show_expr(expr['then'], names)} : "
+            f"{show_expr(expr['else'], names)})"
+        )
+    op = SYMBOL[expr["op"]] if kind in ("cmp", "arith") else kind
+    return f"({show_expr(expr['l'], names)} {op} {show_expr(expr['r'], names)})"
+
+
+def show_node(node):
+    """(text, output column names) of a NODE, from the JSON alone."""
+    op = node["op"]
+    if op == "scan":
+        names = [c["name"] for c in node["columns"]]
+        size = sum(s["length"] for s in node["splits"])
+        return (
+            f"scan {node['table']}[{','.join(names)}; {len(node['splits'])} splits, {size} bytes]",
+            names,
+        )
+    if op == "exchange_source":
+        names = [c["name"] for c in node["columns"]]
+        columns = ",".join(f"{c['name']}:{c['type']}" for c in node["columns"])
+        return (
+            f"exchange_source#{node['exchange']}[{node['senders']} senders of "
+            f"{node['sender_set']}; {columns}]"
+        ), names
+    if op == "join":
+        probe, probe_names = show_node(node["probe"])
+        build, build_names = show_node(node["build"])
+        on = " and ".join(
+            f"probe.{probe_names[p]}=build.{build_names[b]}"
+            for p, b in zip(node["probe_keys"], node["build_keys"])
+        )
+        return f"join[{on}](probe: {probe}, build: {build})", probe_names + build_names
+    child, names = show_node(node["input"])
+    if op == "filter":
+        return f"filter[{show_expr(node['predicate'], names)}]({child})", names
+    if op == "project":
+        columns = ", ".join(
+            (
+                c["name"]
+                if c["expr"]
+                == {
+                    "e": "col",
+                    "index": names.index(c["name"]) if c["name"] in names else -1,
+                }
+                else f"{c['name']}={show_expr(c['expr'], names)}"
+            )
+            for c in node["columns"]
+        )
+        return f"project[{columns}]({child})", [c["name"] for c in node["columns"]]
+    if op == "sort":
+        keys = ", ".join(
+            f"{names[k['column']]} {'desc' if k['desc'] else 'asc'} "
+            f"nulls {'first' if k['nulls_first'] else 'last'}"
+            for k in node["keys"]
+        )
+        return f"sort[{keys}]({child})", names
+    if op == "aggregate":
+        out = [names[k] for k in node["keys"]]
+        measures = []
+        for m in node["measures"]:
+            partial = node["phase"] == "partial"
+            argument = (
+                "*" if m["fn"] == "count_star" and partial else names[m["column"]]
+            )
+            measures.append(f"{m['name']}={m['fn']}({argument})")
+            out += (
+                [m["name"], m["name"] + ".count"]
+                if m["fn"] == "avg" and partial
+                else [m["name"]]
+            )
+        return (
+            f"aggregate.{node['phase']}[keys: {','.join(names[k] for k in node['keys'])}; "
+            f"{', '.join(measures)}]({child})"
+        ), out
+    die(f"cannot show node {op}")
+
+
+def show_stage(file_name, stage):
+    text, names = show_node(stage["root"])
+    terminal = stage["terminal"]
+    if terminal["kind"] == "output":
+        end = f"output {terminal['name']}[{','.join(names)}]"
+    else:
+        keys = ",".join(names[k] for k in terminal["keys"])
+        end = (
+            f"exchange_sink#{terminal['exchange']} {terminal['mode']}"
+            f"{'[' + keys + ']' if keys else ''} -> {terminal['target_set']}"
+        )
+    return (
+        f"{file_name} {stage['set']} worker {stage['worker']}/{stage['workers']} "
+        f"cn{stage['cn']}: {text} => {end}"
+    )
+
+
+def main(argv):
+    thrift_dir = DEFAULT_THRIFT_DIR
+    if "--thrift-dir" in argv:
+        at = argv.index("--thrift-dir")
+        if at + 1 >= len(argv):
+            die("--thrift-dir needs a directory")
+        thrift_dir = argv[at + 1]
+        argv = argv[:at] + argv[at + 2 :]
+    if len(argv) != 3:
+        sys.exit(__doc__)
+    query_dir, out_dir = argv[1], argv[2]
+    load_enums(thrift_dir)
+    query = Query(query_dir)
+    stages = query.stages()
+    os.makedirs(out_dir, exist_ok=True)
+    index = {
+        "query": query.query,
+        "worker_sets": {f.name: [inst.cn for inst in f.workers] for f in query.order},
+        "stages": [],
+    }
+    for number, stage in enumerate(stages):
+        file_name = f"stage-{number:02d}.json"
+        with open(os.path.join(out_dir, file_name), "w") as f:
+            json.dump(stage, f, indent=1)
+            f.write("\n")
+        index["stages"].append(
+            {
+                "file": file_name,
+                "cn": stage["cn"],
+                "set": stage["set"],
+                "worker": stage["worker"],
+            }
+        )
+        print(show_stage(file_name, stage))
+    with open(os.path.join(out_dir, "query.json"), "w") as f:
+        json.dump(index, f, indent=1)
+        f.write("\n")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

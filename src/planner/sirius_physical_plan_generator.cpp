@@ -178,13 +178,6 @@ bool descriptor_targets_selected_file(sirius::op::scan::IcebergDeleteFileEntry c
   return false;
 }
 
-uint64_t reserve_standalone_plan_generation()
-{
-  auto const generation = next_standalone_plan_generation.fetch_add(1, std::memory_order_relaxed);
-  if (generation == 0) { throw std::overflow_error("standalone plan generation space exhausted"); }
-  return generation;
-}
-
 bool is_nested_logical_type(duckdb::LogicalType const& type)
 {
   auto const id = type.id();
@@ -418,6 +411,13 @@ void collect_iceberg_schema(std::vector<duckdb::MultiFileColumnDefinition> const
 }
 
 }  // namespace
+
+uint64_t reserve_standalone_plan_generation()
+{
+  auto const generation = next_standalone_plan_generation.fetch_add(1, std::memory_order_relaxed);
+  if (generation == 0) { throw std::overflow_error("standalone plan generation space exhausted"); }
+  return generation;
+}
 
 //! Make every equality-delete key readable by the scan without changing what it outputs. Keys
 //! the query does not read are appended behind `projected_output_count`, so the plan gives them
@@ -1550,7 +1550,7 @@ void lower_table_scan(duckdb::unique_ptr<sirius::op::sirius_physical_operator>& 
                  ? context.registered_state->Get<duckdb::SiriusContext>("sirius_state")
                  : nullptr;
   if (state) state->record_scan_lowering(scan.contract_id);
-  if (params.distributed()) { check_distributed_scan(scan, *entry, context); }
+  if (params.plans_exchanges()) { check_distributed_scan(scan, *entry, context); }
   slot = entry->lower(scan, params, context, entry->filter_mode);
 }
 
@@ -2108,6 +2108,23 @@ bool physical_sidecars_enabled(duckdb::ClientContext& context)
 
 }  // namespace
 
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_partitioned_join(
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> join,
+  const sirius::operator_params& op_params,
+  duckdb::SiriusContext* compressed_materialization_observer)
+{
+  wrap_join(*join, op_params, compressed_materialization_observer);
+  return join;
+}
+
+duckdb::unique_ptr<sirius::op::sirius_physical_operator> make_total_sort(
+  duckdb::unique_ptr<sirius::op::sirius_physical_operator> order_by,
+  const sirius::operator_params& op_params)
+{
+  wrap_order_by(order_by, op_params);
+  return order_by;
+}
+
 duckdb::unique_ptr<op::sirius_physical_operator> lower_prepared_scan(
   std::shared_ptr<op::scan::gpu_ingestible> ingestible,
   op::sirius_physical_table_scan const& scan,
@@ -2471,7 +2488,7 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
   if (sirius_ctx && sirius_ctx->physical_counters()->track_units &&
       sirius_ctx->physical_counters()->after_lowering_for_testing)
     sirius_ctx->physical_counters()->after_lowering_for_testing();
-  if (op_params.distributed()) {
+  if (op_params.plans_exchanges()) {
     // The scans above took this worker's share; without the exchanges each worker's answer is
     // partial.
     if (!sirius_ctx) {

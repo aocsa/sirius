@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -41,6 +42,24 @@ struct comparison {
   owner<sirius_expression> right;
   sirius_comparison operation;
 };
+struct date {
+  int32_t days;
+};
+struct logical {
+  owner<sirius_expression> left;
+  owner<sirius_expression> right;
+  sirius_logical operation;
+};
+struct arithmetic {
+  owner<sirius_expression> left;
+  owner<sirius_expression> right;
+  sirius_arithmetic operation;
+};
+struct choice {
+  owner<sirius_expression> condition;
+  owner<sirius_expression> then;
+  owner<sirius_expression> otherwise;
+};
 struct local_file {
   std::string path;
 };
@@ -58,13 +77,79 @@ class parquet_scan {
   explicit parquet_scan(source_type source) : source_(std::move(source)) {}
   source_type source_;
 };
+struct split {
+  std::string path;
+  uint64_t offset;
+  uint64_t length;
+};
+struct parquet_split_scan {
+  std::string table;
+  std::vector<split> splits;
+};
 struct filter {
   owner<sirius_plan_node> input;
   owner<sirius_expression> predicate;
 };
+struct project {
+  owner<sirius_plan_node> input;
+  std::vector<owner<sirius_expression>> columns;
+};
+struct sort_key {
+  size_t column;
+  bool descending;
+  bool nulls_first;
+};
+struct sort {
+  owner<sirius_plan_node> input;
+  std::vector<sort_key> keys;
+};
+struct hash_join {
+  owner<sirius_plan_node> probe;
+  owner<sirius_plan_node> build;
+  std::vector<size_t> probe_keys;
+  std::vector<size_t> build_keys;
+};
+struct measure {
+  sirius_aggregate_function function;
+  size_t column;
+};
+struct aggregate {
+  owner<sirius_plan_node> input;
+  sirius_aggregate_phase phase;
+  std::vector<size_t> keys;
+  std::vector<measure> measures;
+};
+struct exchange_sink {
+  owner<sirius_plan_node> input;
+  uint32_t exchange_id;
+  sirius_exchange_mode mode;
+  std::vector<size_t> keys;
+  owner<sirius_worker_set> targets;
+  std::string stage;  // the stage that receives
+};
+struct exchange_source {
+  uint32_t exchange_id;
+  owner<sirius_worker_set> senders;
+  std::string stage;  // the stage that sends
+};
+struct output {
+  owner<sirius_plan_node> input;
+  std::string name;
+};
+struct instance {
+  std::string stage;
+  owner<sirius_worker_set> workers;
+  size_t worker;
+};
 inline constexpr size_t max_depth = 256;
 }  // namespace sirius::c_api::plan
 
+struct sirius_worker_set {
+  std::atomic<size_t> references{1};
+  const std::string name;
+  const size_t size;
+  sirius_worker_set(std::string name, size_t size) : name(std::move(name)), size(size) {}
+};
 struct sirius_schema {
   std::atomic<size_t> references{1};
   const std::vector<sirius::c_api::plan::field> fields;
@@ -73,8 +158,16 @@ struct sirius_schema {
   }
 };
 struct sirius_expression {
-  using value_type =
-    std::variant<int64_t, bool, sirius::c_api::plan::column, sirius::c_api::plan::comparison>;
+  using value_type = std::variant<int64_t,
+                                  bool,
+                                  sirius::c_api::plan::column,
+                                  sirius::c_api::plan::comparison,
+                                  double,
+                                  sirius::c_api::plan::date,
+                                  std::string,
+                                  sirius::c_api::plan::logical,
+                                  sirius::c_api::plan::arithmetic,
+                                  sirius::c_api::plan::choice>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;
@@ -91,7 +184,16 @@ struct sirius_expression {
   }
 };
 struct sirius_plan_node {
-  using value_type = std::variant<sirius::c_api::plan::parquet_scan, sirius::c_api::plan::filter>;
+  using value_type = std::variant<sirius::c_api::plan::parquet_scan,
+                                  sirius::c_api::plan::filter,
+                                  sirius::c_api::plan::parquet_split_scan,
+                                  sirius::c_api::plan::aggregate,
+                                  sirius::c_api::plan::exchange_sink,
+                                  sirius::c_api::plan::exchange_source,
+                                  sirius::c_api::plan::output,
+                                  sirius::c_api::plan::project,
+                                  sirius::c_api::plan::sort,
+                                  sirius::c_api::plan::hash_join>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;
@@ -104,9 +206,12 @@ struct sirius_plan_node {
 struct sirius_plan {
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_plan_node> root;
+  const std::optional<sirius::c_api::plan::instance> instance;
   const std::string description;
-  sirius_plan(sirius::c_api::plan::owner<sirius_plan_node> root, std::string description)
-    : root(std::move(root)), description(std::move(description))
+  sirius_plan(sirius::c_api::plan::owner<sirius_plan_node> root,
+              std::optional<sirius::c_api::plan::instance> instance,
+              std::string description)
+    : root(std::move(root)), instance(std::move(instance)), description(std::move(description))
   {
   }
 };
