@@ -395,6 +395,45 @@ class Expression {
     return arithmetic(SIRIUS_ARITHMETIC_MULTIPLY, right);
   }
 
+  /// This Float64 expression divided by another. Int64 operands return
+  /// ErrorCode::invalid_argument. A zero divisor gives an infinity or NaN, not NULL.
+  /// @code{.cpp}
+  /// auto share = promo->divide(*total);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> divide(const Expression& right) const noexcept
+  {
+    return arithmetic(SIRIUS_ARITHMETIC_DIVIDE, right);
+  }
+
+  /// Whether this String expression matches @p pattern, where `%` is any run of characters and
+  /// `_` is one character; there is no escape character. The result is Boolean, nullable as
+  /// this expression is.
+  /// @code{.cpp}
+  /// auto promo = type->like("PROMO%");
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> like(std::string_view pattern) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status =
+      sirius_expression_like(handle_, pattern.data(), pattern.size(), &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// Whether this expression, of any type, is not NULL: a Boolean that is never NULL.
+  /// @code{.cpp}
+  /// auto present = key->is_not_null();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> is_not_null() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_is_not_null(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
   /// Compare two expressions of the same type. Int64 supports all comparisons.
   /// Booleans support equality and inequality. Strings support none. A NULL operand
   /// gives a NULL result.

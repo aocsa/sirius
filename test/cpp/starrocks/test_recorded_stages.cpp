@@ -160,6 +160,8 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
       expression(member(e, "when"), input)
         .choose(expression(member(e, "then"), input), expression(member(e, "else"), input)));
   }
+  if (kind == "like") { return ok(expression(member(e, "input"), input).like(text(e, "pattern"))); }
+  if (kind == "is_not_null") { return ok(expression(member(e, "input"), input).is_not_null()); }
   auto const left  = expression(member(e, "l"), input);
   auto const right = expression(member(e, "r"), input);
   if (kind == "and") { return ok(left.and_(right)); }
@@ -178,6 +180,7 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
     if (op == "add") { return ok(left.add(right)); }
     if (op == "sub") { return ok(left.subtract(right)); }
     if (op == "mul") { return ok(left.multiply(right)); }
+    if (op == "div") { return ok(left.divide(right)); }
   }
   fail("unknown expression '" + kind + "'");
 }

@@ -94,8 +94,10 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     return std::make_unique<ast::node>(std::move(conjunction));
   }
   if (auto operation = std::get_if<ir::arithmetic>(&expression.value)) {
-    constexpr std::array functions{
-      sirius::function_id::add, sirius::function_id::sub, sirius::function_id::mul};
+    constexpr std::array functions{sirius::function_id::add,
+                                   sirius::function_id::sub,
+                                   sirius::function_id::mul,
+                                   sirius::function_id::div};
     std::vector<std::unique_ptr<ast::node>> arguments;
     arguments.push_back(to_ast(*operation->left));
     arguments.push_back(to_ast(*operation->right));
@@ -107,6 +109,19 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     cases.push_back({to_ast(*chosen->condition), to_ast(*chosen->then)});
     return std::make_unique<ast::node>(
       ast::case_expr{std::move(cases), to_ast(*chosen->otherwise), std::move(type)});
+  }
+  if (auto matched = std::get_if<ir::like>(&expression.value)) {
+    // The pattern goes as stated; no optimizer turns 'PROMO%' into a prefix test.
+    std::vector<std::unique_ptr<ast::node>> arguments;
+    arguments.push_back(to_ast(*matched->input));
+    arguments.push_back(std::make_unique<ast::node>(ast::constant{
+      sirius::value{matched->pattern}, sirius::logical_type::make(sirius::type_id::VARCHAR)}));
+    return std::make_unique<ast::node>(
+      ast::function_call{sirius::function_id::like, std::move(arguments), std::move(type)});
+  }
+  if (auto tested = std::get_if<ir::is_not_null>(&expression.value)) {
+    return std::make_unique<ast::node>(
+      ast::unary_op{ast::unary_op::kind::op_is_not_null, to_ast(*tested->input)});
   }
   sirius::value literal;
   if (auto value = std::get_if<int64_t>(&expression.value)) {

@@ -60,6 +60,13 @@ struct choice {
   owner<sirius_expression> then;
   owner<sirius_expression> otherwise;
 };
+struct like {
+  owner<sirius_expression> input;
+  std::string pattern;
+};
+struct is_not_null {
+  owner<sirius_expression> input;
+};
 struct local_file {
   std::string path;
 };
@@ -167,7 +174,9 @@ struct sirius_expression {
                                   std::string,
                                   sirius::c_api::plan::logical,
                                   sirius::c_api::plan::arithmetic,
-                                  sirius::c_api::plan::choice>;
+                                  sirius::c_api::plan::choice,
+                                  sirius::c_api::plan::like,
+                                  sirius::c_api::plan::is_not_null>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;

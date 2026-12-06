@@ -133,10 +133,15 @@ std::string expression_text(const sirius_expression& expression,
     auto otherwise = expression_text(*chosen->otherwise, ids, definitions);
     value          = "CASE WHEN " + condition + " THEN " + then + " ELSE " + otherwise + " END";
   } else if (auto operation = std::get_if<arithmetic>(&expression.value)) {
-    constexpr std::array symbols{"+", "-", "*"};
+    constexpr std::array symbols{"+", "-", "*", "/"};
     auto left  = expression_text(*operation->left, ids, definitions);
     auto right = expression_text(*operation->right, ids, definitions);
     value      = left + " " + symbols[operation->operation] + " " + right;
+  } else if (auto matched = std::get_if<like>(&expression.value)) {
+    value =
+      expression_text(*matched->input, ids, definitions) + " LIKE " + quoted(matched->pattern);
+  } else if (auto tested = std::get_if<is_not_null>(&expression.value)) {
+    value = expression_text(*tested->input, ids, definitions) + " IS NOT NULL";
   } else {
     const auto& comparison = std::get<sirius::c_api::plan::comparison>(expression.value);
     constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
@@ -518,10 +523,12 @@ sirius_status sirius_expression_arithmetic(const sirius_expression* left,
 {
   return create(out_expression, out_error, [&] {
     auto [scope, depth] = combined(left, right);
-    require(operation <= SIRIUS_ARITHMETIC_MULTIPLY, "Unknown arithmetic operation");
+    require(operation <= SIRIUS_ARITHMETIC_DIVIDE, "Unknown arithmetic operation");
     require(left->type == right->type, "Arithmetic operand types differ");
     require(left->type == SIRIUS_TYPE_INT64 || left->type == SIRIUS_TYPE_FLOAT64,
             "Arithmetic operands are not Int64 or Float64");
+    require(operation != SIRIUS_ARITHMETIC_DIVIDE || left->type == SIRIUS_TYPE_FLOAT64,
+            "Division operands are not Float64");
     return new sirius_expression(left->type,
                                  left->nullable || right->nullable,
                                  std::move(scope),
@@ -550,6 +557,41 @@ sirius_status sirius_expression_case(const sirius_expression* condition,
                                  std::move(scope),
                                  choice{acquire(condition), acquire(then), acquire(otherwise)},
                                  depth);
+  });
+}
+sirius_status sirius_expression_like(const sirius_expression* input,
+                                     const char* pattern,
+                                     size_t pattern_size,
+                                     sirius_expression** out_expression,
+                                     sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_STRING, "Like input is not String");
+    require(pattern || !pattern_size, "Like pattern is NULL");
+    std::string text(pattern ? pattern : "", pattern_size);
+    require(text.find('\0') == std::string::npos, "Embedded NUL is not allowed");
+    require(is_valid_utf8(text), "Like pattern is not UTF-8");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 like{acquire(input), std::move(text)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_is_not_null(const sirius_expression* input,
+                                            sirius_expression** out_expression,
+                                            sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 false,
+                                 acquire(input->scope.get()),
+                                 is_not_null{acquire(input)},
+                                 input->depth + 1);
   });
 }
 sirius_status sirius_expression_compare(const sirius_expression* left,

@@ -425,6 +425,73 @@ TEST_CASE("C expressions enforce types and exact input scopes", "[public_plan]")
   CHECK(sirius_expression_column(first.get(), 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
+TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other operands",
+          "[public_plan]")
+{
+  const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
+                                 {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
+                                 {"type", 4, SIRIUS_TYPE_STRING, 1}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source            = scan(columns.get());
+  auto id                = column(source.get(), 0);
+  auto price             = column(source.get(), 1);
+  auto type              = column(source.get(), 2);
+  sirius_expression* out = nullptr;
+
+  REQUIRE(sirius_expression_arithmetic(
+            price.get(), SIRIUS_ARITHMETIC_DIVIDE, price.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle ratio(out, sirius_expression_release);
+  CHECK(sirius_expression_type(ratio.get()) == SIRIUS_TYPE_FLOAT64);
+  CHECK(sirius_expression_nullable(ratio.get()) == 1);
+  sirius_error* error = nullptr;
+  CHECK(sirius_expression_arithmetic(id.get(), SIRIUS_ARITHMETIC_DIVIDE, id.get(), &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  REQUIRE(error != nullptr);
+  CHECK(std::string_view(sirius_error_message(error), sirius_error_message_size(error)) ==
+        "Division operands are not Float64");
+  sirius_error_destroy(error);
+  CHECK(sirius_expression_arithmetic(
+          price.get(), SIRIUS_ARITHMETIC_DIVIDE + 1, price.get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+
+  REQUIRE(sirius_expression_like(type.get(), "PROMO%", 6, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle promo(out, sirius_expression_release);
+  CHECK(sirius_expression_type(promo.get()) == SIRIUS_TYPE_BOOLEAN);
+  CHECK(sirius_expression_nullable(promo.get()) == 1);
+  REQUIRE(sirius_expression_like(type.get(), nullptr, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle empty(out, sirius_expression_release);
+  CHECK(sirius_expression_like(id.get(), "1%", 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_like(nullptr, "a", 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_like(type.get(), nullptr, 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_like(type.get(), "a\0b", 3, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_like(type.get(), "\xff", 1, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_like(type.get(), "a", 1, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+
+  REQUIRE(sirius_expression_is_not_null(id.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle present(out, sirius_expression_release);
+  CHECK(sirius_expression_type(present.get()) == SIRIUS_TYPE_BOOLEAN);
+  CHECK(sirius_expression_nullable(present.get()) == 0);
+  CHECK(sirius_expression_is_not_null(nullptr, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_is_not_null(id.get(), nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+
+  REQUIRE(sirius_expression_logical(
+            promo.get(), SIRIUS_LOGICAL_AND, present.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle both(out, sirius_expression_release);
+  auto described = plan(filter(source.get(), both.get()).get());
+  CHECK(std::string_view(sirius_plan_describe(described.get()))
+          .starts_with("e2 = $2\n"
+                       "e1 = e2 LIKE \"PROMO%\"\n"
+                       "e4 = $0\n"
+                       "e3 = e4 IS NOT NULL\n"
+                       "e0 = e1 AND e3\n"
+                       "Filter(e0)\n"));
+}
+
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")
 {
   const std::array<std::string, 10> invalid_names{"",

@@ -416,3 +416,53 @@ TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks b
       .has_value());
   CHECK_FALSE(counted.choose(counted, counted).has_value());
 }
+
+TEST_CASE("C++ division, LIKE and IS NOT NULL state the expressions of TPC-H query 14",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"p_partkey", DataType::int64, true},
+                        {"p_type", DataType::string, true},
+                        {"promo", DataType::float64, true},
+                        {"revenue", DataType::float64, true}};
+  ScanSplit splits[] = {{"part.parquet", 0, 100}};
+  auto scan = PlanNode::scan_parquet_splits("part", splits, Schema::create(fields).value()).value();
+  auto present = scan.column(0).value().is_not_null().value();
+  CHECK(present.type() == DataType::boolean);
+  CHECK_FALSE(present.nullable());
+  auto rows     = scan.filter(present).value();
+  auto is_promo = rows.column(1).value().like("PROMO%").value();
+  CHECK(is_promo.type() == DataType::boolean);
+  CHECK(is_promo.nullable());
+  auto share = Expression::literal_float64(100)
+                 .value()
+                 .multiply(rows.column(2).value())
+                 .value()
+                 .divide(rows.column(3).value())
+                 .value();
+  CHECK(share.type() == DataType::float64);
+  CHECK(share.nullable());
+  NamedExpression columns[] = {{"is_promo", is_promo}, {"share", share}};
+  CHECK(Plan::from_root(rows.project(columns).value()).value().describe().value() ==
+        "e1 = $1\n"
+        "e0 = e1 LIKE \"PROMO%\"\n"
+        "e4 = 100\n"
+        "e5 = $2\n"
+        "e3 = e4 * e5\n"
+        "e6 = $3\n"
+        "e2 = e3 / e6\n"
+        "e8 = $0\n"
+        "e7 = e8 IS NOT NULL\n"
+        "Project [is_promo := e0, share := e2]\n"
+        "└─ Filter(e7)\n"
+        "   └─ Scan part [p_partkey, p_type, promo, revenue]  shards=explicit_splits\n");
+
+  // Only Float64 divides, only a String is matched, and a pattern is UTF-8 without NUL.
+  auto refused = rows.column(0).value().divide(rows.column(0).value());
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(rows.column(2).value().divide(Expression::literal_int64(2).value()).has_value());
+  CHECK_FALSE(rows.column(0).value().like("1%").has_value());
+  CHECK_FALSE(rows.column(1).value().like(std::string_view("a\0b", 3)).has_value());
+  CHECK_FALSE(rows.column(1).value().like("\xff").has_value());
+}

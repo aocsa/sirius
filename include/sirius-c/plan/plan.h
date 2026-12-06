@@ -216,10 +216,16 @@ SIRIUS_EXPORT sirius_status sirius_expression_logical(const sirius_expression* l
                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of an arithmetic operation. */
 typedef uint32_t sirius_arithmetic;
-enum { SIRIUS_ARITHMETIC_ADD = 0, SIRIUS_ARITHMETIC_SUBTRACT = 1, SIRIUS_ARITHMETIC_MULTIPLY = 2 };
-/** Add, subtract or multiply two expressions of one type, Int64 or Float64, and of compatible
- * scopes. Operands are not coerced. The result has the operands' type and is nullable if either
- * operand is nullable.
+enum {
+  SIRIUS_ARITHMETIC_ADD      = 0,
+  SIRIUS_ARITHMETIC_SUBTRACT = 1,
+  SIRIUS_ARITHMETIC_MULTIPLY = 2,
+  SIRIUS_ARITHMETIC_DIVIDE   = 3
+};
+/** Add, subtract, multiply or divide two expressions of one type, Int64 or Float64, and of
+ * compatible scopes. Operands are not coerced. The result has the operands' type and is nullable
+ * if either operand is nullable. Only Float64 operands can be divided; a zero divisor gives an
+ * infinity or NaN, as IEEE 754 defines, not NULL.
  * @code{.c}
  * sirius_expression *revenue = NULL;
  * sirius_status status = sirius_expression_arithmetic(price, SIRIUS_ARITHMETIC_MULTIPLY,
@@ -274,6 +280,32 @@ SIRIUS_EXPORT sirius_status sirius_expression_case(const sirius_expression* cond
                                                    const sirius_expression* otherwise,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Match a String expression against a pattern: `%` matches any run of characters, also an
+ * empty one, `_` matches one character, and any other character matches itself. There is no
+ * escape character. pattern is UTF-8 of pattern_size bytes without NUL, and may be empty with
+ * pattern_size 0; the expression owns a copy. The result is Boolean, with the nullability and
+ * the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *promo = NULL;
+ * sirius_status status = sirius_expression_like(type, "PROMO%", 6, &promo, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_like(const sirius_expression* input,
+                                                   const char* pattern,
+                                                   size_t pattern_size,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Test that an expression of any type is not NULL. The result is Boolean and never NULL, with
+ * the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *present = NULL;
+ * sirius_status status = sirius_expression_is_not_null(key, &present, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_is_not_null(const sirius_expression* input,
+                                                          sirius_expression** out_expression,
+                                                          sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Borrowed descriptor of one output column of a project node: an expression and its name, as
  * for a field name. */
 typedef struct sirius_named_expression {

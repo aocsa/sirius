@@ -15,12 +15,9 @@ list of columns; expressions name their input columns by position.
 The script stops with a message on every node, expression, type or set Thrift field it does
 not translate. Fields it reads past on purpose are listed in the IGNORED_* tables below.
 
-Two things are written that the plain translation has no word for, each with a note:
-- an UNPARTITIONED stream sink with more than one destination is a broadcast, and its
-  terminal gets "mode": "broadcast" (one destination is "gather");
-- `key IS NOT NULL` on a scan is left out when the key is that scan's key in an inner
-  equi-join right above it, or right above the exchange the scan's fragment feeds; the join
-  drops NULL keys anyway. Anywhere else it is an error.
+One thing is written that the plain translation has no word for, with a note: an
+UNPARTITIONED stream sink with more than one destination is a broadcast, and its terminal gets
+"mode": "broadcast" (one destination is "gather").
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 """
@@ -194,7 +191,7 @@ IGNORED_EXPR = {
     "child_type_desc",
 }
 COMPARE = {"EQ": "eq", "NE": "ne", "LT": "lt", "LE": "le", "GT": "gt", "GE": "ge"}
-ARITHMETIC = {"ADD": "add", "SUBTRACT": "sub", "MULTIPLY": "mul"}
+ARITHMETIC = {"ADD": "add", "SUBTRACT": "sub", "MULTIPLY": "mul", "DIVIDE": "div"}
 LITERAL_FIELD = {
     "INT_LITERAL": "int_literal",
     "FLOAT_LITERAL": "float_literal",
@@ -225,19 +222,6 @@ def slot_index(cols, slot, where):
             f"(input slots: {[c['slot'] for c in cols]})"
         )
     return found[0]
-
-
-def not_null_slot(tree, where):
-    """The slot of `slot IS NOT NULL`, else None."""
-    node, kids = tree
-    kind = expr_kind(node, where)
-    is_not_null = (
-        kind == "FUNCTION_CALL"
-        and node["fn_"]["name"]["function_name"] == "is_not_null_pred"
-    ) or (kind == "IS_NULL_PRED" and node["is_null_pred"]["is_not_null"])
-    if not is_not_null or len(kids) != 1:
-        return None
-    return slot_of(kids[0], where)
 
 
 def number(value, where):
@@ -295,6 +279,7 @@ def translate_expr(tree, cols, where):
     kind = expr_kind(node, where)
     where = f"{where} / {kind}"
     base = {"node_type", "type_", "num_children"}
+    function = node["fn_"]["name"]["function_name"] if kind == "FUNCTION_CALL" else None
 
     def children():
         return [translate_expr(kid, cols, where) for kid in kids]
@@ -361,7 +346,8 @@ def translate_expr(tree, cols, where):
         if opcode not in ARITHMETIC:
             die(f"{where}: arithmetic {opcode} is not supported")
         (l, lt, ln), (r, rt, rn) = children()
-        if lt != rt or lt not in ("int64", "float64"):
+        allowed = ("float64",) if opcode == "DIVIDE" else ("int64", "float64")
+        if lt != rt or lt not in allowed:
             die(f"{where}: {opcode} of {lt} and {rt} is not supported")
         return checked(
             {"e": "arith", "op": ARITHMETIC[opcode], "l": l, "r": r}, lt, ln or rn
@@ -384,9 +370,7 @@ def translate_expr(tree, cols, where):
             expr = equal if expr is None else {"e": "or", "l": expr, "r": equal}
         return checked(expr, "bool", vn or any(n for _, _, n in items))
 
-    if kind == "CASE_EXPR" or (
-        kind == "FUNCTION_CALL" and node["fn_"]["name"]["function_name"] == "if"
-    ):
+    if kind == "CASE_EXPR" or function == "if":
         if kind == "CASE_EXPR":
             only(node, where, base | {"case_expr"}, IGNORED_EXPR)
             case = node["case_expr"]
@@ -426,10 +410,39 @@ def translate_expr(tree, cols, where):
             return expr, t, nullable
         die(f"{where}: a cast of {t} to {target} is not supported")
 
-    if kind == "FUNCTION_CALL":
-        die(
-            f"{where}: function {node['fn_']['name']['function_name']} is not supported"
+    if kind == "CLONE_EXPR":
+        # A copy of its operand for a second reader of it: the same value.
+        only(node, where, base, IGNORED_EXPR)
+        need(1)
+        ((expr, t, nullable),) = children()
+        return checked(expr, t, nullable)
+
+    if function == "like":
+        only(node, where, base | {"fn_"}, IGNORED_EXPR)
+        need(2)
+        (value, vt, vn), (pattern, pt, _) = children()
+        if vt != "string" or pt != "string" or pattern["e"] != "lit":
+            die(f"{where}: LIKE of a {vt} and a {pt} that is not a literal")
+        # StarRocks escapes with a backslash; the pattern written has no escape character.
+        if "\\" in pattern["value"]:
+            die(f"{where}: a LIKE pattern with a backslash is not supported")
+        return checked(
+            {"e": "like", "input": value, "pattern": pattern["value"]}, "bool", vn
         )
+
+    if function == "is_not_null_pred" or kind == "IS_NULL_PRED":
+        if kind == "IS_NULL_PRED":
+            only(node, where, base | {"is_null_pred"}, IGNORED_EXPR)
+            if not node["is_null_pred"]["is_not_null"]:
+                die(f"{where}: IS NULL is not supported")
+        else:
+            only(node, where, base | {"fn_"}, IGNORED_EXPR)
+        need(1)
+        ((expr, _, _),) = children()
+        return checked({"e": "is_not_null", "input": expr}, "bool", False)
+
+    if kind == "FUNCTION_CALL":
+        die(f"{where}: function {function} is not supported")
     die(f"{where}: this expression kind is not supported")
 
 
@@ -606,74 +619,11 @@ class Instance:
             t["id"]: t["table_name"] for t in top["desc_tbl"]["table_descriptors"] or []
         }
         self.scans_read = set()
-        self.sends_to = (
-            None  # (an instance of the receiving fragment, its exchange node id)
-        )
 
     def tuple_slots(self, tuple_id, where):
         if tuple_id not in self.slots:
             die(f"{where}: tuple {tuple_id} has no slot descriptors")
         return self.slots[tuple_id]
-
-    def joined_keys_above(self, scan_id, projects=None):
-        """Slots of scan `scan_id` that an inner equi-join right above it (through projects that
-        pass the slot on unchanged) uses as a key: the join drops their NULLs anyway. The join
-        may be in the fragment this one sends to, right above the exchange that receives.
-        """
-
-        def path(tree, trail):
-            node, kids = tree
-            if node["node_id"] == scan_id:
-                return trail
-            for i, kid in enumerate(kids):
-                found = path(kid, trail + [(node, i)])
-                if found is not None:
-                    return found
-            return None
-
-        projects = [] if projects is None else projects
-        for node, side in reversed(path(self.plan, [])):
-            kind = enum_name(node["node_type"], "TPlanNodeType", self.file)
-            if kind == "PROJECT_NODE":
-                projects.append(node)
-                continue
-            if (
-                kind != "HASH_JOIN_NODE"
-                or enum_name(node["hash_join_node"]["join_op"], "TJoinOp", self.file)
-                != "INNER_JOIN"
-            ):
-                return set()
-            slots = set()
-            for condition in node["hash_join_node"]["eq_join_conjuncts"]:
-                where = f"{self.file} node {node['node_id']}"
-                slot = slot_of(
-                    tree_of(
-                        condition["left" if side == 0 else "right"]["nodes"], where
-                    ),
-                    where,
-                )
-                passed_on = all(
-                    str(slot) in p["project_node"]["slot_map"]
-                    and slot_of(
-                        tree_of(
-                            p["project_node"]["slot_map"][str(slot)]["nodes"], where
-                        ),
-                        where,
-                    )
-                    == slot
-                    for p in projects
-                )
-                if (
-                    slot is not None
-                    and passed_on
-                    and enum_name(condition["opcode"], "TExprOpcode", where) == "EQ"
-                ):
-                    slots.add(slot)
-            return slots
-        if self.sends_to is None:
-            return set()
-        receiver, exchange_id = self.sends_to
-        return receiver.joined_keys_above(exchange_id, projects)
 
 
 class Translator:
@@ -731,33 +681,13 @@ class Translator:
         return out, cols
 
     def filter(self, node, out, cols, where):
-        droppable = set()
-        if out["op"] == "scan":
-            droppable = self.inst.joined_keys_above(node["node_id"])
         parts = []
         for i, conjunct in enumerate(node["conjuncts"]):
             at = f"{where} conjunct {i}"
-            tree = tree_of(conjunct["nodes"], at)
-            slot = not_null_slot(tree, at)
-            if slot is not None:
-                slot_index(cols, slot, at)
-                if slot not in droppable:
-                    die(
-                        f"{at}: IS NOT NULL has no translation, and slot {slot} is not the key "
-                        "of an inner join right above this scan or the exchange it feeds"
-                    )
-                note(
-                    at,
-                    f"'slot {slot} IS NOT NULL' is left out; the inner join above "
-                    "drops NULL keys",
-                )
-                continue
-            expr, t, _ = translate_expr(tree, cols, at)
+            expr, t, _ = translate_expr(tree_of(conjunct["nodes"], at), cols, at)
             if t != "bool":
                 die(f"{at}: a {t}, not a bool")
             parts.append(expr)
-        if not parts:
-            return out
         return {"op": "filter", "input": out, "predicate": conjunction(parts)}
 
     def scan(self, node, scan, _, where):
@@ -1373,8 +1303,6 @@ class Query:
                         f"{where}: exchange {target} has no receiver or a second sending fragment"
                     )
                 self.sender[target] = fragment
-                for inst in fragment.instances:
-                    inst.sends_to = (self.receiver[target].instances[0], target)
             else:
                 die(f"{where}: sink {fragment.sink_kind} is not supported")
         if len(roots) != 1 or len(roots[0].instances) != 1:
@@ -1579,6 +1507,7 @@ SYMBOL = {
     "add": "+",
     "sub": "-",
     "mul": "*",
+    "div": "/",
 }
 
 
@@ -1596,6 +1525,10 @@ def show_expr(expr, names):
             f"case({show_expr(expr['when'], names)} ? {show_expr(expr['then'], names)} : "
             f"{show_expr(expr['else'], names)})"
         )
+    if kind == "like":
+        return f"({show_expr(expr['input'], names)} like {json.dumps(expr['pattern'])})"
+    if kind == "is_not_null":
+        return f"({show_expr(expr['input'], names)} is not null)"
     op = SYMBOL[expr["op"]] if kind in ("cmp", "arith") else kind
     return f"({show_expr(expr['l'], names)} {op} {show_expr(expr['r'], names)})"
 
