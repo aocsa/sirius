@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use starrocks_thrift::data::TResultBatch;
 use starrocks_thrift::types::TUniqueId;
 use uuid::Uuid;
 
@@ -59,6 +58,13 @@ impl fmt::Display for FragmentInstanceId {
     }
 }
 
+/// One result packet as the FE takes it: a serialized `TResultBatch` and its sequence number.
+#[derive(Debug)]
+pub(crate) struct ResultPacket {
+    pub(crate) packet_seq: i64,
+    pub(crate) bytes: Vec<u8>,
+}
+
 /// One result fragment's slot.
 #[derive(Debug)]
 struct Slot {
@@ -73,8 +79,13 @@ struct Slot {
 enum FragmentState {
     /// A result fragment accepted before its exchange inputs arrived.
     Waiting,
-    /// Rows produced, in the packets not yet delivered.
-    Pending(VecDeque<TResultBatch>),
+    /// Rows produced, in the packets not yet delivered. While `open`, more packets are still
+    /// being encoded. `delivered` packets have left.
+    Pending {
+        packets: VecDeque<ResultPacket>,
+        open: bool,
+        delivered: i64,
+    },
     /// Rows delivered, at the given time; the next poll reports end-of-stream with the given
     /// packet sequence.
     Drained(Instant, i64),
@@ -87,7 +98,7 @@ impl FragmentState {
     fn ended_at(&self) -> Option<Instant> {
         match self {
             Self::Drained(at, _) | Self::Failed(_, at) => Some(*at),
-            Self::Waiting | Self::Pending(_) => None,
+            Self::Waiting | Self::Pending { .. } => None,
         }
     }
 }
@@ -95,8 +106,8 @@ impl FragmentState {
 /// What a single `fetch_data` poll should return to the FE.
 #[derive(Debug)]
 pub(crate) struct FetchOutcome {
-    /// Result rows to ship as the response attachment, when present.
-    pub(crate) batch: Option<TResultBatch>,
+    /// A serialized `TResultBatch` to ship as the response attachment, when present.
+    pub(crate) attachment: Option<Vec<u8>>,
     /// Monotonic packet sequence the FE uses to detect lost packets.
     pub(crate) packet_seq: i64,
     /// End-of-stream marker; the FE stops polling once true.
@@ -180,19 +191,60 @@ impl ResultStore {
         self.lock().by_id.entry(id).or_insert(Slot { query, state });
     }
 
-    /// Buffers the result of `query`'s executed fragment `id` for later `fetch_data` collection:
-    /// `packets` in delivery order, one per poll. A failure is sticky: a fragment that finishes
-    /// after its query failed delivers no rows.
-    pub(crate) fn insert(
-        &self,
-        id: FragmentInstanceId,
-        query: FragmentInstanceId,
-        packets: Vec<TResultBatch>,
-    ) {
+    /// Opens the slot of `query`'s executed fragment `id` for its result packets: `push` adds
+    /// them in delivery order, one per `fetch_data` poll, and `finish` ends them. A failure is
+    /// sticky: a fragment that finishes after its query failed delivers no rows.
+    pub(crate) fn begin(&self, id: FragmentInstanceId, query: FragmentInstanceId) {
         let mut results = self.lock();
         let failed = |slot: &Slot| matches!(slot.state, FragmentState::Failed(..));
         if !results.by_id.get(&id).is_some_and(failed) {
-            results.set(id, query, FragmentState::Pending(packets.into()));
+            let pending = FragmentState::Pending {
+                packets: VecDeque::new(),
+                open: true,
+                delivered: 0,
+            };
+            results.set(id, query, pending);
+        }
+    }
+
+    /// Adds the next packet of fragment `id`'s result. False when nobody will take it: the query
+    /// failed, or its slot is gone.
+    pub(crate) fn push(&self, id: FragmentInstanceId, packet: ResultPacket) -> bool {
+        let mut results = self.lock();
+        let taken = match results.by_id.get_mut(&id).map(|slot| &mut slot.state) {
+            Some(FragmentState::Pending {
+                packets,
+                open: true,
+                ..
+            }) => {
+                packets.push_back(packet);
+                true
+            }
+            _ => false,
+        };
+        drop(results);
+        self.ready.notify_all();
+        taken
+    }
+
+    /// Fragment `id`'s result has no more packets.
+    pub(crate) fn finish(&self, id: FragmentInstanceId) {
+        let mut results = self.lock();
+        if let Some(slot) = results.by_id.get_mut(&id)
+            && let FragmentState::Pending {
+                packets,
+                open,
+                delivered,
+            } = &mut slot.state
+        {
+            *open = false;
+            if packets.is_empty() {
+                let (query, drained) = (
+                    slot.query,
+                    FragmentState::Drained(Instant::now(), *delivered),
+                );
+                results.set(id, query, drained);
+            }
         }
         drop(results);
         self.ready.notify_all();
@@ -244,7 +296,7 @@ impl ResultStore {
                 slot.query == query
                     && matches!(
                         slot.state,
-                        FragmentState::Waiting | FragmentState::Pending(_)
+                        FragmentState::Waiting | FragmentState::Pending { .. }
                     )
             })
             .map(|(id, _)| *id)
@@ -258,16 +310,17 @@ impl ResultStore {
     }
 
     /// Advances the `fetch_data` state machine for one fragment: deliver rows once, then EOS.
-    /// A fragment still waiting on its exchange inputs blocks the caller for up to `timeout`;
-    /// replying not-ready instead would desync the FE packet counter. An id this CN never buffered
-    /// is an error (StarRocks treats a missing result buffer as a failure, not an empty result),
-    /// as are a failed query and a timed-out wait. A drained fragment stays in the map, for the
-    /// window, so a repeat poll still reports EOS rather than reading as unknown.
+    /// A fragment still waiting on its exchange inputs, or on its next packet, blocks the caller
+    /// for up to `timeout`; replying not-ready instead would desync the FE packet counter. An id
+    /// this CN never buffered is an error (StarRocks treats a missing result buffer as a failure,
+    /// not an empty result), as are a failed query and a timed-out wait. A drained fragment stays
+    /// in the map, for the window, so a repeat poll still reports EOS rather than reading as
+    /// unknown.
     ///
-    /// TODO(starrocks-execute): this is a single-poller model over a result that is whole before
-    /// its first packet leaves. The real executor needs (a) packets streamed while the fragment
-    /// runs and (b) safety against duplicate or concurrent polls (advance state only after the
-    /// response is written; keep a per-fragment in-flight guard).
+    /// TODO(starrocks-execute): this is a single-poller model over a result the engine returns
+    /// whole. The real executor needs (a) packets streamed while the fragment runs and (b) safety
+    /// against duplicate or concurrent polls (advance state only after the response is written;
+    /// keep a per-fragment in-flight guard).
     pub(crate) fn take_next(
         &self,
         id: FragmentInstanceId,
@@ -281,44 +334,49 @@ impl ResultStore {
             };
             let query = slot.query;
             match &mut slot.state {
-                FragmentState::Waiting => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(format!(
-                            "timed out after {timeout:?} waiting for fragment instance {id} to \
-                             produce rows"
-                        ));
+                FragmentState::Waiting => {}
+                FragmentState::Pending {
+                    packets,
+                    open,
+                    delivered,
+                } => {
+                    // An empty slot is open: its next packet is still being encoded.
+                    if let Some(packet) = packets.pop_front() {
+                        // The FE counts the packets it takes, the end-of-stream one included.
+                        let packet_seq = packet.packet_seq;
+                        *delivered = packet_seq + 1;
+                        if packets.is_empty() && !*open {
+                            let drained = FragmentState::Drained(Instant::now(), packet_seq + 1);
+                            guard.set(id, query, drained);
+                        }
+                        return Ok(FetchOutcome {
+                            attachment: Some(packet.bytes),
+                            packet_seq,
+                            eos: false,
+                        });
                     }
-                    guard = self
-                        .ready
-                        .wait_timeout(guard, remaining)
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .0;
-                }
-                FragmentState::Pending(packets) => {
-                    let batch = packets.pop_front();
-                    let last = packets.is_empty();
-                    // The FE counts the packets it takes, the end-of-stream one included.
-                    let packet_seq = batch.as_ref().map_or(0, |batch| batch.packet_seq);
-                    if last {
-                        let drained = FragmentState::Drained(Instant::now(), packet_seq + 1);
-                        guard.set(id, query, drained);
-                    }
-                    return Ok(FetchOutcome {
-                        batch,
-                        packet_seq,
-                        eos: false,
-                    });
                 }
                 FragmentState::Drained(_, packet_seq) => {
                     return Ok(FetchOutcome {
-                        batch: None,
+                        attachment: None,
                         packet_seq: *packet_seq,
                         eos: true,
                     });
                 }
                 FragmentState::Failed(error, _) => return Err(error.clone()),
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for fragment instance {id} to produce \
+                     rows"
+                ));
+            }
+            guard = self
+                .ready
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -343,24 +401,38 @@ mod tests {
     use super::*;
 
     /// A result of one packet.
-    fn batch(rows: &[&str]) -> Vec<TResultBatch> {
+    fn batch(rows: &[&str]) -> Vec<ResultPacket> {
         vec![packet(rows, 0)]
     }
 
-    fn packet(rows: &[&str], packet_seq: i64) -> TResultBatch {
-        TResultBatch::new(
-            rows.iter().map(|row| row.as_bytes().to_vec()).collect(),
-            false,
+    /// A whole result: every packet of it, then its end.
+    fn insert(
+        store: &ResultStore,
+        id: FragmentInstanceId,
+        query: FragmentInstanceId,
+        packets: Vec<ResultPacket>,
+    ) {
+        store.begin(id, query);
+        for packet in packets {
+            store.push(id, packet);
+        }
+        store.finish(id);
+    }
+
+    /// A packet whose bytes stand for `rows`.
+    fn packet(rows: &[&str], packet_seq: i64) -> ResultPacket {
+        ResultPacket {
             packet_seq,
-            None,
-        )
+            bytes: rows.concat().into_bytes(),
+        }
     }
 
     #[test]
     fn delivers_rows_once_then_reports_eos_on_repeat_polls() {
         let store = ResultStore::default();
         let id = FragmentInstanceId::from_halves(1, 2);
-        store.insert(
+        insert(
+            &store,
             id,
             FragmentInstanceId::from_halves(1, 0),
             batch(&["a", "b"]),
@@ -368,14 +440,14 @@ mod tests {
 
         let first = store.take_next(id, Duration::ZERO).expect("known fragment");
         assert!(!first.eos);
-        assert_eq!(first.batch.unwrap().rows.len(), 2);
+        assert_eq!(first.attachment.unwrap(), b"ab");
 
         // A drained fragment keeps reporting EOS, never reverting to "unknown".
         let second = store
             .take_next(id, Duration::ZERO)
             .expect("drained fragment still known");
         assert!(second.eos);
-        assert!(second.batch.is_none());
+        assert!(second.attachment.is_none());
 
         let third = store
             .take_next(id, Duration::ZERO)
@@ -388,22 +460,72 @@ mod tests {
         let store = ResultStore::default();
         let id = FragmentInstanceId::from_halves(1, 2);
         let packets = vec![packet(&["a", "b"], 0), packet(&["c"], 1), packet(&["d"], 2)];
-        store.insert(id, FragmentInstanceId::from_halves(1, 0), packets);
+        insert(&store, id, FragmentInstanceId::from_halves(1, 0), packets);
 
         for (seq, rows) in [(0, vec!["a", "b"]), (1, vec!["c"]), (2, vec!["d"])] {
             let poll = store.take_next(id, Duration::ZERO).expect("known fragment");
             assert!(!poll.eos);
             assert_eq!(poll.packet_seq, seq);
-            let rows: Vec<Vec<u8>> = rows.iter().map(|row| row.as_bytes().to_vec()).collect();
-            assert_eq!(poll.batch.unwrap().rows, rows);
+            assert_eq!(poll.attachment.unwrap(), rows.concat().into_bytes());
         }
         // The end-of-stream packet takes the next sequence, on every repeat poll.
         for _ in 0..2 {
-            let end = store.take_next(id, Duration::ZERO).expect("drained fragment");
+            let end = store
+                .take_next(id, Duration::ZERO)
+                .expect("drained fragment");
             assert!(end.eos);
-            assert!(end.batch.is_none());
+            assert!(end.attachment.is_none());
             assert_eq!(end.packet_seq, 3);
         }
+    }
+
+    #[test]
+    fn a_poll_takes_packets_while_later_ones_are_still_encoded() {
+        let store = std::sync::Arc::new(ResultStore::default());
+        let (query, id) = (
+            FragmentInstanceId::from_halves(4, 0),
+            FragmentInstanceId::from_halves(4, 1),
+        );
+        store.begin(id, query);
+        assert!(store.push(id, packet(&["a"], 0)));
+        let first = store
+            .take_next(id, Duration::ZERO)
+            .expect("the first packet");
+        assert!(!first.eos);
+        assert_eq!(first.packet_seq, 0);
+
+        // No packet yet and no end: the poll waits for the next one.
+        let waiting = store.clone();
+        let poll = std::thread::spawn(move || waiting.take_next(id, Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(store.push(id, packet(&["b"], 1)));
+        let second = poll.join().unwrap().expect("the second packet");
+        assert!(!second.eos);
+        assert_eq!(second.packet_seq, 1);
+
+        // The end arrives after the last packet left.
+        store.finish(id);
+        let end = store.take_next(id, Duration::ZERO).expect("the end");
+        assert!(end.eos);
+        assert_eq!(end.packet_seq, 2);
+    }
+
+    #[test]
+    fn a_packet_of_a_failed_query_is_refused() {
+        let store = ResultStore::default();
+        let (query, id) = (
+            FragmentInstanceId::from_halves(10, 0),
+            FragmentInstanceId::from_halves(10, 1),
+        );
+        store.begin(id, query);
+        assert!(store.push(id, packet(&["a"], 0)));
+        store.fail_query(query, "scan exploded");
+        assert!(!store.push(id, packet(&["b"], 1)));
+        store.finish(id);
+        assert_eq!(
+            store.take_next(id, Duration::ZERO).unwrap_err(),
+            "scan exploded"
+        );
     }
 
     #[test]
@@ -415,7 +537,7 @@ mod tests {
             FragmentInstanceId::from_halves(8, 1),
             FragmentInstanceId::from_halves(8, 2),
         );
-        store.insert(drained, query, batch(&["a"]));
+        insert(&store, drained, query, batch(&["a"]));
         store.take_next(drained, Duration::ZERO).unwrap();
         store.reserve(failed, query);
         store.fail_query(query, "scan exploded");
@@ -430,7 +552,7 @@ mod tests {
 
         // The FE's cancel drops a delivered slot at once, never a failed one.
         store.set_window(crate::recent_queries::REMEMBER_FOR);
-        store.insert(drained, query, batch(&["a"]));
+        insert(&store, drained, query, batch(&["a"]));
         store.take_next(drained, Duration::ZERO).unwrap();
         store.reserve(failed, query);
         store.fail_query(query, "scan exploded");
@@ -445,7 +567,7 @@ mod tests {
         let store = ResultStore::default();
         let pending = FragmentInstanceId::from_halves(11, 1);
         let query = FragmentInstanceId::from_halves(11, 0);
-        store.insert(pending, query, batch(&["a"]));
+        insert(&store, pending, query, batch(&["a"]));
         store.fail_query(query, "scan exploded");
         assert_eq!(
             store.take_next(pending, Duration::ZERO).unwrap_err(),
@@ -481,9 +603,9 @@ mod tests {
         let poll = std::thread::spawn(move || waiting.take_next(id, Duration::from_secs(5)));
         // Let the poller block first, so the Condvar wait is what delivers the rows.
         std::thread::sleep(Duration::from_millis(50));
-        store.insert(id, query, batch(&["x"]));
+        insert(&store, id, query, batch(&["x"]));
         let outcome = poll.join().unwrap().expect("rows arrived");
-        assert_eq!(outcome.batch.unwrap().rows.len(), 1);
+        assert_eq!(outcome.attachment.unwrap(), b"x");
     }
 
     #[test]
@@ -491,12 +613,12 @@ mod tests {
         let store = ResultStore::default();
         let id = FragmentInstanceId::from_halves(7, 1);
         let query = FragmentInstanceId::from_halves(7, 0);
-        store.insert(id, query, batch(&["x"]));
+        insert(&store, id, query, batch(&["x"]));
         store.reserve(id, query);
         let outcome = store
             .take_next(id, Duration::ZERO)
             .expect("rows survive a repeated reserve");
-        assert_eq!(outcome.batch.unwrap().rows.len(), 1);
+        assert_eq!(outcome.attachment.unwrap(), b"x");
     }
 
     #[test]
@@ -526,8 +648,8 @@ mod tests {
         let (query, twin) = (id(100), id(200));
         let (waiting, pending, drained) = (id(201), id(202), id(203));
         store.reserve(waiting, twin);
-        store.insert(pending, twin, batch(&["a"]));
-        store.insert(drained, twin, batch(&["b"]));
+        insert(&store, pending, twin, batch(&["a"]));
+        insert(&store, drained, twin, batch(&["b"]));
         store.take_next(drained, Duration::ZERO).unwrap();
 
         store.fail_query(query, "merge exploded");
@@ -537,7 +659,7 @@ mod tests {
         assert_eq!(store.query_of(waiting), Some(twin));
         assert_eq!(store.query_of(id(101)), None);
         let rows = store.take_next(pending, Duration::ZERO).unwrap();
-        assert_eq!(rows.batch.unwrap().rows.len(), 1);
+        assert_eq!(rows.attachment.unwrap(), b"a");
         assert!(store.take_next(drained, Duration::ZERO).unwrap().eos);
         let err = store.take_next(waiting, Duration::ZERO).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
@@ -575,7 +697,7 @@ mod tests {
         );
         store.reserve(id, query);
         store.fail_query(query, "merge exploded");
-        store.insert(id, query, batch(&["late"]));
+        insert(&store, id, query, batch(&["late"]));
         let err = store.take_next(id, Duration::ZERO).unwrap_err();
         assert!(err.contains("merge exploded"), "{err}");
     }

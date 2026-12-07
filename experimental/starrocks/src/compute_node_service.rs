@@ -19,7 +19,7 @@ use crate::proto::starrocks::{
     PSlotDescriptor, StatusPb, p_internal_service_brpc::PInternalService,
 };
 use crate::recent_queries::{self, ENDED_NORMALLY, QueryEnds, RecentQueries};
-use crate::result_encoder::{self, ThriftBinary};
+use crate::result_encoder;
 use crate::result_store::{FragmentInstanceId, ResultStore};
 use starrocks_plan_translator::{ExchangeInput, PlanTranslator, TranslatedPlan};
 use starrocks_thrift::{
@@ -297,19 +297,11 @@ impl PInternalService for SiriusComputeNodeService {
             // The last row left, so every fragment of the query has sent all of its own.
             self.end_exchange_query(query, None);
         }
-        match outcome.batch {
-            Some(batch) => match batch.to_binary() {
-                Ok(bytes) => Ok(crate::prpc::Reply::with_attachment(
-                    Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos),
-                    bytes,
-                )),
-                Err(err) => Ok(Self::fetch_data_result(
-                    Self::internal_error(err),
-                    outcome.packet_seq,
-                    true,
-                )
-                .into()),
-            },
+        match outcome.attachment {
+            Some(bytes) => Ok(crate::prpc::Reply::with_attachment(
+                Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos),
+                bytes,
+            )),
             None => Ok(
                 Self::fetch_data_result(Self::ok_status(), outcome.packet_seq, outcome.eos).into(),
             ),
@@ -690,12 +682,38 @@ impl SiriusComputeNodeService {
             return Err("RESULT_SINK fragment is missing a fragment_instance_id".to_string());
         };
         let result = result.ok_or_else(|| "result fragment returned no rows".to_string())?;
-        let packets = result_encoder::MysqlResultEncoder::encode(
-            &result.batches,
-            result_encoder::MAX_PACKET_BYTES,
-        )?;
-        self.results.insert(id, query, packets);
+        self.results.begin(id, query);
+        let service = self.clone();
+        std::thread::Builder::new()
+            .name("result-encoder".to_string())
+            .spawn(move || service.encode_result(id, query, &result.batches))
+            .map_err(|err| format!("cannot start the result encoder: {err}"))?;
         Ok(())
+    }
+
+    /// Encodes the result of `query`'s fragment `id` into packets, off the fragment's run: the FE
+    /// takes the first packets while the later ones are encoded, instead of waiting for all of a
+    /// large result (TPC-H Q11 at SF100000: 16 s for 93 million rows). A failure fails the query.
+    fn encode_result(
+        &self,
+        id: FragmentInstanceId,
+        query: FragmentInstanceId,
+        batches: &[arrow_array::RecordBatch],
+    ) {
+        self.contain_panic(Some(query), || {
+            let encoded = result_encoder::MysqlResultEncoder::encode_each(
+                batches,
+                result_encoder::MAX_PACKET_BYTES,
+                |packet| self.results.push(id, packet),
+            );
+            match encoded {
+                Ok(()) => self.results.finish(id),
+                Err(err) => {
+                    warn!(error = %err, "encoding a fragment's result failed");
+                    self.fail_and_purge(query, &err);
+                }
+            }
+        });
     }
 
     /// Exchange mode: `query` is over on this CN, so it fails on every worker when `failure` says
