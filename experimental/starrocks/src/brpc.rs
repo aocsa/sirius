@@ -7,9 +7,11 @@ use std::{
 use crate::{
     ExchangeWorld,
     compute_node_service::SiriusComputeNodeService,
+    flight,
     fragment_executor::{FragmentExecutor, StubExecutor},
     proto::starrocks::p_internal_service_brpc::PInternalServiceRouter,
     prpc,
+    result_store::ResultStore,
 };
 use anyhow::{Context, Result};
 use tokio::{
@@ -24,6 +26,8 @@ use tracing::{info, instrument, warn};
 pub struct BrpcServer {
     /// Generic Tower service runner hidden behind the public default service.
     inner: BrpcServiceServer<PInternalServiceRouter<SiriusComputeNodeService>>,
+    /// The service's fragment results, which the Arrow Flight server reads too.
+    results: Arc<ResultStore>,
 }
 
 /// Generic BRPC service runner over StarRocks PRPC frames.
@@ -45,12 +49,27 @@ impl BrpcServer {
         executor: Arc<dyn FragmentExecutor>,
         exchange: Option<ExchangeWorld>,
     ) -> Self {
-        let service = PInternalServiceRouter::new(
-            SiriusComputeNodeService::with_executor(executor).on_exchange(exchange),
-        );
+        let node = SiriusComputeNodeService::with_executor(executor).on_exchange(exchange);
+        let results = node.results();
         Self {
-            inner: BrpcServiceServer::with_service(service),
+            inner: BrpcServiceServer::with_service(PInternalServiceRouter::new(node)),
+            results,
         }
+    }
+
+    /// Serves this CN's Arrow results at `listen` until `shutdown` resolves: the Arrow Flight
+    /// server a client reads a query's result from when the FE planned an Arrow Flight sink.
+    pub fn serve_arrow_flight(
+        &self,
+        listen: SocketAddr,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        flight::serve(
+            self.results.clone(),
+            crate::compute_node_service::RESULT_WAIT,
+            listen,
+            shutdown,
+        )
     }
 
     /// Binds a std listener that can be moved into the runtime that serves it.

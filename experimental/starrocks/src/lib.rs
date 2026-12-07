@@ -51,6 +51,7 @@ mod deadlines;
 mod engine;
 mod exchange_mode;
 mod file_schema;
+mod flight;
 mod fragment_executor;
 mod proto;
 mod prpc;

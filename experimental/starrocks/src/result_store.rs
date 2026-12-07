@@ -7,10 +7,12 @@
 use std::fmt;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Condvar, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use starrocks_thrift::types::TUniqueId;
 use uuid::Uuid;
 
@@ -65,6 +67,47 @@ pub(crate) struct ResultPacket {
     pub(crate) bytes: Vec<u8>,
 }
 
+/// A result the client reads from this CN's Arrow Flight server.
+#[derive(Debug)]
+pub(crate) struct ArrowResult {
+    pub(crate) schema: SchemaRef,
+    pub(crate) batches: Vec<RecordBatch>,
+}
+
+impl ArrowResult {
+    /// `batches` with their columns named `names`, as the FE's result sink states them. A result
+    /// without batches has no column types to take, so its columns are of the null type.
+    pub(crate) fn named(names: &[String], batches: Vec<RecordBatch>) -> Result<Self, String> {
+        let fields: Vec<Field> = match batches.first() {
+            Some(batch) => {
+                let fields = batch.schema_ref().fields();
+                if fields.len() != names.len() {
+                    return Err(format!(
+                        "the result has {} columns and its sink names {}",
+                        fields.len(),
+                        names.len()
+                    ));
+                }
+                let named = |(field, name): (&Arc<Field>, &String)| {
+                    Field::new(name, field.data_type().clone(), true)
+                };
+                fields.iter().zip(names).map(named).collect()
+            }
+            None => names
+                .iter()
+                .map(|name| Field::new(name, DataType::Null, true))
+                .collect(),
+        };
+        let schema = Arc::new(Schema::new(fields));
+        let batches = batches
+            .into_iter()
+            .map(|batch| RecordBatch::try_new(schema.clone(), batch.columns().to_vec()))
+            .collect::<Result<_, _>>()
+            .map_err(|err| format!("the result's batches differ in their columns: {err}"))?;
+        Ok(Self { schema, batches })
+    }
+}
+
 /// One result fragment's slot.
 #[derive(Debug)]
 struct Slot {
@@ -86,6 +129,9 @@ enum FragmentState {
         open: bool,
         delivered: i64,
     },
+    /// Rows produced for the Arrow Flight server: there until a client's stream takes them,
+    /// then gone while that stream lasts. `fetch_data` waits for the stream's end.
+    Arrow(Option<ArrowResult>),
     /// Rows delivered, at the given time; the next poll reports end-of-stream with the given
     /// packet sequence.
     Drained(Instant, i64),
@@ -98,7 +144,7 @@ impl FragmentState {
     fn ended_at(&self) -> Option<Instant> {
         match self {
             Self::Drained(at, _) | Self::Failed(_, at) => Some(*at),
-            Self::Waiting | Self::Pending { .. } => None,
+            Self::Waiting | Self::Pending { .. } | Self::Arrow(_) => None,
         }
     }
 }
@@ -250,6 +296,81 @@ impl ResultStore {
         self.ready.notify_all();
     }
 
+    /// Puts the Arrow result of `query`'s executed fragment `id` in its slot, for the Flight
+    /// server. A failure is sticky, as for `begin`.
+    pub(crate) fn insert_arrow(
+        &self,
+        id: FragmentInstanceId,
+        query: FragmentInstanceId,
+        result: ArrowResult,
+    ) {
+        let mut results = self.lock();
+        let failed = |slot: &Slot| matches!(slot.state, FragmentState::Failed(..));
+        if !results.by_id.get(&id).is_some_and(failed) {
+            results.set(id, query, FragmentState::Arrow(Some(result)));
+        }
+        drop(results);
+        self.ready.notify_all();
+    }
+
+    /// Takes the Arrow result of `query`'s fragment `id` for one client stream, waiting up to
+    /// `timeout` for a fragment that still runs. The caller ends the slot with `finish_arrow`.
+    /// An error for a result that is not there for this query, was taken before, or failed.
+    pub(crate) fn take_arrow(
+        &self,
+        id: FragmentInstanceId,
+        query: FragmentInstanceId,
+        timeout: Duration,
+    ) -> Result<ArrowResult, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock();
+        loop {
+            let slot = guard.by_id.get_mut(&id).filter(|slot| slot.query == query);
+            let Some(slot) = slot else {
+                return Err(format!("no result for fragment instance {id}"));
+            };
+            match &mut slot.state {
+                FragmentState::Waiting => {}
+                FragmentState::Arrow(result) => {
+                    return result
+                        .take()
+                        .ok_or_else(|| format!("the result of fragment instance {id} was taken"));
+                }
+                FragmentState::Failed(error, _) => return Err(error.clone()),
+                FragmentState::Pending { .. } | FragmentState::Drained(..) => {
+                    return Err(format!(
+                        "fragment instance {id} has no Arrow result to take"
+                    ));
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for fragment instance {id} to produce \
+                     rows"
+                ));
+            }
+            guard = self
+                .ready
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The client's stream of fragment `id`'s Arrow result is over, read to its end or not.
+    pub(crate) fn finish_arrow(&self, id: FragmentInstanceId) {
+        let mut results = self.lock();
+        if let Some(slot) = results.by_id.get(&id)
+            && matches!(slot.state, FragmentState::Arrow(_))
+        {
+            let query = slot.query;
+            results.set(id, query, FragmentState::Drained(Instant::now(), 0));
+        }
+        drop(results);
+        self.ready.notify_all();
+    }
+
     /// The query of the fragment whose slot `id` names, if it has one.
     pub(crate) fn query_of(&self, id: FragmentInstanceId) -> Option<FragmentInstanceId> {
         self.lock().by_id.get(&id).map(|slot| slot.query)
@@ -296,7 +417,9 @@ impl ResultStore {
                 slot.query == query
                     && matches!(
                         slot.state,
-                        FragmentState::Waiting | FragmentState::Pending { .. }
+                        FragmentState::Waiting
+                            | FragmentState::Pending { .. }
+                            | FragmentState::Arrow(_)
                     )
             })
             .map(|(id, _)| *id)
@@ -310,8 +433,9 @@ impl ResultStore {
     }
 
     /// Advances the `fetch_data` state machine for one fragment: deliver rows once, then EOS.
-    /// A fragment still waiting on its exchange inputs, or on its next packet, blocks the caller
-    /// for up to `timeout`; replying not-ready instead would desync the FE packet counter. An id
+    /// A fragment still waiting on its exchange inputs, on its next packet, or on the client of
+    /// its Arrow result blocks the caller for up to `timeout`; replying not-ready instead would
+    /// desync the FE packet counter, and an early end would have the FE end the query. An id
     /// this CN never buffered is an error (StarRocks treats a missing result buffer as a failure,
     /// not an empty result), as are a failed query and a timed-out wait. A drained fragment stays
     /// in the map, for the window, so a repeat poll still reports EOS rather than reading as
@@ -334,7 +458,7 @@ impl ResultStore {
             };
             let query = slot.query;
             match &mut slot.state {
-                FragmentState::Waiting => {}
+                FragmentState::Waiting | FragmentState::Arrow(_) => {}
                 FragmentState::Pending {
                     packets,
                     open,
@@ -526,6 +650,69 @@ mod tests {
             store.take_next(id, Duration::ZERO).unwrap_err(),
             "scan exploded"
         );
+    }
+
+    #[test]
+    fn an_arrow_result_holds_the_poll_until_its_stream_ends() {
+        let store = ResultStore::default();
+        let (query, other, id) = (
+            FragmentInstanceId::from_halves(13, 0),
+            FragmentInstanceId::from_halves(14, 0),
+            FragmentInstanceId::from_halves(13, 1),
+        );
+        store.reserve(id, query);
+        store.insert_arrow(id, query, ArrowResult::named(&[], Vec::new()).unwrap());
+
+        // The FE's poll waits while no client has read the result.
+        let waiting = store.take_next(id, Duration::ZERO).unwrap_err();
+        assert!(waiting.contains("timed out"), "{waiting}");
+        // Another query's ticket does not open it, and one stream takes it.
+        assert!(store.take_arrow(id, other, Duration::ZERO).is_err());
+        let result = store.take_arrow(id, query, Duration::ZERO).unwrap();
+        assert!(result.batches.is_empty());
+        let again = store.take_arrow(id, query, Duration::ZERO).unwrap_err();
+        assert!(again.contains("was taken"), "{again}");
+        assert!(store.take_next(id, Duration::ZERO).is_err());
+
+        store.finish_arrow(id);
+        let end = store.take_next(id, Duration::ZERO).expect("the end");
+        assert!(end.eos);
+        assert_eq!(end.packet_seq, 0);
+    }
+
+    #[test]
+    fn a_failed_query_drops_its_arrow_result() {
+        let store = ResultStore::default();
+        let (query, id) = (
+            FragmentInstanceId::from_halves(15, 0),
+            FragmentInstanceId::from_halves(15, 1),
+        );
+        store.insert_arrow(id, query, ArrowResult::named(&[], Vec::new()).unwrap());
+        store.fail_query(query, "scan exploded");
+        assert_eq!(
+            store.take_arrow(id, query, Duration::ZERO).unwrap_err(),
+            "scan exploded"
+        );
+    }
+
+    #[test]
+    fn an_arrow_result_takes_its_sinks_column_names() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "col_3",
+            DataType::Int64,
+            false,
+        )]));
+        let column: arrow_array::ArrayRef = Arc::new(arrow_array::Int64Array::from(vec![1, 2]));
+        let batch = RecordBatch::try_new(schema, vec![column]).unwrap();
+
+        let result = ArrowResult::named(&["total".to_string()], vec![batch.clone()]).unwrap();
+        assert_eq!(result.schema.field(0).name(), "total");
+        assert_eq!(result.batches[0].schema(), result.schema);
+        assert_eq!(result.batches[0].num_rows(), 2);
+
+        let names = ["a".to_string(), "b".to_string()];
+        let err = ArrowResult::named(&names, vec![batch]).unwrap_err();
+        assert!(err.contains("1 columns"), "{err}");
     }
 
     #[test]

@@ -21,6 +21,9 @@ CN_COUNT=4
 HEARTBEAT_PORT=9050 THRIFT_PORT=9060 HTTP_PORT=8040 BRPC_PORT=8060 STARLET_PORT=9070
 # In exchange mode, CN i's engine exchange listens on this plus 100 * i.
 EXCHANGE_PORT=27000
+# Set to a port to serve results over Arrow Flight as well: the FE's Arrow Flight SQL server
+# listens on it, and CN i's Arrow Flight server on it plus 1 + i.
+ARROW_FLIGHT_PORT=${ARROW_FLIGHT_PORT:-}
 
 [[ -f $TOOL_ENV ]] && source "$TOOL_ENV"
 export JAVA_HOME
@@ -97,6 +100,14 @@ start_fe() {
     for dir in lib webroot spark-dpp hive-udf; do ln -s "$SR_RELEASE/fe/$dir" "$FE_HOME/$dir"; done
     cp "$SR_RELEASE"/fe/conf/{core-site.xml,hadoop_env.sh,udf_security.policy,cluster_snapshot.yaml} "$FE_HOME/conf/"
     cp "$CN_DIR/conf/fe.conf" "$FE_HOME/conf/fe.conf"
+    if [[ -n $ARROW_FLIGHT_PORT ]]; then
+        # Arrow's Java memory code needs java.nio opened on Java 17 and later; without it the
+        # FE's Arrow Flight SQL server fails every statement.
+        cat >>"$FE_HOME/conf/fe.conf" <<EOF
+arrow_flight_port = $ARROW_FLIGHT_PORT
+JAVA_OPTS="\$JAVA_OPTS --add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED"
+EOF
+    fi
 
     # Not --daemon: start_fe.sh then execs java, so $! is the FE itself.
     "$FE_HOME/bin/start_fe.sh" &
@@ -110,7 +121,8 @@ cn_ports() {
     echo --bind-host 127.0.0.1 --fe-query-port "$FE_QUERY_PORT" \
         --heartbeat-port $((HEARTBEAT_PORT + 100 * i)) --thrift-port $((THRIFT_PORT + 100 * i)) \
         --http-port $((HTTP_PORT + 100 * i)) --brpc-port $((BRPC_PORT + 100 * i)) \
-        --starlet-port $((STARLET_PORT + 100 * i))
+        --starlet-port $((STARLET_PORT + 100 * i)) \
+        ${ARROW_FLIGHT_PORT:+--arrow-flight-port $((ARROW_FLIGHT_PORT + 1 + i))}
 }
 
 # Builds the CN against libsirius, which must be built already.

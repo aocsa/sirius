@@ -20,7 +20,7 @@ use crate::proto::starrocks::{
 };
 use crate::recent_queries::{self, ENDED_NORMALLY, QueryEnds, RecentQueries};
 use crate::result_encoder;
-use crate::result_store::{FragmentInstanceId, ResultStore};
+use crate::result_store::{ArrowResult, FragmentInstanceId, ResultStore};
 use starrocks_plan_translator::{ExchangeInput, PlanTranslator, TranslatedPlan};
 use starrocks_thrift::{
     data_sinks::{TDataSinkType, TDataStreamSink, TPlanFragmentDestination, TResultSinkType},
@@ -49,7 +49,7 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(5);
 /// Bounds a `fetch_data` wait on a result fragment whose exchange senders never finish, when the
 /// query has no timeout. Short under test, so a readiness regression fails a test instead of
 /// hanging it for ten minutes.
-const RESULT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
+pub(crate) const RESULT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
 
 /// Sirius compute-node implementation of StarRocks PInternalService.
 ///
@@ -134,7 +134,21 @@ impl Cancel {
     }
 }
 
+/// How a RESULT_SINK fragment's rows reach the client.
+enum ResultDelivery {
+    /// As MySQL text rows, which the FE takes with `fetch_data`.
+    Mysql,
+    /// As Arrow record batches under these column names, which the client reads from this CN's
+    /// Arrow Flight server.
+    ArrowFlight(Vec<String>),
+}
+
 impl SiriusComputeNodeService {
+    /// The fragment results, shared with the Arrow Flight server.
+    pub(crate) fn results(&self) -> Arc<ResultStore> {
+        self.results.clone()
+    }
+
     /// Test-only constructor with the placeholder [`StubExecutor`]. Production injects a real
     /// executor via [`with_executor`](Self::with_executor).
     #[cfg(test)]
@@ -469,7 +483,7 @@ impl SiriusComputeNodeService {
         }
         let translated = self.translate_fragment_logged(&params, &[], dump_seq)?;
         // Other sinks (e.g. a DATA_STREAM_SINK feeding another fragment) are translate-only.
-        if !Self::is_mysql_result_sink(&params)? {
+        if Self::result_delivery(&params)?.is_none() {
             return Ok(());
         }
         self.execute_on_exchange(&params, &translated, None)
@@ -495,7 +509,7 @@ impl SiriusComputeNodeService {
         let receives = Self::receiver_exchanges(&params)?;
         let streams = Self::stream_inputs(&receives);
         let translated = self.translate_fragment_logged(&params, &streams, dump_seq)?;
-        let returns_rows = Self::is_mysql_result_sink(&params)?;
+        let returns_rows = Self::result_delivery(&params)?.is_some();
         let output = if returns_rows {
             None
         } else {
@@ -674,14 +688,19 @@ impl SiriusComputeNodeService {
             query: Self::query_id(params),
             exchange: edges,
         })?;
-        if !Self::is_mysql_result_sink(params)? {
+        let Some(delivery) = Self::result_delivery(params)? else {
             return Ok(());
-        }
+        };
         let (Some(id), Some(query)) = (Self::fragment_instance_id(params), Self::query_id(params))
         else {
             return Err("RESULT_SINK fragment is missing a fragment_instance_id".to_string());
         };
         let result = result.ok_or_else(|| "result fragment returned no rows".to_string())?;
+        if let ResultDelivery::ArrowFlight(names) = delivery {
+            let result = ArrowResult::named(&names, result.batches)?;
+            self.results.insert_arrow(id, query, result);
+            return Ok(());
+        }
         self.results.begin(id, query);
         let service = self.clone();
         std::thread::Builder::new()
@@ -1112,26 +1131,34 @@ impl SiriusComputeNodeService {
     /// is not supported yet (binary rows, HTTP/FILE/Arrow Flight, etc.).
     /// The encoder only emits MySQL text rows, so other result-sink formats must be rejected
     /// rather than returned in the wrong wire format.
-    fn is_mysql_result_sink(params: &TExecPlanFragmentParams) -> std::result::Result<bool, String> {
+    /// How the fragment's rows reach the client; `None` for a fragment without a RESULT_SINK.
+    fn result_delivery(
+        params: &TExecPlanFragmentParams,
+    ) -> std::result::Result<Option<ResultDelivery>, String> {
         let Some(sink) = params
             .fragment
             .as_ref()
             .and_then(|fragment| fragment.output_sink.as_ref())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if sink.type_ != TDataSinkType::RESULT_SINK {
-            return Ok(false);
+            return Ok(None);
         }
         // A RESULT_SINK with no nested detail defaults to MySQL text rows.
         let Some(result_sink) = sink.result_sink.as_ref() else {
-            return Ok(true);
+            return Ok(Some(ResultDelivery::Mysql));
         };
         if matches!(result_sink.is_binary_row, Some(true)) {
             return Err("binary-row result sinks are not supported yet".to_string());
         }
         match result_sink.type_ {
-            None | Some(TResultSinkType::MYSQL_PROTOCAL) => Ok(true),
+            None | Some(TResultSinkType::MYSQL_PROTOCAL) => Ok(Some(ResultDelivery::Mysql)),
+            Some(TResultSinkType::ARROW_FLIGHT_PROTOCAL) => result_sink
+                .output_column_names
+                .clone()
+                .map(|names| Some(ResultDelivery::ArrowFlight(names)))
+                .ok_or_else(|| "the Arrow Flight result sink names no columns".to_string()),
             Some(other) => Err(format!("result sink type {other:?} is not supported yet")),
         }
     }
@@ -1404,6 +1431,47 @@ mod tests {
         let err = call_router(request).unwrap_err();
 
         assert!(err.to_string().contains("service name"));
+    }
+
+    #[test]
+    fn an_arrow_flight_result_sink_keeps_the_rows_for_the_flight_server() {
+        let service = SiriusComputeNodeService::new();
+        let mut params = supported_fragment();
+        let mut sink = result_sink_typed(TResultSinkType::ARROW_FLIGHT_PROTOCAL);
+        sink.result_sink.as_mut().unwrap().output_column_names =
+            Some(vec!["first".to_string(), "second".to_string()]);
+        params.fragment.as_mut().unwrap().output_sink = Some(sink);
+        params.params = Some(exec_params(TUniqueId::new(0, 1), TUniqueId::new(0, 7)));
+
+        let exec = route(
+            &service,
+            methods::EXEC_PLAN_FRAGMENT,
+            PExecPlanFragmentRequest {
+                attachment_protocol: Some("binary".to_string()),
+            }
+            .encode_to_vec(),
+            serialize_binary(&params),
+        );
+        let exec = PExecPlanFragmentResult::decode(exec.body.as_slice()).unwrap();
+        assert_eq!(exec.status.status_code, TStatusCode::OK.0);
+
+        // The stub's two columns are there as Arrow, under the sink's names, and not as text.
+        let (query, id) = (
+            FragmentInstanceId::from_halves(0, 1),
+            FragmentInstanceId::from_halves(0, 7),
+        );
+        let result = service
+            .results()
+            .take_arrow(id, query, Duration::ZERO)
+            .expect("an Arrow result");
+        let names: Vec<&str> = result
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        assert_eq!(names, ["first", "second"]);
+        assert_eq!(result.batches[0].num_rows(), 1);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::ToSocketAddrs, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
 use backon::{ExponentialBuilder, Retryable};
@@ -291,6 +291,9 @@ struct BrpcRuntime {
     shutdown: CancellationToken,
     /// Blocking task that owns the current-thread runtime and BRPC listener.
     join: tokio::task::JoinHandle<Result<()>>,
+    /// The Arrow Flight server's task, when the CN has an `arrow_flight_port`. It stops on the
+    /// same token.
+    flight: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl BrpcRuntime {
@@ -304,14 +307,27 @@ impl BrpcRuntime {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
+        let server = BrpcServer::with_executor(executor, exchange);
+        let flight = match compute_node.arrow_flight_port {
+            Some(port) => {
+                let host = compute_node.bind_host.as_str();
+                let listen = (host, port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut addrs| addrs.next())
+                    .ok_or_else(|| anyhow!("no address for the Arrow Flight server at {host}"))?;
+                let stopped = shutdown.clone().cancelled_owned();
+                Some(tokio::spawn(server.serve_arrow_flight(listen, stopped)))
+            }
+            None => None,
+        };
         let join = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()
                 .map_err(|err| anyhow!("failed to create BRPC service runtime: {err}"))?;
             let served = runtime.block_on(
-                BrpcServer::with_executor(executor, exchange)
-                    .serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
+                server.serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
             );
             // Dropping the runtime would join every spawn_blocking task, and a fetch_data poll
             // waits up to RESULT_WAIT (600 s) on a result that may never come.
@@ -319,7 +335,11 @@ impl BrpcRuntime {
             served
         });
 
-        Ok(Self { shutdown, join })
+        Ok(Self {
+            shutdown,
+            join,
+            flight,
+        })
     }
 }
 
@@ -359,6 +379,14 @@ impl RunningComputeNode {
                 .unwrap_or_else(|err| Err(anyhow!("BRPC service task failed: {err}")));
             ("BRPC", result)
         });
+        if let Some(flight) = self.brpc_runtime.flight {
+            servers.spawn(async move {
+                let result = flight
+                    .await
+                    .unwrap_or_else(|err| Err(anyhow!("Arrow Flight server task failed: {err}")));
+                ("Arrow Flight", result)
+            });
+        }
 
         let mut registration_task = self.registration_task;
         let mut report_task = self.report_task;
