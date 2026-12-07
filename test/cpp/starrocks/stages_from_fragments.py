@@ -21,14 +21,15 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
 So is the condition of a nested-loop join (join_conjuncts).
 
-A join is an inner join, a left semi join, a left outer join, a right semi join or a null-aware
-left anti join ("type"); its first child probes and its second builds, as StarRocks runs it. A
-left semi join's output is its probe's columns and a right semi join's its build's.
+A join is an inner join, a left semi join, a left outer join, a right semi join, a right anti
+join or a null-aware left anti join ("type"); its first child probes and its second builds, as
+StarRocks runs it. A left semi join's output is its probe's columns, and a right semi join's
+and a right anti join's its build's.
 A null-aware left anti join is a NOT IN: its output is its probe's columns, it has one key, and
 it is a broadcast join.
 A left outer join's output is an inner join's with the build's columns nullable. Neither it, a
-right semi join nor a null-aware left anti join builds a runtime filter, so one that the plan
-gives it is left out with a note.
+right semi join, a right anti join nor a null-aware left anti join builds a runtime filter, so
+one that the plan gives it is left out with a note.
 An inner join's output is its probe's columns, then its build's, and the names are unique: a
 build column that has the name of a probe column (the query reads a table twice) is named with
 its slot id, "n_name_52", by the project or the exchange source that brings it to the join, and
@@ -53,6 +54,7 @@ the expression that computes it, so the columns, keys and exchanges that carry a
 A NULL literal has the type the frontend gives it.
 A COMPOUND_NOT is a "not" of its operand: a NOT LIKE is a "not" of a "like".
 A cast of an int32 or an int64 that is not a literal to DOUBLE is a "cast" to float64.
+A substring of a string from a literal start, at least 1, for a literal length is a "substring".
 A count of an expression ("count") counts its values that are not NULL. A count that merges is
 a "count_star" over its states, whichever count they are of.
 
@@ -523,6 +525,36 @@ def translate_expr(tree, cols, where):
             die(f"{where}: the year of a {t} is not supported")
         return checked({"e": "year", "input": expr}, "int64", nullable)
 
+    if function == "substring":
+        only(node, where, base | {"fn_"}, IGNORED_EXPR)
+        need(3)
+        (value, vt, vn), (start, st, _), (length, lt, _) = children()
+        if (
+            vt != "string"
+            or (st, lt) != ("int64", "int64")
+            or start["e"] != "lit"
+            or length["e"] != "lit"
+        ):
+            die(
+                f"{where}: substring of a {vt} whose start and length are not integer "
+                "literals"
+            )
+        if start["value"] < 1 or length["value"] < 0:
+            die(
+                f"{where}: substring from {start['value']} for {length['value']} is not "
+                "supported"
+            )
+        return checked(
+            {
+                "e": "substring",
+                "input": value,
+                "start": start["value"],
+                "length": length["value"],
+            },
+            "string",
+            vn,
+        )
+
     if kind == "FUNCTION_CALL":
         die(f"{where}: function {function} is not supported")
     die(f"{where}: this expression kind is not supported")
@@ -600,6 +632,7 @@ JOIN_TYPE = {
     "LEFT_SEMI_JOIN": "left_semi",
     "LEFT_OUTER_JOIN": "left_outer",
     "RIGHT_SEMI_JOIN": "right_semi",
+    "RIGHT_ANTI_JOIN": "right_anti",
     "NULL_AWARE_LEFT_ANTI_JOIN": "null_aware_left_anti",
 }
 # How StarRocks partitions a filter among its drivers and merges it across its nodes. A filter
@@ -1329,7 +1362,7 @@ class Translator:
         )
         if filters:
             out["runtime_filters"] = filters
-        cols = [] if kind == "right_semi" else copy.deepcopy(probe_cols)
+        cols = [] if kind in ("right_semi", "right_anti") else copy.deepcopy(probe_cols)
         if kind not in ("left_semi", "null_aware_left_anti"):
             taken = {c["name"] for c in cols}
             for i, c in enumerate(copy.deepcopy(build_cols)):
@@ -1395,6 +1428,7 @@ class Translator:
                 in (
                     "left_outer",
                     "right_semi",
+                    "right_anti",
                     "null_aware_left_anti",
                     "nested-loop",
                 )
@@ -1935,6 +1969,11 @@ def show_expr(expr, names):
         return f"year({show_expr(expr['input'], names)})"
     if kind == "cast":
         return f"cast({show_expr(expr['input'], names)} as {expr['type']})"
+    if kind == "substring":
+        return (
+            f"substring({show_expr(expr['input'], names)}, {expr['start']}, "
+            f"{expr['length']})"
+        )
     op = SYMBOL[expr["op"]] if kind in ("cmp", "arith") else kind
     return f"({show_expr(expr['l'], names)} {op} {show_expr(expr['r'], names)})"
 
@@ -1972,7 +2011,7 @@ def show_node(node):
         return (
             f"join.{node['type']}[{on}{'; builds ' + built if built else ''}]"
             f"(probe: {probe}, build: {build})",
-            ([] if node["type"] == "right_semi" else probe_names)
+            ([] if node["type"] in ("right_semi", "right_anti") else probe_names)
             + (
                 []
                 if node["type"] in ("left_semi", "null_aware_left_anti")

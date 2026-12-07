@@ -153,6 +153,18 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
   if (auto converted = std::get_if<ir::cast>(&expression.value)) {
     return std::make_unique<ast::node>(ast::cast{to_ast(*converted->input), std::move(type)});
   }
+  if (auto sliced = std::get_if<ir::substring>(&expression.value)) {
+    // The evaluator reads the two bounds as BIGINT constants, the start 1-based as the plan's.
+    auto const bigint = sirius::logical_type::make(sirius::type_id::BIGINT);
+    std::vector<std::unique_ptr<ast::node>> arguments;
+    arguments.push_back(to_ast(*sliced->input));
+    arguments.push_back(
+      std::make_unique<ast::node>(ast::constant{sirius::value{int64_t{sliced->start}}, bigint}));
+    arguments.push_back(
+      std::make_unique<ast::node>(ast::constant{sirius::value{int64_t{sliced->length}}, bigint}));
+    return std::make_unique<ast::node>(
+      ast::function_call{sirius::function_id::substring, std::move(arguments), std::move(type)});
+  }
   // A NULL literal has no value to take: the constant stays the NULL it starts as.
   sirius::value literal;
   if (auto value = std::get_if<int64_t>(&expression.value)) {
@@ -717,10 +729,10 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
   }
   if (auto join = std::get_if<ir::hash_join>(&node.value)) {
     // The join takes its output types from a logical operator and nothing else from it. A
-    // left semi join's are the probe's columns and a right semi join's the build's, which is
-    // the node's schema. A null-aware left anti join is the engine's MARK join, whose are the
-    // probe's columns and then the mark: true for a probe row with a match, false for one
-    // without, and NULL for one without where its key or any build key is NULL.
+    // left semi join's are the probe's columns and a right semi and a right anti join's the
+    // build's, which is the node's schema. A null-aware left anti join is the engine's MARK
+    // join, whose are the probe's columns and then the mark: true for a probe row with a match,
+    // false for one without, and NULL for one without where its key or any build key is NULL.
     const bool not_in = join->type == SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI;
     auto joined_types = logical_types(*node.schema);
     if (not_in) { joined_types.push_back(sirius::logical_type::make(sirius::type_id::BOOLEAN)); }
@@ -747,12 +759,11 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     auto filter_plan = publish_plan(*join, probe_filters, scans, build);
     build.filters.merge(build_filters);
     build.filters.merge(probe_filters);
-    // 5 is not a join type yet.
     constexpr std::array types{duckdb::JoinType::INNER,
                                duckdb::JoinType::SEMI,
                                duckdb::JoinType::LEFT,
                                duckdb::JoinType::RIGHT_SEMI,
-                               duckdb::JoinType::INVALID,
+                               duckdb::JoinType::RIGHT_ANTI,
                                duckdb::JoinType::MARK};
     // children[0] probes and children[1] builds: the sides stay as the plan states them.
     auto joined = planner::make_hash_join(
@@ -765,9 +776,12 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
       {.dynamic_filter_plan       = std::move(filter_plan),
        .dynamic_filter_stats_sink = &build.sirius.get_dynamic_filter_stats()});
     auto* publisher = joined.get();
-    // A right semi join keeps its build rows and streams its probe rows through them, whatever
-    // the sizes of the two: the planner's wrapping reads this, so it is set first.
-    if (join->type == SIRIUS_JOIN_RIGHT_SEMI) { joined->set_kept_build_streaming(true); }
+    // A right semi and a right anti join keep their build rows and stream their probe rows
+    // through them, whatever the sizes of the two: the planner's wrapping reads this, so it is
+    // set first.
+    if (join->type == SIRIUS_JOIN_RIGHT_SEMI || join->type == SIRIUS_JOIN_RIGHT_ANTI) {
+      joined->set_kept_build_streaming(true);
+    }
     auto partitioned = planner::make_partitioned_join(std::move(joined), params, &build.sirius);
     for (auto* scan : scans) {
       scan->wait_for(*publisher);

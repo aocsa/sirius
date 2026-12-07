@@ -109,7 +109,11 @@ has a match in the probe side, one time, with the build's columns only; the node
 With `JoinType::null_aware_left_anti` it is SQL's NOT IN: each probe row that has no match, with
 the probe's columns only, but no row at all if a build key is NULL, and no probe row whose key
 is NULL unless the build side has no row. It has one key, and each worker of its stage reads
-the whole build side, as a broadcast gives it.
+the whole build side, as a broadcast gives it. With `JoinType::right_anti` it is a right anti
+join: each build row that has no match in the probe side, with the build's columns only; the
+node still probes. `Expression::substring()` gives the characters of a String expression from a
+start, where the first character is 1, for a length: the first two of a phone number are its
+country code.
 
 `PlanNode::nested_loop_join()` is an inner nested-loop join: each row of a node, the probe
 side, with each row of the build side, with the probe's columns, then the build's. It states no
@@ -120,7 +124,7 @@ gives it, and the join builds no runtime filter.
 
 An inner or a left semi join can build runtime filters for the scans of its probe side in the
 same instance plan; a left outer join, which keeps the probe rows without a match, builds none,
-and neither does a right semi or a null-aware left anti join. A
+and neither does a right semi, a right anti or a null-aware left anti join. A
 `RuntimeFilter` is an id the host chooses and a column: on `hash_join()` a position in the key
 lists, on `PlanNode::scan_parquet_splits()` a column of the scan. The scan keeps only the rows
 whose column can match a build key of the join that builds the filter of that id, and produces

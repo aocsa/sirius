@@ -58,12 +58,13 @@ struct lowered_instance {
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it.
 /// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
 ///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join, a
-///   left outer join a LEFT join, and a right semi join a RIGHT_SEMI join that keeps its build
-///   rows and streams its probe rows. A null-aware left anti join is a MARK join under a FILTER
-///   that keeps the rows whose mark is false and a PROJECTION that drops the mark, as DuckDB
-///   states a NOT IN. A runtime filter it builds is a dynamic filter of that build key, which
-///   it publishes to the scans of its probe input that apply the filter of the same id when its
-///   build input arrives whole. A filter id names one filter of one instance plan.
+///   left outer join a LEFT join, and a right semi and a right anti join a RIGHT_SEMI and a
+///   RIGHT_ANTI join that keep their build rows and stream their probe rows. A null-aware left
+///   anti join is a MARK join under a FILTER that keeps the rows whose mark is false and a
+///   PROJECTION that drops the mark, as DuckDB states a NOT IN. A runtime filter it builds is a
+///   dynamic filter of that build key, which it publishes to the scans of its probe input that
+///   apply the filter of the same id when its build input arrives whole. A filter id names one
+///   filter of one instance plan.
 /// - A nested-loop join becomes the planner's cross product: a NESTED_LOOP_JOIN without
 ///   conditions whose first input probes and whose second builds, with the planner's PARTITION
 ///   and CONCAT under each side. A condition on its pairs is a filter above it.

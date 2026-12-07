@@ -779,6 +779,66 @@ TEST_CASE("A C++ null-aware left anti join states the NOT IN of TPC-H query 16",
   CHECK(filtering.error().message == "A null-aware left anti join builds no runtime filter");
 }
 
+TEST_CASE("A C++ right anti join and a substring state the customers of TPC-H query 22",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[]    = {{"o_custkey", DataType::int64, true}};
+  Field customer_fields[] = {{"c_custkey", DataType::int64, false},
+                             {"c_phone", DataType::string, true},
+                             {"c_acctbal", DataType::float64, true}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_fields).value()).value();
+  auto customer =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_fields).value())
+      .value();
+  // The first two characters of the phone number.
+  auto country_code = customer.column(1).value().substring(1, 2).value();
+  CHECK(country_code.type() == DataType::string);
+  CHECK(country_code.nullable());
+  auto in_country =
+    customer
+      .filter(
+        country_code.compare(Comparison::equal, Expression::literal_string("13").value()).value())
+      .value();
+
+  // The customers that have no order: the build's columns only.
+  std::size_t key[] = {0};
+  auto joined       = orders.hash_join(in_country, key, key, JoinType::right_anti).value();
+  REQUIRE(joined.schema().size() == 3);
+  CHECK(joined.schema().field(0).value().name == "c_custkey");
+  CHECK_FALSE(joined.schema().field(0).value().nullable);
+  CHECK(joined.schema().field(2).value().name == "c_acctbal");
+  CHECK(Plan::from_root(joined).value().describe().value() ==
+        "e2 = $1\n"
+        "e1 = substring(e2, 1, 2)\n"
+        "e3 = \"13\"\n"
+        "e0 = e1 = e3\n"
+        "HashJoin right_anti [o_custkey] = build [c_custkey]\n"
+        "├─ Scan orders [o_custkey]  shards=explicit_splits\n"
+        "└─ Filter(e0)\n"
+        "   └─ Scan customer [c_custkey, c_phone, c_acctbal]  shards=explicit_splits\n");
+
+  // Only a String has a substring, from its first character on; a right anti join builds no
+  // runtime filter.
+  auto refused = customer.column(0).value().substring(1, 2);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK(refused.error().message == "Substring input is not String");
+  auto before = customer.column(1).value().substring(0, 2);
+  REQUIRE_FALSE(before.has_value());
+  CHECK(before.error().message == "Substring start is less than 1");
+  auto shorter = customer.column(1).value().substring(1, -1);
+  REQUIRE_FALSE(shorter.has_value());
+  CHECK(shorter.error().message == "Substring length is less than 0");
+  RuntimeFilter built[] = {{5, 0}};
+  auto filtering        = orders.hash_join(in_country, key, key, JoinType::right_anti, built);
+  REQUIRE_FALSE(filtering.has_value());
+  CHECK(filtering.error().code == ErrorCode::invalid_argument);
+  CHECK(filtering.error().message == "A right anti join builds no runtime filter");
+}
+
 TEST_CASE("A C++ nested-loop join and a filter over it state the HAVING of TPC-H query 11",
           "[cpp_plan][plan]")
 {

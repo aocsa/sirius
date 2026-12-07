@@ -80,6 +80,11 @@ struct negation {
 struct cast {
   owner<sirius_expression> input;
 };
+struct substring {
+  owner<sirius_expression> input;
+  int32_t start;
+  int32_t length;
+};
 struct local_file {
   std::string path;
 };
@@ -211,7 +216,8 @@ struct sirius_expression {
                                   sirius::c_api::plan::null_literal,
                                   sirius::c_api::plan::is_null,
                                   sirius::c_api::plan::negation,
-                                  sirius::c_api::plan::cast>;
+                                  sirius::c_api::plan::cast,
+                                  sirius::c_api::plan::substring>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;

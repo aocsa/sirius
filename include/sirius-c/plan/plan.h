@@ -392,6 +392,21 @@ SIRIUS_EXPORT sirius_status sirius_expression_cast(const sirius_expression* inpu
 SIRIUS_EXPORT sirius_status sirius_expression_year(const sirius_expression* input,
                                                    sirius_expression** out_expression,
                                                    sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** length characters of a String expression from character start, where the first character is
+ * 1: fewer where the string ends before, and an empty string where it ends before start. start
+ * is at least 1 and length at least 0; any other is refused, as is an input that is not a
+ * String. The result is String, with the nullability and the scope of input. input and
+ * out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *country_code = NULL;
+ * sirius_status status = sirius_expression_substring(phone, 1, 2, &country_code, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_substring(const sirius_expression* input,
+                                                        int32_t start,
+                                                        int32_t length,
+                                                        sirius_expression** out_expression,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Borrowed descriptor of one output column of a project node: an expression and its name, as
  * for a field name. */
 typedef struct sirius_named_expression {
@@ -543,13 +558,14 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Fixed-width selector of the rows a hash join returns. 5 is not a type yet. */
+/** Fixed-width selector of the rows a hash join returns. */
 typedef uint32_t sirius_join_type;
 enum {
   SIRIUS_JOIN_INNER                = 1,
   SIRIUS_JOIN_LEFT_SEMI            = 2,
   SIRIUS_JOIN_LEFT_OUTER           = 3,
   SIRIUS_JOIN_RIGHT_SEMI           = 4,
+  SIRIUS_JOIN_RIGHT_ANTI           = 5,
   SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI = 6
 };
 /** Join two inputs on equal keys with a hash table of the second input, the build side; the
@@ -563,19 +579,20 @@ enum {
  * with each of its matches, and one time with NULL build columns if it has none: the output is
  * the inner join's, with the build's columns nullable. SIRIUS_JOIN_RIGHT_SEMI returns each
  * build row that has a match in the probe input, one time: the output is the build's columns
- * only, and the first input still probes. SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it
- * returns each probe row that has no match in the build input, but no row at all if a build key
- * is NULL, and no probe row whose key is NULL unless the build input is empty. Its output is the
- * probe's columns only and key_count is 1. A NULL build key counts where the join sees it, so
- * each worker of a stage reads the whole build input, as a broadcast gives it. Any other type
- * is refused.
+ * only, and the first input still probes. SIRIUS_JOIN_RIGHT_ANTI returns each build row that has
+ * no match in the probe input: the output is the build's columns only, and the first input still
+ * probes. SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it returns each probe row that has
+ * no match in the build input, but no row at all if a build key is NULL, and no probe row whose
+ * key is NULL unless the build input is empty. Its output is the probe's columns only and
+ * key_count is 1. A NULL build key counts where the join sees it, so each worker of a stage
+ * reads the whole build input, as a broadcast gives it. Any other type is refused.
  *
  * filters are the runtime filters the join builds, for the scans of its probe input that name
  * the same ids (sirius_plan_scan_parquet_splits()). column is less than key_count, and the join
  * names an id once. An inner and a left semi join build filters; a left outer join keeps the
- * probe rows without a match, so it builds none, and a right semi and a null-aware left anti
- * join build none either: for the three filter_count is zero. filters may be NULL when
- * filter_count is zero.
+ * probe rows without a match, so it builds none, and a right semi, a right anti and a
+ * null-aware left anti join build none either: for the four filter_count is zero. filters may
+ * be NULL when filter_count is zero.
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;

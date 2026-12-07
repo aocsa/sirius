@@ -173,6 +173,11 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
   if (kind == "cast") {
     return ok(expression(member(e, "input"), input).cast(type_of(text(e, "type"))));
   }
+  if (kind == "substring") {
+    return ok(expression(member(e, "input"), input)
+                .substring(static_cast<std::int32_t>(number(e, "start")),
+                           static_cast<std::int32_t>(number(e, "length"))));
+  }
   auto const left  = expression(member(e, "l"), input);
   auto const right = expression(member(e, "r"), input);
   if (kind == "and") { return ok(left.and_(right)); }
@@ -238,6 +243,7 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
       {"left_semi", JoinType::left_semi},
       {"left_outer", JoinType::left_outer},
       {"right_semi", JoinType::right_semi},
+      {"right_anti", JoinType::right_anti},
       {"null_aware_left_anti", JoinType::null_aware_left_anti}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }

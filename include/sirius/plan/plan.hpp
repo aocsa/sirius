@@ -72,9 +72,9 @@ enum class AggregatePhase : sirius_aggregate_phase {
 /// The rows PlanNode::hash_join() returns: inner gives the pairs of rows with equal keys,
 /// left_semi each probe row that has a match in the build input, one time, left_outer each
 /// probe row with each of its matches, or one time with NULL build columns if it has none,
-/// right_semi each build row that has a match in the probe input, one time, and
-/// null_aware_left_anti, SQL's NOT IN, each probe row that has no match in the build input, or
-/// no row if a build key is NULL.
+/// right_semi each build row that has a match in the probe input, one time, right_anti each
+/// build row that has none, and null_aware_left_anti, SQL's NOT IN, each probe row that has no
+/// match in the build input, or no row if a build key is NULL.
 /// @code{.cpp}
 /// auto type = sirius::JoinType::left_semi;
 /// @endcode
@@ -83,6 +83,7 @@ enum class JoinType : sirius_join_type {
   left_semi            = SIRIUS_JOIN_LEFT_SEMI,
   left_outer           = SIRIUS_JOIN_LEFT_OUTER,
   right_semi           = SIRIUS_JOIN_RIGHT_SEMI,
+  right_anti           = SIRIUS_JOIN_RIGHT_ANTI,
   null_aware_left_anti = SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI
 };
 /// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
@@ -554,6 +555,22 @@ class Expression {
     return Expression(result);
   }
 
+  /// @p length characters of this String expression from character @p start, where the first
+  /// character is 1: a String, nullable as this expression is. A @p start under 1, a @p length
+  /// under 0 or an input that is not a String returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto country_code = phone->substring(1, 2);
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> substring(std::int32_t start,
+                                                           std::int32_t length) const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status = sirius_expression_substring(handle_, start, length, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
   /// Compare two expressions of the same type. Int64 supports all comparisons.
   /// Booleans support equality and inequality. Strings support none. A NULL operand
   /// gives a NULL result.
@@ -890,9 +907,10 @@ class PlanNode {
   /// time: this node's columns only. A left outer join gives the inner join's rows and each
   /// row of this node without a match, one time, with NULL build columns: the inner join's
   /// columns, the build's nullable. A right semi join gives each row of @p build that has a
-  /// match in this node, one time: the build's columns only. A null-aware left anti join is
-  /// SQL's NOT IN: each row of this node that has no match, but no row at all if a key of
-  /// @p build is NULL, and no row of this node whose key is NULL unless @p build has no row:
+  /// match in this node, one time: the build's columns only. A right anti join gives each row of
+  /// @p build that has no match in this node: the build's columns only. A null-aware left anti
+  /// join is SQL's NOT IN: each row of this node that has no match, but no row at all if a key
+  /// of @p build is NULL, and no row of this node whose key is NULL unless @p build has no row:
   /// this node's columns only. It has one key, and each worker of a stage reads the whole of
   /// @p build, as a broadcast gives it. The sides are not swapped. Key spans of different sizes
   /// or no key, a key out of range, keys of different types, more than one key of a null-aware
@@ -902,8 +920,8 @@ class PlanNode {
   /// The join builds each of @p filters from the build input's values of the key at the
   /// filter's column, for the scans of this node that name the same id
   /// (scan_parquet_splits()). A column that is not a key position, an id named twice, or a
-  /// filter on a left outer, a right semi or a null-aware left anti join, which build none,
-  /// returns ErrorCode::invalid_argument.
+  /// filter on a left outer, a right semi, a right anti or a null-aware left anti join, which
+  /// build none, returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, order_key, line_key);

@@ -154,6 +154,9 @@ std::string expression_text(const sirius_expression& expression,
     value = "year(" + expression_text(*extracted->input, ids, definitions) + ")";
   } else if (auto converted = std::get_if<cast>(&expression.value)) {
     value = "CAST(" + expression_text(*converted->input, ids, definitions) + " AS Float64)";
+  } else if (auto sliced = std::get_if<substring>(&expression.value)) {
+    value = "substring(" + expression_text(*sliced->input, ids, definitions) + ", " +
+            std::to_string(sliced->start) + ", " + std::to_string(sliced->length) + ")";
   } else {
     const auto& comparison = std::get<sirius::c_api::plan::comparison>(expression.value);
     constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
@@ -285,9 +288,8 @@ std::string node_text(const sirius_plan_node& node,
            sort_keys_text(*node.schema, value->keys) + "]";
   }
   if (auto value = std::get_if<hash_join>(&node.value)) {
-    // 5 is not a join type yet.
     constexpr std::array types{
-      "inner", "left_semi", "left_outer", "right_semi", "", "null_aware_left_anti"};
+      "inner", "left_semi", "left_outer", "right_semi", "right_anti", "null_aware_left_anti"};
     return std::string("HashJoin ") + types[value->type - SIRIUS_JOIN_INNER] + " [" +
            column_names(*value->probe->schema, &value->probe_keys) + "] = build [" +
            column_names(*value->build->schema, &value->build_keys) + "]" +
@@ -761,6 +763,25 @@ sirius_status sirius_expression_year(const sirius_expression* input,
                                  input->depth + 1);
   });
 }
+sirius_status sirius_expression_substring(const sirius_expression* input,
+                                          int32_t start,
+                                          int32_t length,
+                                          sirius_expression** out_expression,
+                                          sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_STRING, "Substring input is not String");
+    require(start >= 1, "Substring start is less than 1");
+    require(length >= 0, "Substring length is less than 0");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_STRING,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 substring{acquire(input), start, length},
+                                 input->depth + 1);
+  });
+}
 sirius_status sirius_expression_compare(const sirius_expression* left,
                                         sirius_comparison operation,
                                         const sirius_expression* right,
@@ -919,7 +940,7 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
   return create(out_node, out_error, [&] {
     require(probe && build, "Join input is NULL");
     require(!is_terminal(*probe) && !is_terminal(*build), "A terminal node cannot be an input");
-    require(type >= SIRIUS_JOIN_INNER && type <= SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI && type != 5,
+    require(type >= SIRIUS_JOIN_INNER && type <= SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI,
             "Unknown join type");
     require(probe_keys && build_keys && key_count, "Expected at least one pair of join keys");
     // NOT IN over a row of keys is NULL by a rule of its own, which the engine's join has not.
@@ -930,6 +951,8 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
             "A left outer join builds no runtime filter");
     require(type != SIRIUS_JOIN_RIGHT_SEMI || !filter_count,
             "A right semi join builds no runtime filter");
+    require(type != SIRIUS_JOIN_RIGHT_ANTI || !filter_count,
+            "A right anti join builds no runtime filter");
     // It returns the probe rows without a match, which a filter of the build keys would drop.
     require(type != SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI || !filter_count,
             "A null-aware left anti join builds no runtime filter");
@@ -951,7 +974,7 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
       value.build_keys.push_back(build_keys[i]);
     }
     std::vector<field> output;
-    if (type != SIRIUS_JOIN_RIGHT_SEMI) { output = left; }
+    if (type != SIRIUS_JOIN_RIGHT_SEMI && type != SIRIUS_JOIN_RIGHT_ANTI) { output = left; }
     if (type != SIRIUS_JOIN_LEFT_SEMI && type != SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI) {
       for (const auto& column : right) {
         output.push_back(

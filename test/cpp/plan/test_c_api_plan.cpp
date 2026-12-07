@@ -648,6 +648,63 @@ TEST_CASE("C cast states a Float64 of an Int32 or an Int64 and refuses other typ
                        "Filter(e0)\n"));
 }
 
+TEST_CASE("C substring states a String of a String and refuses other inputs and bounds",
+          "[public_plan]")
+{
+  const sirius_field fields[] = {{"phone", 5, SIRIUS_TYPE_STRING, 1},
+                                 {"name", 4, SIRIUS_TYPE_STRING, 0},
+                                 {"id", 2, SIRIUS_TYPE_INT64, 0}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source            = scan(columns.get());
+  auto phone             = column(source.get(), 0);
+  auto name              = column(source.get(), 1);
+  auto id                = column(source.get(), 2);
+  sirius_expression* out = nullptr;
+
+  REQUIRE(sirius_expression_substring(phone.get(), 1, 2, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle country_code(out, sirius_expression_release);
+  CHECK(sirius_expression_type(country_code.get()) == SIRIUS_TYPE_STRING);
+  CHECK(sirius_expression_nullable(country_code.get()) == 1);
+  // No character is a substring too.
+  REQUIRE(sirius_expression_substring(name.get(), 3, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle nothing(out, sirius_expression_release);
+  CHECK(sirius_expression_type(nothing.get()) == SIRIUS_TYPE_STRING);
+  CHECK(sirius_expression_nullable(nothing.get()) == 0);
+
+  auto refused = [&](const sirius_expression* input, int32_t start, int32_t length) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_expression_substring(input, start, length, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string text(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return text;
+  };
+  CHECK(refused(id.get(), 1, 2) == "Substring input is not String");
+  CHECK(refused(phone.get(), 0, 2) == "Substring start is less than 1");
+  CHECK(refused(phone.get(), -1, 2) == "Substring start is less than 1");
+  CHECK(refused(phone.get(), 1, -1) == "Substring length is less than 0");
+  CHECK(sirius_expression_substring(nullptr, 1, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_substring(phone.get(), 1, 2, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+
+  // The substring is a String as any other: it compares with a String literal.
+  REQUIRE(sirius_expression_literal_string("13", 2, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle code(out, sirius_expression_release);
+  auto in_country = compare(country_code.get(), code.get());
+  auto described  = plan(filter(source.get(), in_country.get()).get());
+  CHECK(std::string_view(sirius_plan_describe(described.get()))
+          .starts_with("e2 = $0\n"
+                       "e1 = substring(e2, 1, 2)\n"
+                       "e3 = \"13\"\n"
+                       "e0 = e1 = e3\n"
+                       "Filter(e0)\n"));
+}
+
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")
 {
   const std::array<std::string, 10> invalid_names{"",
@@ -1355,8 +1412,8 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
 
 TEST_CASE(
   "C hash joins print their type: a left semi join keeps the probe's columns, a left outer "
-  "join makes the build's nullable, a right semi join keeps the build's columns, and a "
-  "null-aware left anti join the probe's",
+  "join makes the build's nullable, a right semi and a right anti join keep the build's "
+  "columns, and a null-aware left anti join the probe's",
   "[public_plan][plan]")
 {
   const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
@@ -1459,6 +1516,25 @@ TEST_CASE(
   // The probe's names are not in its output, so they may be the build's.
   CHECK(join(orders.get(), SIRIUS_JOIN_RIGHT_SEMI).first == SIRIUS_SUCCESS);
 
+  // The line counts of the orders there are not: the build's columns again, and orders still
+  // probes.
+  auto [right_anti_status, right_anti] = join(counts.get(), SIRIUS_JOIN_RIGHT_ANTI);
+  REQUIRE(right_anti_status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_input(right_anti.get()) == orders.get());
+  CHECK(sirius_plan_node_build_input(right_anti.get()) == counts.get());
+  auto* orphans = sirius_plan_node_schema(right_anti.get());
+  REQUIRE(sirius_schema_field_count(orphans) == 2);
+  REQUIRE(sirius_schema_field(orphans, 0, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "l_orderkey");
+  REQUIRE(sirius_schema_field(orphans, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "lines");
+  CHECK(observed.nullable == 0);
+  CHECK(std::string(sirius_plan_describe(plan(right_anti.get()).get())) ==
+        "HashJoin right_anti [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan line_counts [l_orderkey, lines]  shards=explicit_splits\n");
+  CHECK(join(orders.get(), SIRIUS_JOIN_RIGHT_ANTI).first == SIRIUS_SUCCESS);
+
   // The orders whose key is NOT IN the lines': the probe's columns, as the probe declares
   // them.
   auto [anti_status, anti] = join(lines.get(), SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI);
@@ -1496,8 +1572,7 @@ TEST_CASE(
     sirius_error_destroy(error);
   }
 
-  // 5 is not a type yet.
-  for (sirius_join_type unknown : {0u, 5u, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI + 1u}) {
+  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI + 1u}) {
     sirius_plan_node* out = nullptr;
     sirius_error* error   = nullptr;
     CHECK(sirius_plan_hash_join(
@@ -1687,6 +1762,9 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   CHECK(join(SIRIUS_JOIN_RIGHT_SEMI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "A right semi join builds no runtime filter");
   CHECK(join(SIRIUS_JOIN_RIGHT_SEMI, nullptr, 0).first == SIRIUS_SUCCESS);
+  CHECK(join(SIRIUS_JOIN_RIGHT_ANTI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A right anti join builds no runtime filter");
+  CHECK(join(SIRIUS_JOIN_RIGHT_ANTI, nullptr, 0).first == SIRIUS_SUCCESS);
   CHECK(join(SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "A null-aware left anti join builds no runtime filter");
   CHECK(join(SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, nullptr, 0).first == SIRIUS_SUCCESS);
