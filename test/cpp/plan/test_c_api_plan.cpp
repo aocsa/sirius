@@ -492,6 +492,63 @@ TEST_CASE("C division, LIKE and IS NOT NULL state their types and refuse other o
                        "Filter(e0)\n"));
 }
 
+TEST_CASE("C IS NULL and NOT state Booleans, and only a Boolean has an opposite", "[public_plan]")
+{
+  const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
+                                 {"comment", 7, SIRIUS_TYPE_STRING, 1},
+                                 {"open", 4, SIRIUS_TYPE_BOOLEAN, 0}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source            = scan(columns.get());
+  auto id                = column(source.get(), 0);
+  auto comment           = column(source.get(), 1);
+  auto open              = column(source.get(), 2);
+  sirius_expression* out = nullptr;
+
+  REQUIRE(sirius_expression_is_null(id.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle missing(out, sirius_expression_release);
+  CHECK(sirius_expression_type(missing.get()) == SIRIUS_TYPE_BOOLEAN);
+  CHECK(sirius_expression_nullable(missing.get()) == 0);
+  CHECK(sirius_expression_is_null(nullptr, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_is_null(id.get(), nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+
+  // A NOT LIKE is the opposite of a LIKE: NULL where the comment is.
+  REQUIRE(sirius_expression_like(comment.get(), "%special%requests%", 18, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  expression_handle special(out, sirius_expression_release);
+  REQUIRE(sirius_expression_not(special.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle plain(out, sirius_expression_release);
+  CHECK(sirius_expression_type(plain.get()) == SIRIUS_TYPE_BOOLEAN);
+  CHECK(sirius_expression_nullable(plain.get()) == 1);
+  REQUIRE(sirius_expression_not(open.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle closed(out, sirius_expression_release);
+  CHECK(sirius_expression_nullable(closed.get()) == 0);
+  sirius_error* error = nullptr;
+  CHECK(sirius_expression_not(id.get(), &out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  REQUIRE(error != nullptr);
+  CHECK(std::string_view(sirius_error_message(error), sirius_error_message_size(error)) ==
+        "Not input is not Boolean");
+  sirius_error_destroy(error);
+  CHECK(sirius_expression_not(nullptr, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_expression_not(special.get(), nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
+
+  REQUIRE(sirius_expression_logical(
+            plain.get(), SIRIUS_LOGICAL_AND, missing.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle both(out, sirius_expression_release);
+  auto described = plan(filter(source.get(), both.get()).get());
+  CHECK(std::string_view(sirius_plan_describe(described.get()))
+          .starts_with("e3 = $1\n"
+                       "e2 = e3 LIKE \"%special%requests%\"\n"
+                       "e1 = NOT e2\n"
+                       "e5 = $0\n"
+                       "e4 = e5 IS NULL\n"
+                       "e0 = e1 AND e4\n"
+                       "Filter(e0)\n"));
+}
+
 TEST_CASE("C year states an Int64 of a Date and refuses other inputs", "[public_plan]")
 {
   const sirius_field fields[] = {{"id", 2, SIRIUS_TYPE_INT64, 1},
@@ -1242,8 +1299,10 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
   CHECK(sirius_expression_literal_int32(0, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
-TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's columns",
-          "[public_plan][plan]")
+TEST_CASE(
+  "C hash joins print their type: a left semi join keeps the probe's columns, and a left "
+  "outer join makes the build's nullable",
+  "[public_plan][plan]")
 {
   const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
                                        {"o_orderpriority", 15, SIRIUS_TYPE_STRING, 1}};
@@ -1300,7 +1359,31 @@ TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's
   CHECK(join(orders.get(), SIRIUS_JOIN_INNER).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(join(orders.get(), SIRIUS_JOIN_LEFT_SEMI).first == SIRIUS_SUCCESS);
 
-  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_LEFT_SEMI + 1u}) {
+  // Every order, with the count of its lines or a NULL: the build's columns are nullable in
+  // the output, whatever the build declares.
+  const sirius_field count_fields[] = {{"l_orderkey", 10, SIRIUS_TYPE_INT64, 0},
+                                       {"lines", 5, SIRIUS_TYPE_INT64, 0}};
+  auto counts                       = table("line_counts", count_fields);
+  auto [outer_status, outer]        = join(counts.get(), SIRIUS_JOIN_LEFT_OUTER);
+  REQUIRE(outer_status == SIRIUS_SUCCESS);
+  auto* padded = sirius_plan_node_schema(outer.get());
+  REQUIRE(sirius_schema_field_count(padded) == 4);
+  for (size_t i : {2, 3}) {
+    REQUIRE(sirius_schema_field(padded, i, &observed, nullptr) == SIRIUS_SUCCESS);
+    CHECK(observed.type == SIRIUS_TYPE_INT64);
+    CHECK(observed.nullable == 1);
+  }
+  CHECK(std::string(observed.name, observed.name_size) == "lines");
+  REQUIRE(sirius_schema_field(sirius_plan_node_schema(counts.get()), 1, &observed, nullptr) ==
+          SIRIUS_SUCCESS);
+  CHECK(observed.nullable == 0);
+  CHECK(std::string(sirius_plan_describe(plan(outer.get()).get())) ==
+        "HashJoin left_outer [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan line_counts [l_orderkey, lines]  shards=explicit_splits\n");
+  CHECK(join(orders.get(), SIRIUS_JOIN_LEFT_OUTER).first == SIRIUS_INVALID_ARGUMENT);
+
+  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_LEFT_OUTER + 1u}) {
     sirius_plan_node* out = nullptr;
     sirius_error* error   = nullptr;
     CHECK(sirius_plan_hash_join(
@@ -1388,6 +1471,11 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   auto [semi_status, semi] = join(SIRIUS_JOIN_LEFT_SEMI, built, 1);
   REQUIRE(semi_status == SIRIUS_SUCCESS);
   CHECK(sirius_schema_field_count(sirius_plan_node_schema(semi.get())) == 2);
+
+  // A left outer join returns the probe rows without a match, which a filter would drop.
+  CHECK(join(SIRIUS_JOIN_LEFT_OUTER, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A left outer join builds no runtime filter");
+  CHECK(join(SIRIUS_JOIN_LEFT_OUTER, nullptr, 0).first == SIRIUS_SUCCESS);
 
   // A join's filter names a position in its key lists, not a column.
   const sirius_runtime_filter not_a_key[] = {{5, 1}};

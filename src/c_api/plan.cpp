@@ -146,6 +146,10 @@ std::string expression_text(const sirius_expression& expression,
       expression_text(*matched->input, ids, definitions) + " LIKE " + quoted(matched->pattern);
   } else if (auto tested = std::get_if<is_not_null>(&expression.value)) {
     value = expression_text(*tested->input, ids, definitions) + " IS NOT NULL";
+  } else if (auto tested = std::get_if<is_null>(&expression.value)) {
+    value = expression_text(*tested->input, ids, definitions) + " IS NULL";
+  } else if (auto negated = std::get_if<negation>(&expression.value)) {
+    value = "NOT " + expression_text(*negated->input, ids, definitions);
   } else if (auto extracted = std::get_if<year>(&expression.value)) {
     value = "year(" + expression_text(*extracted->input, ids, definitions) + ")";
   } else {
@@ -272,8 +276,9 @@ std::string node_text(const sirius_plan_node& node,
            sort_keys_text(*node.schema, value->keys) + "]";
   }
   if (auto value = std::get_if<hash_join>(&node.value)) {
-    return std::string("HashJoin ") + (value->type == SIRIUS_JOIN_INNER ? "inner" : "left_semi") +
-           " [" + column_names(*value->probe->schema, &value->probe_keys) + "] = build [" +
+    constexpr std::array types{"inner", "left_semi", "left_outer"};
+    return std::string("HashJoin ") + types[value->type - SIRIUS_JOIN_INNER] + " [" +
+           column_names(*value->probe->schema, &value->probe_keys) + "] = build [" +
            column_names(*value->build->schema, &value->build_keys) + "]" +
            (value->filters.empty()
               ? ""
@@ -685,6 +690,35 @@ sirius_status sirius_expression_is_not_null(const sirius_expression* input,
                                  input->depth + 1);
   });
 }
+sirius_status sirius_expression_is_null(const sirius_expression* input,
+                                        sirius_expression** out_expression,
+                                        sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 false,
+                                 acquire(input->scope.get()),
+                                 is_null{acquire(input)},
+                                 input->depth + 1);
+  });
+}
+sirius_status sirius_expression_not(const sirius_expression* input,
+                                    sirius_expression** out_expression,
+                                    sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(input != nullptr, "Operand is NULL");
+    require(input->type == SIRIUS_TYPE_BOOLEAN, "Not input is not Boolean");
+    require(input->depth < max_depth, "Expression depth exceeds 256");
+    return new sirius_expression(SIRIUS_TYPE_BOOLEAN,
+                                 input->nullable,
+                                 acquire(input->scope.get()),
+                                 negation{acquire(input)},
+                                 input->depth + 1);
+  });
+}
 sirius_status sirius_expression_year(const sirius_expression* input,
                                      sirius_expression** out_expression,
                                      sirius_error** out_error) noexcept
@@ -858,8 +892,11 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
   return create(out_node, out_error, [&] {
     require(probe && build, "Join input is NULL");
     require(!is_terminal(*probe) && !is_terminal(*build), "A terminal node cannot be an input");
-    require(type == SIRIUS_JOIN_INNER || type == SIRIUS_JOIN_LEFT_SEMI, "Unknown join type");
+    require(type >= SIRIUS_JOIN_INNER && type <= SIRIUS_JOIN_LEFT_OUTER, "Unknown join type");
     require(probe_keys && build_keys && key_count, "Expected at least one pair of join keys");
+    // A filter of the build keys would drop the probe rows a left outer join returns unmatched.
+    require(type != SIRIUS_JOIN_LEFT_OUTER || !filter_count,
+            "A left outer join builds no runtime filter");
     auto depth = 1 + std::max(probe->depth, build->depth);
     require(depth <= max_depth, "Plan node depth exceeds 256");
     hash_join value{acquire(probe),
@@ -878,7 +915,11 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
       value.build_keys.push_back(build_keys[i]);
     }
     std::vector<field> output = left;
-    if (type == SIRIUS_JOIN_INNER) { output.insert(output.end(), right.begin(), right.end()); }
+    if (type != SIRIUS_JOIN_LEFT_SEMI) {
+      for (const auto& column : right) {
+        output.push_back({column.name, column.type, column.nullable || type != SIRIUS_JOIN_INNER});
+      }
+    }
     std::set<std::string> names;
     for (const auto& column : output) {
       require(names.insert(column.name).second, "Duplicate output column name");

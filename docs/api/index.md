@@ -99,9 +99,14 @@ such a column that are not NULL: over a `choose()` whose other choice is
 
 `PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
 table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that
-has a match, one time, with the probe's columns only.
+has a match, one time, with the probe's columns only. With `JoinType::left_outer` it is a left
+outer join: each probe row with each of its matches, or one time with NULL build columns if it
+has none. The build's columns are nullable in its output, and `Expression::is_null()` tells
+the rows without a match. `Expression::not_()` is the opposite of a Boolean expression: over a
+`like()`, a NOT LIKE.
 
-A join can build runtime filters for the scans of its probe side in the same instance plan. A
+An inner or a left semi join can build runtime filters for the scans of its probe side in the
+same instance plan; a left outer join, which keeps the probe rows without a match, builds none. A
 `RuntimeFilter` is an id the host chooses and a column: on `hash_join()` a position in the key
 lists, on `PlanNode::scan_parquet_splits()` a column of the scan. The scan keeps only the rows
 whose column can match a build key of the join that builds the filter of that id, and produces

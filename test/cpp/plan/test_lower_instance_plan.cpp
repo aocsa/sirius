@@ -283,6 +283,57 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
   CHECK(total(first) + total(second) == total(whole));
 }
 
+TEST_CASE("a lowered left outer join is a LEFT join whose first input probes", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit customer_splits[] = {{data + "/customer.parquet", 0, 100}};
+  ScanSplit order_splits[]    = {{data + "/orders.parquet", 0, 100}};
+  Field customer_fields[]     = {{"c_custkey", DataType::int64, true}};
+  Field order_fields[]        = {{"o_custkey", DataType::int64, true},
+                                 {"o_orderkey", DataType::int64, true}};
+  auto const customer         = PlanNode::scan_parquet_splits(
+                          "customer", customer_splits, Schema::create(customer_fields).value())
+                          .value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  std::size_t key[] = {0};
+  auto const plan =
+    Plan::create_instance(
+      "S1",
+      WorkerSet::create("all", 1).value().at(0),
+      customer.hash_join(orders, key, key, JoinType::left_outer).value().output("result").value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(body->type == T::HASH_JOIN);
+    auto const& join = body->Cast<sirius::op::sirius_physical_hash_join>();
+    CHECK(join.join_type == duckdb::JoinType::LEFT);
+    // The probe's column, then the build's two.
+    CHECK(join.types.size() == 3);
+    CHECK_FALSE(join.publishes_dynamic_filters());
+    // Under the planner's CONCAT and PARTITION: customer probes and orders builds.
+    REQUIRE(join.children.size() == 2);
+    for (auto const& side : join.children) {
+      REQUIRE(side->type == T::CONCAT);
+      REQUIRE(side->children[0]->type == T::PARTITION);
+      REQUIRE(side->children[0]->children[0]->type == T::GPU_SCAN);
+    }
+    CHECK(join.children[0]->children[0]->children[0]->types.size() == 1);
+    CHECK(join.children[1]->children[0]->children[0]->types.size() == 2);
+  }
+  con.Rollback();
+}
+
 TEST_CASE("a lowered runtime filter needs its scan under the probe input of its join, in one stage",
           "[plan][lower_plan]")
 {
@@ -414,4 +465,6 @@ TEST_CASE("a lowered runtime filter needs its scan under the probe input of its 
   con.BeginTransaction();
   CHECK_THROWS_WITH(fragment.build(), ContainsSubstring("a scan applies runtime filter 7"));
   con.Rollback();
+  // The bindings were declared before the ranks: their service must not outlive its fabric.
+  bindings.service.reset();
 }

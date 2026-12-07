@@ -20,8 +20,10 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 "mode": "broadcast" (one destination is "gather"); and an inner join's condition beyond its
 equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
 
-A join is an inner join or a left semi join ("type"); its first child probes and its second
-builds, as StarRocks runs it. A left semi join's output is its probe's columns.
+A join is an inner join, a left semi join or a left outer join ("type"); its first child probes
+and its second builds, as StarRocks runs it. A left semi join's output is its probe's columns.
+A left outer join's output is an inner join's with the build's columns nullable; it builds no
+runtime filter, so one that the plan gives it is left out with a note.
 An inner join's output is its probe's columns, then its build's, and the names are unique: a
 build column that has the name of a probe column (the query reads a table twice) is named with
 its slot id, "n_name_52", by the project or the exchange source that brings it to the join, and
@@ -39,6 +41,7 @@ with an int32.
 The year of a date is an int64, though the frontend types it SMALLINT: a column has the type of
 the expression that computes it, so the columns, keys and exchanges that carry a year are int64.
 A NULL literal has the type the frontend gives it.
+A COMPOUND_NOT is a "not" of its operand: a NOT LIKE is a "not" of a "like".
 A count of an expression ("count") counts its values that are not NULL. A count that merges is
 a "count_star" over its states, whichever count they are of.
 
@@ -373,11 +376,16 @@ def translate_expr(tree, cols, where):
     if kind == "COMPOUND_PRED":
         only(node, where, base | {"opcode"}, IGNORED_EXPR)
         opcode = enum_name(node["opcode"], "TExprOpcode", where)
-        if opcode not in ("COMPOUND_AND", "COMPOUND_OR") or len(kids) < 2:
+        negates = opcode == "COMPOUND_NOT" and len(kids) == 1
+        if not negates and (
+            opcode not in ("COMPOUND_AND", "COMPOUND_OR") or len(kids) < 2
+        ):
             die(f"{where}: {opcode} with {len(kids)} operands is not supported")
         parts = children()
         if any(t != "bool" for _, t, _ in parts):
             die(f"{where}: an operand is not a bool")
+        if negates:
+            return checked({"e": "not", "input": parts[0][0]}, "bool", parts[0][2])
         expr = parts[0][0]
         for part, _, _ in parts[1:]:
             expr = {
@@ -479,16 +487,16 @@ def translate_expr(tree, cols, where):
             {"e": "like", "input": value, "pattern": pattern["value"]}, "bool", vn
         )
 
-    if function == "is_not_null_pred" or kind == "IS_NULL_PRED":
+    if function in ("is_null_pred", "is_not_null_pred") or kind == "IS_NULL_PRED":
         if kind == "IS_NULL_PRED":
             only(node, where, base | {"is_null_pred"}, IGNORED_EXPR)
-            if not node["is_null_pred"]["is_not_null"]:
-                die(f"{where}: IS NULL is not supported")
+            test = "is_not_null" if node["is_null_pred"]["is_not_null"] else "is_null"
         else:
             only(node, where, base | {"fn_"}, IGNORED_EXPR)
+            test = function[: -len("_pred")]
         need(1)
         ((expr, _, _),) = children()
-        return checked({"e": "is_not_null", "input": expr}, "bool", False)
+        return checked({"e": test, "input": expr}, "bool", False)
 
     if function == "year":
         only(node, where, base | {"fn_"}, IGNORED_EXPR)
@@ -545,7 +553,10 @@ IGNORED_SCAN_RANGE = {
     "datacache_options",
 }
 # Execution hints and display text; intermediate_aggr_exprs is checked, not ignored.
+# has_outer_join_child has the backend take every input column as nullable; the columns here
+# carry the nullability their join gives them.
 IGNORED_AGG = {
+    "has_outer_join_child",
     "use_streaming_preaggregation",
     "streaming_preaggregation_mode",
     "sql_grouping_keys",
@@ -566,7 +577,11 @@ IGNORED_JOIN = {
     "output_columns",
     "enable_partition_hash_join",
 }
-JOIN_TYPE = {"INNER_JOIN": "inner", "LEFT_SEMI_JOIN": "left_semi"}
+JOIN_TYPE = {
+    "INNER_JOIN": "inner",
+    "LEFT_SEMI_JOIN": "left_semi",
+    "LEFT_OUTER_JOIN": "left_outer",
+}
 # How StarRocks partitions a filter among its drivers and merges it across its nodes. A filter
 # written here is the build keys of one join of one worker.
 IGNORED_RUNTIME_FILTER = {"build_join_mode", "layout", "runtime_filter_merge_nodes"}
@@ -574,7 +589,9 @@ IGNORED_RUNTIME_FILTER = {"build_join_mode", "layout", "runtime_filter_merge_nod
 FILTER_KEY_TYPES = ("int64", "int32", "date", "string")
 # per_pipeline lets each pipeline keep its own first rows; a top-N that keeps the first rows of
 # them all returns no row that this one would drop from the query's result.
+# has_outer_join_child is the nullability hint that IGNORED_AGG reads past.
 IGNORED_SORT = {
+    "has_outer_join_child",
     "sql_sort_keys",
     "late_materialization",
     "enable_parallel_merge",
@@ -760,8 +777,9 @@ class Translator:
         # A limit is the row count of a top-N; sort() and exchange() read it.
         if node["limit"] != -1 and kind not in ("SORT_NODE", "EXCHANGE_NODE"):
             die(f"{where}: limit {node['limit']} is not supported")
-        if any(node["nullable_tuples"]):
-            die(f"{where}: nullable tuples (an outer join) are not supported")
+        # Only a join has nullable tuples; join() checks that they are a left outer join's.
+        if any(node["nullable_tuples"]) and kind != "HASH_JOIN_NODE":
+            die(f"{where}: nullable tuples are not supported on this node kind")
         if len(kids) != arity or node.get(field) is None:
             die(f"{where}: {len(kids)} children or a missing {field}")
         out, cols = handler(node, node[field], [self.node(kid) for kid in kids], where)
@@ -1239,6 +1257,17 @@ class Translator:
         if join_op not in JOIN_TYPE:
             die(f"{where}: a {join_op} is not supported")
         kind = JOIN_TYPE[join_op]
+        # A left outer join fills its build's tuples, the last of its row, with NULLs.
+        filled = [i for i, nullable in enumerate(node["nullable_tuples"]) if nullable]
+        row = len(node["nullable_tuples"])
+        build_row = len(self.trees[node["node_id"]][1][1][0]["row_tuples"])
+        if filled != (
+            list(range(row - build_row, row)) if kind == "left_outer" else []
+        ):
+            die(
+                f"{where}: nullable tuples {node['nullable_tuples']} are not those of a "
+                f"{kind} join"
+            )
         probe_keys, build_keys, build_slots = [], [], []
         for i, condition in enumerate(join["eq_join_conjuncts"]):
             at = f"{where} condition {i}"
@@ -1265,22 +1294,24 @@ class Translator:
             "build_keys": build_keys,
         }
         filters = self.runtime_filters(
-            node, join, build_cols, build_keys, build_slots, where
+            node, join, kind, build_cols, build_keys, build_slots, where
         )
         if filters:
             out["runtime_filters"] = filters
         cols = copy.deepcopy(probe_cols)
-        if kind == "inner":
+        if kind != "left_semi":
             taken = {c["name"] for c in cols}
             for i, c in enumerate(copy.deepcopy(build_cols)):
                 if c["name"] in taken:
                     note(where, f"build column {c['name']} is named with its slot id")
                     c["name"] = f"{c['name']}_{c['slot']}"
                     rename(build, i, c["name"], where)
+                c["nullable"] = c["nullable"] or kind == "left_outer"
                 cols.append(c)
         if join.get("other_join_conjuncts"):
             # Only for an inner join does a filter above it keep the rows the join would: a
-            # left semi join's output has no build columns for the filter to read.
+            # left semi join's output has no build columns for the filter to read, and a left
+            # outer join returns the probe rows that the condition leaves without a match.
             if kind != "inner":
                 die(
                     f"{where}: a {kind} join's condition beyond its equalities is not "
@@ -1296,7 +1327,9 @@ class Translator:
             )
         return out, cols
 
-    def runtime_filters(self, node, join, build_cols, build_keys, build_slots, where):
+    def runtime_filters(
+        self, node, join, kind, build_cols, build_keys, build_slots, where
+    ):
         """The local runtime filters a join builds, as its "runtime_filters"; each is also
         written on the scan that applies it. The others are left out with a note."""
         probe_ids = ids_below(self.trees[node["node_id"]][1][0])
@@ -1305,8 +1338,12 @@ class Translator:
             filter_id = description["filter_id"]
             at = f"{where} runtime filter {filter_id}"
             self.built_here.add(filter_id)
-            local = self.local_filter(
-                description, probe_ids, build_cols, build_keys, build_slots, at
+            local = (
+                "a left outer join builds none"
+                if kind == "left_outer"
+                else self.local_filter(
+                    description, probe_ids, build_cols, build_keys, build_slots, at
+                )
             )
             if isinstance(local, str):
                 note(where, f"runtime filter {filter_id} is left out: {local}")
@@ -1833,6 +1870,10 @@ def show_expr(expr, names):
         return f"({show_expr(expr['input'], names)} like {json.dumps(expr['pattern'])})"
     if kind == "is_not_null":
         return f"({show_expr(expr['input'], names)} is not null)"
+    if kind == "is_null":
+        return f"({show_expr(expr['input'], names)} is null)"
+    if kind == "not":
+        return f"(not {show_expr(expr['input'], names)})"
     if kind == "year":
         return f"year({show_expr(expr['input'], names)})"
     op = SYMBOL[expr["op"]] if kind in ("cmp", "arith") else kind
@@ -1872,7 +1913,7 @@ def show_node(node):
         return (
             f"join.{node['type']}[{on}{'; builds ' + built if built else ''}]"
             f"(probe: {probe}, build: {build})",
-            probe_names + (build_names if node["type"] == "inner" else []),
+            probe_names + (build_names if node["type"] != "left_semi" else []),
         )
     child, names = show_node(node["input"])
     if op == "filter":

@@ -71,6 +71,12 @@ struct year {
   owner<sirius_expression> input;
 };
 struct null_literal {};
+struct is_null {
+  owner<sirius_expression> input;
+};
+struct negation {
+  owner<sirius_expression> input;
+};
 struct local_file {
   std::string path;
 };
@@ -195,7 +201,9 @@ struct sirius_expression {
                                   sirius::c_api::plan::is_not_null,
                                   sirius::c_api::plan::year,
                                   int32_t,
-                                  sirius::c_api::plan::null_literal>;
+                                  sirius::c_api::plan::null_literal,
+                                  sirius::c_api::plan::is_null,
+                                  sirius::c_api::plan::negation>;
   std::atomic<size_t> references{1};
   const sirius_data_type type;
   const bool nullable;

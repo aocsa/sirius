@@ -86,7 +86,8 @@ struct tpch_files {
     REQUIRE_FALSE(copied->HasError());
     auto const orders_copied = con.Query(
       "COPY (SELECT o_orderkey, o_orderpriority, o_custkey, o_totalprice::DOUBLE AS o_totalprice, "
-      "o_orderdate, o_shippriority::INTEGER AS o_shippriority, o_orderstatus FROM read_parquet('" +
+      "o_orderdate, o_shippriority::INTEGER AS o_shippriority, o_orderstatus, o_comment "
+      "FROM read_parquet('" +
       source + "/orders.parquet')) TO '" + orders() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
     INFO(orders_copied->GetError());
     REQUIRE_FALSE(orders_copied->HasError());
@@ -2031,6 +2032,86 @@ std::vector<std::vector<duckdb::Value>> q12_expected()
     "l_commitdate < l_receiptdate AND l_shipdate < l_commitdate AND "
     "l_receiptdate >= DATE '1994-01-01' AND l_receiptdate < DATE '1995-01-01' "
     "GROUP BY l_shipmode ORDER BY l_shipmode"));
+}
+
+// ---- Query 13: the customers by the number of their orders that no special request is on.
+
+sirius::PlanNode q13_customer(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"c_custkey", DataType::int64, true}};
+  return PlanNode::scan_parquet_splits("customer", splits, Schema::create(columns).value()).value();
+}
+
+/// The partial count of the orders by customer: each worker scans the orders whose comment is
+/// not LIKE the pattern, a NOT of a LIKE.
+sirius::PlanNode q13_partial_orders(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"o_comment", DataType::string, true},
+                     {"o_orderkey", DataType::int64, true},
+                     {"o_custkey", DataType::int64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(columns).value()).value();
+  auto rows =
+    scan.filter(scan.column(0).value().like("%special%requests%").value().not_().value()).value();
+  NamedExpression order[] = {{"o_orderkey", rows.column(1).value()},
+                             {"o_custkey", rows.column(2).value()}};
+  std::size_t key[]       = {1};
+  Measure count[]         = {{AggregateFunction::count, 0, "orders"}};
+  return rows.project(order).value().aggregate(AggregatePhase::partial, key, count).value();
+}
+
+/// The customers probe a hash table of the final counts in a left outer join, so a customer
+/// without such an order has a NULL count, which a CASE on IS NULL makes 0. Its sum by customer,
+/// in one phase, is the customer's count; the partial count of the customers by it.
+sirius::PlanNode q13_partial(const sirius::PlanNode& customers, const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t key[]         = {0};
+  Measure merged[]          = {{AggregateFunction::count_star, 1, "orders"}};
+  auto const counts         = states.aggregate(AggregatePhase::final, key, merged).value();
+  auto const joined         = customers.hash_join(counts, key, key, JoinType::left_outer).value();
+  auto const orders         = joined.column(2).value();
+  NamedExpression counted[] = {
+    {"c_custkey", joined.column(0).value()},
+    {"orders",
+     orders.is_null().value().choose(Expression::literal_int64(0).value(), orders).value()}};
+  Measure sum[] = {{AggregateFunction::sum, 1, "c_count"}};
+  auto const by_customer =
+    joined.project(counted).value().aggregate(AggregatePhase::single, key, sum).value();
+  NamedExpression c_count[] = {{"c_count", by_customer.column(1).value()}};
+  Measure customers_of[]    = {{AggregateFunction::count_star, 0, "custdist"}};
+  return by_customer.project(c_count)
+    .value()
+    .aggregate(AggregatePhase::partial, key, customers_of)
+    .value();
+}
+
+sirius::PlanNode q13_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{1, true}, {0, true}};
+  return rows.sort(keys).value();
+}
+
+/// The final counts over the partial states, the largest first.
+sirius::PlanNode q13_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t key[] = {0};
+  Measure count[]   = {{AggregateFunction::count_star, 1, "custdist"}};
+  return q13_sorted(states.aggregate(AggregatePhase::final, key, count).value());
+}
+
+std::vector<std::vector<duckdb::Value>> q13_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query(
+    "SELECT c_count, count(*) AS custdist FROM (SELECT c_custkey, count(o_orderkey) AS c_count "
+    "FROM read_parquet('" +
+    tpch().customer() + "') LEFT OUTER JOIN read_parquet('" + tpch().orders() +
+    "') ON c_custkey = o_custkey AND o_comment NOT LIKE '%special%requests%' "
+    "GROUP BY c_custkey) GROUP BY c_count ORDER BY custdist DESC, c_count DESC"));
 }
 
 // ---- Query 14: lineitem joined to part, the share of promotional parts in a month's revenue.
@@ -5350,6 +5431,110 @@ TEST_CASE("TPC-H query 21 as stages on 4 workers returns DuckDB's rows", "[plan]
              q21_expected());
 }
 
+TEST_CASE("TPC-H query 13 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for a hinted form of it: 4 scans of the customer keys,
+  // hashed on the key, and 4 scans of the orders whose comment is not LIKE the pattern, with the
+  // partial count of the orders by customer, hashed on the customer key. 4 left outer joins,
+  // which the customers probe, have the final counts as their build side, under a CASE that
+  // makes the NULL count of a customer without an order 0, a one-phase sum of it by customer and
+  // the partial count of the customers by that sum, hashed on it to 4 final counts that sort;
+  // gathered to the root, which sorts again.
+  auto const customer_scans = WorkerSet::create("customer", 4).value();
+  auto const order_scans    = WorkerSet::create("orders", 4).value();
+  auto const joins          = WorkerSet::create("join", 4).value();
+  auto const finals         = WorkerSet::create("final", 4).value();
+  auto const root           = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> customers;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q13_customer({share_of(tpch().customer(), worker, 4)});
+    customers       = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             customer_scans.at(worker),
+                             rows.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> order_states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial = q13_partial_orders({share_of(tpch().orders(), worker, 4)});
+    order_states       = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             order_scans.at(worker),
+                             partial.exchange_sink(5, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q13_partial(PlanNode::exchange_source(1, *customers, customer_scans, "S1").value(),
+                  PlanNode::exchange_source(5, *order_states, order_scans, "S2").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             joins.at(worker),
+                             partial.exchange_sink(12, Exchange::hash({0}, finals), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> counts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const sorted = q13_final(PlanNode::exchange_source(12, *states, joins, "S3").value());
+    counts            = sorted.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S4", finals.at(worker), sorted.exchange_sink(15, Exchange::gather(root), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q13_sorted(PlanNode::exchange_source(15, *counts, finals, "S4").value());
+  stages.push_back(
+    {Plan::create_instance("S5", root.at(0), result.output("result").value()).value(), 2, true});
+
+  REQUIRE(stages.size() == 17);
+  auto const order_text = stages[4].plan.describe().value();
+  INFO(order_text);
+  CHECK(order_text.contains(" LIKE \"%special%requests%\"\n"));
+  CHECK(order_text.contains(" = NOT e"));
+  CHECK(
+    order_text.contains("ExchangeSink x5 hash(o_custkey) -> S3 [join#0..3]\n"
+                        "└─ Aggregate partial keys=[o_custkey] measures=[count(o_orderkey)]\n"
+                        "   └─ Project ["));
+  auto const join_text = stages[8].plan.describe().value();
+  INFO(join_text);
+  CHECK(join_text.contains(" IS NULL\n"));
+  CHECK(
+    join_text.contains("            └─ HashJoin left_outer [c_custkey] = build [o_custkey]\n"
+                       "               ├─ ExchangeSource x1 <- S1 senders=[customer#0..3]\n"
+                       "               └─ Aggregate final keys=[o_custkey] measures=[count(*)]\n"
+                       "                  └─ ExchangeSource x5 <- S2 senders=[orders#0..3]\n"));
+
+  // A third of the customers have no order: they are the customers of the count 0.
+  auto const expected = q13_expected();
+  REQUIRE(expected.size() > 2);
+  REQUIRE(std::any_of(expected.begin(), expected.end(), [](auto const& row) {
+    return row[0].template GetValue<std::int64_t>() == 0;
+  }));
+  check_rows(run_stages(stages,
+                        4,
+                        {{"customer", {0, 1, 2, 3}},
+                         {"orders", {0, 1, 2, 3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"final", {0, 1, 2, 3}},
+                         {"root", {2}}},
+                        132),
+             expected);
+}
+
 TEST_CASE("a lowered year of a date is an Int64 that is grouped by and sorted by",
           "[plan][tpch_plan]")
 {
@@ -5576,6 +5761,119 @@ TEST_CASE("a lowered count of a column leaves out its NULLs, in two phases and i
   check_rows(rows_of_plan(two_phases.sort(order).value(), 27), expected);
   check_rows(rows_of_plan(one_phase.sort(order).value(), 28), expected);
   check_rows(rows_of_plan(ungrouped, 29), rows_of(*con.Query("SELECT " + counts)));
+}
+
+TEST_CASE(
+  "a lowered left outer join returns DuckDB's rows, with the probe rows that have no "
+  "match",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The first 300 customers with their orders. A third of them have no order: each is one row,
+  // with NULLs for the order's columns.
+  Field customer_columns[] = {{"c_custkey", DataType::int64, true},
+                              {"c_name", DataType::string, true}};
+  Field order_columns[]    = {{"o_custkey", DataType::int64, true},
+                              {"o_orderkey", DataType::int64, true}};
+  auto const customers     = [&](std::vector<ScanSplit> splits) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_columns).value())
+        .value();
+    return scan
+      .filter(scan.column(0)
+                .value()
+                .compare(Comparison::less_equal, Expression::literal_int64(300).value())
+                .value())
+      .value();
+  };
+  auto const orders = [&](std::vector<ScanSplit> splits) {
+    return PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_columns).value())
+      .value();
+  };
+  std::size_t key[] = {0};
+  SortKey order[]   = {{0}, {3}};
+  auto const joined = [&](const PlanNode& probe, const PlanNode& build) {
+    return probe.hash_join(build, key, key, JoinType::left_outer).value().sort(order).value();
+  };
+
+  auto con            = cpu_connection();
+  auto const expected = rows_of(*con.Query(
+    "SELECT c_custkey, c_name, o_custkey, o_orderkey FROM read_parquet('" + tpch().customer() +
+    "') LEFT JOIN read_parquet('" + tpch().orders() +
+    "') ON c_custkey = o_custkey WHERE c_custkey <= 300 ORDER BY c_custkey, o_orderkey"));
+  REQUIRE(std::count_if(expected.begin(), expected.end(), [](auto const& row) {
+            return row[2].IsNull() && row[3].IsNull();
+          }) == 100);
+  REQUIRE(expected.size() > 1000);
+
+  // On one worker, whose join builds from a scan.
+  auto const one = WorkerSet::create("all", 1).value();
+  std::vector<stage> single;
+  single.push_back({Plan::create_instance("S1",
+                                          one.at(0),
+                                          joined(customers({share_of(tpch().customer(), 0, 1)}),
+                                                 orders({share_of(tpch().orders(), 0, 1)}))
+                                            .output("result")
+                                            .value())
+                      .value(),
+                    0,
+                    false});
+  check_rows(run_stages(single, 1, {}, 133), expected);
+
+  // On 4 workers, as a shuffle join: both inputs are hashed on the customer key to 4 joins that
+  // sort, gathered to the root, which sorts again.
+  auto const customer_scans = WorkerSet::create("customer", 4).value();
+  auto const order_scans    = WorkerSet::create("orders", 4).value();
+  auto const joins          = WorkerSet::create("join", 4).value();
+  auto const root           = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> probe;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = customers({share_of(tpch().customer(), worker, 4)});
+    probe           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             customer_scans.at(worker),
+                             rows.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> build;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = orders({share_of(tpch().orders(), worker, 4)});
+    build           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             order_scans.at(worker),
+                             rows.exchange_sink(2, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> sorted;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = joined(PlanNode::exchange_source(1, *probe, customer_scans, "S1").value(),
+                             PlanNode::exchange_source(2, *build, order_scans, "S2").value());
+    sorted          = rows.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S3", joins.at(worker), rows.exchange_sink(3, Exchange::gather(root), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result =
+    PlanNode::exchange_source(3, *sorted, joins, "S3").value().sort(order).value();
+  stages.push_back(
+    {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 0, true});
+  check_rows(
+    run_stages(
+      stages,
+      4,
+      {{"customer", {0, 1, 2, 3}}, {"orders", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {0}}},
+      134),
+    expected);
 }
 
 TEST_CASE("a lowered Int32 column is compared with a literal, grouped by and sorted by",

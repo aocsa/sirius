@@ -611,6 +611,73 @@ TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks b
   CHECK_FALSE(counted.choose(counted, counted).has_value());
 }
 
+TEST_CASE("A C++ left outer join, IS NULL and NOT state the customers of TPC-H query 13",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field customer_fields[] = {{"c_custkey", DataType::int64, false}};
+  Field order_fields[]    = {{"o_custkey", DataType::int64, false},
+                             {"o_orderkey", DataType::int64, false},
+                             {"o_comment", DataType::string, true}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto customer =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_fields).value())
+      .value();
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_fields).value()).value();
+  // A NOT LIKE is the opposite of a LIKE: NULL where the comment is.
+  auto plain = orders.column(2).value().like("%special%requests%").value().not_().value();
+  CHECK(plain.type() == DataType::boolean);
+  CHECK(plain.nullable());
+  std::size_t key[] = {0};
+  Measure count[]   = {{AggregateFunction::count, 1, "cnt"}};
+  auto counts = orders.filter(plain).value().aggregate(AggregatePhase::single, key, count).value();
+  CHECK_FALSE(counts.schema().field(1).value().nullable);
+
+  // Every customer, with the count of its orders or a NULL: the build's columns are nullable.
+  auto joined = customer.hash_join(counts, key, key, JoinType::left_outer).value();
+  REQUIRE(joined.schema().size() == 3);
+  CHECK_FALSE(joined.schema().field(0).value().nullable);
+  CHECK(joined.schema().field(1).value().nullable);
+  CHECK(joined.schema().field(2).value().name == "cnt");
+  CHECK(joined.schema().field(2).value().nullable);
+  auto missing = joined.column(2).value().is_null().value();
+  CHECK(missing.type() == DataType::boolean);
+  CHECK_FALSE(missing.nullable());
+  auto c_count =
+    missing.choose(Expression::literal_int64(0).value(), joined.column(2).value()).value();
+  NamedExpression columns[] = {{"c_custkey", joined.column(0).value()}, {"c_count", c_count}};
+  CHECK(Plan::from_root(joined.project(columns).value()).value().describe().value() ==
+        "e0 = $0\n"
+        "e3 = $2\n"
+        "e2 = e3 IS NULL\n"
+        "e4 = 0\n"
+        "e5 = $2\n"
+        "e1 = CASE WHEN e2 THEN e4 ELSE e5 END\n"
+        "e8 = $2\n"
+        "e7 = e8 LIKE \"%special%requests%\"\n"
+        "e6 = NOT e7\n"
+        "Project [c_custkey := e0, c_count := e1]\n"
+        "└─ HashJoin left_outer [c_custkey] = build [o_custkey]\n"
+        "   ├─ Scan customer [c_custkey]  shards=explicit_splits\n"
+        "   └─ Aggregate single keys=[o_custkey] measures=[count(o_orderkey)]\n"
+        "      └─ Filter(e6)\n"
+        "         └─ Scan orders [o_custkey, o_orderkey, o_comment]  shards=explicit_splits\n");
+
+  // Only a Boolean has an opposite, a left outer join builds no runtime filter, and the names
+  // of its build side are in its output.
+  auto refused = orders.column(1).value().not_();
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK(refused.error().message == "Not input is not Boolean");
+  RuntimeFilter built[] = {{5, 0}};
+  auto filtering        = customer.hash_join(counts, key, key, JoinType::left_outer, built);
+  REQUIRE_FALSE(filtering.has_value());
+  CHECK(filtering.error().code == ErrorCode::invalid_argument);
+  CHECK(filtering.error().message == "A left outer join builds no runtime filter");
+  CHECK_FALSE(customer.hash_join(customer, key, key, JoinType::left_outer).has_value());
+}
+
 TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_plan][plan]")
 {
   using namespace sirius;

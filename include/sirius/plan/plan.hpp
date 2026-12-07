@@ -68,14 +68,16 @@ enum class AggregatePhase : sirius_aggregate_phase {
   final   = SIRIUS_AGGREGATE_FINAL,
   single  = SIRIUS_AGGREGATE_SINGLE
 };
-/// The rows PlanNode::hash_join() returns: inner gives the pairs of rows with equal keys, and
-/// left_semi each probe row that has a match in the build input, one time.
+/// The rows PlanNode::hash_join() returns: inner gives the pairs of rows with equal keys,
+/// left_semi each probe row that has a match in the build input, one time, and left_outer each
+/// probe row with each of its matches, or one time with NULL build columns if it has none.
 /// @code{.cpp}
 /// auto type = sirius::JoinType::left_semi;
 /// @endcode
 enum class JoinType : sirius_join_type {
-  inner     = SIRIUS_JOIN_INNER,
-  left_semi = SIRIUS_JOIN_LEFT_SEMI
+  inner      = SIRIUS_JOIN_INNER,
+  left_semi  = SIRIUS_JOIN_LEFT_SEMI,
+  left_outer = SIRIUS_JOIN_LEFT_OUTER
 };
 /// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
 /// Int64 or Float64 input column, min and max give the least and the greatest value of one,
@@ -491,6 +493,33 @@ class Expression {
     return Expression(result);
   }
 
+  /// Whether this expression, of any type, is NULL: a Boolean that is never NULL.
+  /// @code{.cpp}
+  /// auto missing = count->is_null();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> is_null() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_is_null(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
+  /// The opposite of this Boolean expression, NULL where this expression is NULL: over a
+  /// like(), a NOT LIKE.
+  /// @code{.cpp}
+  /// auto plain = comment->like("%special%requests%")->not_();
+  /// @endcode
+  [[nodiscard]] std::expected<Expression, Error> not_() const noexcept
+  {
+    sirius_expression* result = nullptr;
+    sirius_error* diagnostic  = nullptr;
+    const auto status         = sirius_expression_not(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return Expression(result);
+  }
+
   /// The calendar year of this Date expression: an Int64, nullable as this expression is.
   /// @code{.cpp}
   /// auto order_year = order_date->year();
@@ -837,14 +866,16 @@ class PlanNode {
   /// Hash join of this node, the probe side, with @p build, whose rows make the hash table.
   /// An inner join gives the row pairs with equal, non-NULL keys: this node's columns, then
   /// the build's. A left semi join gives each row of this node that has such a match, one
-  /// time: this node's columns only. The sides are not swapped. Key spans of different sizes
-  /// or no key, a key out of range, keys of different types, or, for an inner join, a column
-  /// name on both sides returns ErrorCode::invalid_argument.
+  /// time: this node's columns only. A left outer join gives the inner join's rows and each
+  /// row of this node without a match, one time, with NULL build columns: the inner join's
+  /// columns, the build's nullable. The sides are not swapped. Key spans of different sizes
+  /// or no key, a key out of range, keys of different types, or, where the build's columns
+  /// are in the output, a column name on both sides returns ErrorCode::invalid_argument.
   ///
   /// The join builds each of @p filters from the build input's values of the key at the
   /// filter's column, for the scans of this node that name the same id
-  /// (scan_parquet_splits()). A column that is not a key position or an id named twice returns
-  /// ErrorCode::invalid_argument.
+  /// (scan_parquet_splits()). A column that is not a key position, an id named twice, or a
+  /// filter on a left outer join, which builds none, returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, order_key, line_key);

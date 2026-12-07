@@ -135,6 +135,14 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     return std::make_unique<ast::node>(
       ast::unary_op{ast::unary_op::kind::op_is_not_null, to_ast(*tested->input)});
   }
+  if (auto tested = std::get_if<ir::is_null>(&expression.value)) {
+    return std::make_unique<ast::node>(
+      ast::unary_op{ast::unary_op::kind::op_is_null, to_ast(*tested->input)});
+  }
+  if (auto negated = std::get_if<ir::negation>(&expression.value)) {
+    return std::make_unique<ast::node>(
+      ast::unary_op{ast::unary_op::kind::op_not, to_ast(*negated->input)});
+  }
   if (auto extracted = std::get_if<ir::year>(&expression.value)) {
     std::vector<std::unique_ptr<ast::node>> arguments;
     arguments.push_back(to_ast(*extracted->input));
@@ -724,13 +732,15 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     auto filter_plan = publish_plan(*join, probe_filters, scans, build);
     build.filters.merge(build_filters);
     build.filters.merge(probe_filters);
+    constexpr std::array types{
+      duckdb::JoinType::INNER, duckdb::JoinType::SEMI, duckdb::JoinType::LEFT};
     // children[0] probes and children[1] builds: the sides stay as the plan states them.
     auto joined = planner::make_hash_join(
       output,
       std::move(probe),
       std::move(built),
       std::move(conditions),
-      join->type == SIRIUS_JOIN_INNER ? duckdb::JoinType::INNER : duckdb::JoinType::SEMI,
+      types[join->type - SIRIUS_JOIN_INNER],
       params,
       {.dynamic_filter_plan       = std::move(filter_plan),
        .dynamic_filter_stats_sink = &build.sirius.get_dynamic_filter_stats()});
