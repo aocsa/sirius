@@ -93,7 +93,9 @@ A stage that has every row of each group, as one whose input is hashed on the ke
 state the aggregation in one phase from the raw rows: `AggregatePhase::single`. An aggregate
 with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
 sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
-greatest value of an Int64 or Float64 column.
+greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts the values of
+such a column that are not NULL: over a `choose()` whose other choice is
+`Expression::literal_null()`, the rows that meet a condition.
 
 `PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
 table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that

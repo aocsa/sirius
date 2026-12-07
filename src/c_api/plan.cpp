@@ -125,6 +125,8 @@ std::string expression_text(const sirius_expression& expression,
     value = "date '" + date_text(literal->days) + "'";
   } else if (auto literal = std::get_if<std::string>(&expression.value)) {
     value = quoted(*literal);
+  } else if (std::holds_alternative<null_literal>(expression.value)) {
+    value = "NULL";
   } else if (auto both = std::get_if<logical>(&expression.value)) {
     auto left  = expression_text(*both->left, ids, definitions);
     auto right = expression_text(*both->right, ids, definitions);
@@ -283,7 +285,7 @@ std::string node_text(const sirius_plan_node& node,
   std::string measures;
   for (const auto& measure : value.measures) {
     if (!measures.empty()) { measures += ", "; }
-    constexpr std::array functions{"sum", "avg", "min", "max"};
+    constexpr std::array functions{"sum", "avg", "min", "max", "count"};
     measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
                   ? "count(*)"
                   : std::string(functions[measure.function - SIRIUS_AGGREGATE_SUM]) + "(" +
@@ -564,6 +566,15 @@ sirius_status sirius_expression_literal_string(const char* text,
     return new sirius_expression(SIRIUS_TYPE_STRING, false, {}, std::move(value), 1);
   });
 }
+sirius_status sirius_expression_literal_null(sirius_data_type type,
+                                             sirius_expression** out_expression,
+                                             sirius_error** out_error) noexcept
+{
+  return create(out_expression, out_error, [&] {
+    require(type >= SIRIUS_TYPE_BOOLEAN && type <= SIRIUS_TYPE_INT32, "Unsupported literal type");
+    return new sirius_expression(type, true, {}, null_literal{}, 1);
+  });
+}
 namespace {
 /// The scope and depth of an expression over @p left and @p right.
 std::pair<owner<sirius_plan_node>, size_t> combined(const sirius_expression* left,
@@ -789,12 +800,15 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
     }
     for (size_t i = 0; i < measure_count; ++i) {
       const auto& measure = measures[i];
-      require(
-        measure.function >= SIRIUS_AGGREGATE_COUNT_STAR && measure.function <= SIRIUS_AGGREGATE_MAX,
-        "Unknown aggregate function");
+      require(measure.function >= SIRIUS_AGGREGATE_COUNT_STAR &&
+                measure.function <= SIRIUS_AGGREGATE_COUNT,
+              "Unknown aggregate function");
       bool averages = measure.function == SIRIUS_AGGREGATE_AVG;
+      bool counts   = measure.function == SIRIUS_AGGREGATE_COUNT_STAR ||
+                    measure.function == SIRIUS_AGGREGATE_COUNT;
       // Only a count of rows reads no column: every other measure reads one, the Int64 states
-      // of a count or the Int64 or Float64 input or states of a sum, a min or a max.
+      // of a count or the Int64 or Float64 input of a count of values, or the input or states
+      // of a sum, a min or a max.
       bool counts_rows =
         measure.function == SIRIUS_AGGREGATE_COUNT_STAR && phase != SIRIUS_AGGREGATE_FINAL;
       sirius_data_type type = SIRIUS_TYPE_INT64;
@@ -809,10 +823,10 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                      columns[measure.column + 1].type == SIRIUS_TYPE_INT64),
                   "Average state has no Int64 count after its sum");
         } else {
-          bool counts = measure.function == SIRIUS_AGGREGATE_COUNT_STAR;
-          require(
-            type == SIRIUS_TYPE_INT64 || (type == SIRIUS_TYPE_FLOAT64 && !counts),
-            counts ? "Measure column is not Int64" : "Measure column is not Int64 or Float64");
+          bool state = counts && phase == SIRIUS_AGGREGATE_FINAL;
+          require(type == SIRIUS_TYPE_INT64 || (type == SIRIUS_TYPE_FLOAT64 && !state),
+                  state ? "Measure column is not Int64" : "Measure column is not Int64 or Float64");
+          if (counts) { type = SIRIUS_TYPE_INT64; }
         }
       }
       auto name = bytes(measure.name, measure.name_size);
@@ -820,7 +834,7 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
       require(names.insert(name).second, "Duplicate output column name");
       value.measures.push_back({measure.function, counts_rows ? 0 : measure.column});
       auto count = name + ".count";
-      output.push_back({std::move(name), type, measure.function != SIRIUS_AGGREGATE_COUNT_STAR});
+      output.push_back({std::move(name), type, !counts});
       if (averages && phase == SIRIUS_AGGREGATE_PARTIAL) {
         require(names.insert(count).second, "Duplicate output column name");
         output.push_back({std::move(count), SIRIUS_TYPE_INT64, false});

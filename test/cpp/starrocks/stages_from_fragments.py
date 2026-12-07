@@ -38,6 +38,9 @@ An INT column is an int32. An integer literal is an int64, or an int32 where it 
 with an int32.
 The year of a date is an int64, though the frontend types it SMALLINT: a column has the type of
 the expression that computes it, so the columns, keys and exchanges that carry a year are int64.
+A NULL literal has the type the frontend gives it.
+A count of an expression ("count") counts its values that are not NULL. A count that merges is
+a "count_star" over its states, whichever count they are of.
 
 A runtime filter is written where it is local: a join filter that a hash join builds from one of
 its build keys for one scan under its probe child, in the same fragment, which applies it to one
@@ -344,6 +347,12 @@ def translate_expr(tree, cols, where):
         need(0)
         t, value = literal(node, kind, where)
         return {"e": "lit", "type": t, "value": value}, t, False
+
+    if kind == "NULL_LITERAL":
+        only(node, where, base, IGNORED_EXPR)
+        need(0)
+        t = column_type(node["type_"], where)
+        return {"e": "null", "type": t}, t, True
 
     if kind == "BINARY_PRED":
         only(node, where, base | {"opcode"}, IGNORED_EXPR)
@@ -1085,9 +1094,7 @@ class Translator:
         ]
         measures = []
         for (name, _, args, at), slot in zip(functions, measure_slots):
-            if name == "count":
-                if args:
-                    die(f"{at}: count of a column is not supported, only count(*)")
+            if name == "count" and not args:
                 measures.append(("count_star", None, f"count_{slot}"))
                 continue
             if len(args) != 1:
@@ -1139,7 +1146,9 @@ class Translator:
                 out_cols.append(column(name, "int64", False, slot))
                 continue
             out_measures.append({"fn": fn, "column": position[at_wanted], "name": name})
-            if fn != "avg":
+            if fn == "count":
+                out_cols.append(column(name, "int64", False, slot))
+            elif fn != "avg":
                 out_cols.append(column(name, wanted[at_wanted][1], True, slot))
             else:
                 out_cols.append(column(name, "float64", True, slot))
@@ -1813,6 +1822,8 @@ def show_expr(expr, names):
             day = datetime.date(1970, 1, 1) + datetime.timedelta(days=expr["value"])
             return f"date'{day.isoformat()}'({expr['value']})"
         return json.dumps(expr["value"]) + ("" if expr["type"] != "int64" else "i")
+    if kind == "null":
+        return f"null({expr['type']})"
     if kind == "case":
         return (
             f"case({show_expr(expr['when'], names)} ? {show_expr(expr['then'], names)} : "

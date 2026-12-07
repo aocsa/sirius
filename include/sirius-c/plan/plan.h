@@ -226,6 +226,18 @@ SIRIUS_EXPORT sirius_status sirius_expression_literal_string(const char* text,
                                                              sirius_expression** out_expression,
                                                              sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** Create a NULL literal of a stated type with no input scope, as the choice of a
+ * sirius_expression_case() that gives no value. The result is nullable. out_expression must
+ * not be NULL.
+ * @code{.c}
+ * sirius_expression *none = NULL;
+ * sirius_status status = sirius_expression_literal_null(SIRIUS_TYPE_INT64, &none, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_literal_null(sirius_data_type type,
+                                                           sirius_expression** out_expression,
+                                                           sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of a logical connective. */
 typedef uint32_t sirius_logical;
 enum { SIRIUS_LOGICAL_AND = 0, SIRIUS_LOGICAL_OR = 1 };
@@ -372,7 +384,8 @@ enum {
   SIRIUS_AGGREGATE_SUM        = 2,
   SIRIUS_AGGREGATE_AVG        = 3,
   SIRIUS_AGGREGATE_MIN        = 4,
-  SIRIUS_AGGREGATE_MAX        = 5
+  SIRIUS_AGGREGATE_MAX        = 5,
+  SIRIUS_AGGREGATE_COUNT      = 6
 };
 /** Fixed-width selector of the half of a two-phase aggregation a node computes, or of the
  * whole of it: SIRIUS_AGGREGATE_SINGLE computes final values from raw rows in one stage. A host
@@ -384,13 +397,14 @@ enum { SIRIUS_AGGREGATE_PARTIAL = 1, SIRIUS_AGGREGATE_FINAL = 2, SIRIUS_AGGREGAT
  *
  * In the partial phase, COUNT_STAR counts the rows of a group and ignores column, SUM adds the
  * Int64 or Float64 input column at column, MIN and MAX give the least and the greatest value of
- * one, and AVG reads a Float64 one. In the final phase, column is the input column that holds
- * the measure's partial state, and the states of a group are merged. A COUNT_STAR is Int64 and
- * not nullable; a SUM, a MIN and a MAX have their column's type and are nullable. An AVG is
- * Float64 and nullable: its partial phase gives its sum under the measure's name and its Int64
- * count under `<name>.count`, and its final phase reads the sum at column and the count after
- * it. In the single phase a measure reads its input as in the partial phase and gives its final
- * value: an AVG is one column.
+ * one, COUNT counts the values of one that are not NULL, and AVG reads a Float64 one. In the
+ * final phase, column is the input column that holds the measure's partial state, and the
+ * states of a group are merged. A COUNT_STAR and a COUNT are Int64 and not nullable, and their
+ * state is that count; a SUM, a MIN and a MAX have their column's type and are nullable. An AVG
+ * is Float64 and nullable: its partial phase gives its sum under the measure's name and its
+ * Int64 count under `<name>.count`, and its final phase reads the sum at column and the count
+ * after it. In the single phase a measure reads its input as in the partial phase and gives its
+ * final value: an AVG is one column.
  */
 typedef struct sirius_measure {
   sirius_aggregate_function function;

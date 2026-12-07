@@ -1024,7 +1024,7 @@ TEST_CASE("C min and max measures have their column's type, and their state is o
         "└─ Aggregate partial keys=[part] measures=[min(cost), max(part)]\n"
         "   └─ Scan partsupp [part, cost, size]  shards=explicit_splits\n");
 
-  // No min or max of an Int32, and no sixth function.
+  // No min or max of an Int32, and no seventh function.
   for (sirius_aggregate_function function : {SIRIUS_AGGREGATE_MIN, SIRIUS_AGGREGATE_MAX}) {
     const sirius_measure of_int32 = {function, 2, "m", 1};
     sirius_error* error           = nullptr;
@@ -1036,11 +1036,118 @@ TEST_CASE("C min and max measures have their column's type, and their state is o
           "Measure column is not Int64 or Float64");
     sirius_error_destroy(error);
   }
-  const sirius_measure unknown = {SIRIUS_AGGREGATE_MAX + 1, 1, "m", 1};
+  const sirius_measure unknown = {SIRIUS_AGGREGATE_COUNT + 1, 1, "m", 1};
   CHECK(sirius_plan_aggregate(
           leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, &unknown, 1, &out, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
   CHECK(out == nullptr);
+}
+
+TEST_CASE("C count measures count the values of a column, and a NULL literal states its type",
+          "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"order", 5, SIRIUS_TYPE_INT64, 1},
+                                 {"supplier", 8, SIRIUS_TYPE_INT64, 0},
+                                 {"price", 5, SIRIUS_TYPE_FLOAT64, 1},
+                                 {"late", 4, SIRIUS_TYPE_BOOLEAN, 0},
+                                 {"name", 4, SIRIUS_TYPE_STRING, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 5, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* out         = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            "lines", 5, &split, 1, columns.get(), nullptr, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle leaf(out, sirius_plan_node_release);
+
+  // A NULL has no scope and is nullable, and so is the CASE that chooses it.
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_INT64, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle none(raw, sirius_expression_release);
+  CHECK(sirius_expression_type(none.get()) == SIRIUS_TYPE_INT64);
+  CHECK(sirius_expression_nullable(none.get()) == 1);
+  auto supplier = column(leaf.get(), 1);
+  REQUIRE(sirius_expression_case(
+            column(leaf.get(), 3).get(), supplier.get(), none.get(), &raw, nullptr) ==
+          SIRIUS_SUCCESS);
+  expression_handle late_supplier(raw, sirius_expression_release);
+  CHECK(sirius_expression_type(late_supplier.get()) == SIRIUS_TYPE_INT64);
+  CHECK(sirius_expression_nullable(supplier.get()) == 0);
+  CHECK(sirius_expression_nullable(late_supplier.get()) == 1);
+  auto order                              = column(leaf.get(), 0);
+  auto price                              = column(leaf.get(), 2);
+  const sirius_named_expression outputs[] = {{order.get(), "order", 5},
+                                             {late_supplier.get(), "late_supplier", 13},
+                                             {price.get(), "price", 5}};
+  REQUIRE(sirius_plan_project(leaf.get(), outputs, 3, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle projected(out, sirius_plan_node_release);
+
+  const size_t key                = 0;
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_COUNT, 1, "late_lines", 10},
+                                     {SIRIUS_AGGREGATE_COUNT, 2, "prices", 6}};
+  REQUIRE(sirius_plan_aggregate(
+            projected.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, measures, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle partial(out, sirius_plan_node_release);
+  // A count is an Int64 that is never NULL, whatever it counts, and so is its state.
+  auto* state = sirius_plan_node_schema(partial.get());
+  REQUIRE(sirius_schema_field_count(state) == 3);
+  for (size_t i : {1, 2}) {
+    sirius_field observed{};
+    REQUIRE(sirius_schema_field(state, i, &observed, nullptr) == SIRIUS_SUCCESS);
+    CHECK(observed.type == SIRIUS_TYPE_INT64);
+    CHECK(observed.nullable == 0);
+  }
+  REQUIRE(sirius_plan_aggregate(
+            partial.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, measures, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle final(out, sirius_plan_node_release);
+  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
+        "e0 = $0\n"
+        "e2 = $3\n"
+        "e3 = $1\n"
+        "e4 = NULL\n"
+        "e1 = CASE WHEN e2 THEN e3 ELSE e4 END\n"
+        "e5 = $2\n"
+        "Aggregate final keys=[order] measures=[count(late_lines), count(prices)]\n"
+        "└─ Aggregate partial keys=[order] measures=[count(late_supplier), count(price)]\n"
+        "   └─ Project [order := e0, late_supplier := e1, price := e5]\n"
+        "      └─ Scan lines [order, supplier, price, late, name]  shards=explicit_splits\n");
+
+  // No count of a String, and no state of a count that is not an Int64.
+  auto refusal = [&](sirius_aggregate_phase phase, size_t counted) {
+    const sirius_measure measure = {SIRIUS_AGGREGATE_COUNT, counted, "m", 1};
+    sirius_error* error          = nullptr;
+    CHECK(sirius_plan_aggregate(leaf.get(), phase, nullptr, 0, &measure, 1, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  CHECK(refusal(SIRIUS_AGGREGATE_PARTIAL, 4) == "Measure column is not Int64 or Float64");
+  CHECK(refusal(SIRIUS_AGGREGATE_FINAL, 2) == "Measure column is not Int64");
+  CHECK(refusal(SIRIUS_AGGREGATE_SINGLE, 5) == "Measure column is out of range");
+
+  // A NULL has one of the types a column has.
+  for (sirius_data_type type : {0, SIRIUS_TYPE_INT32 + 1}) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_expression_literal_null(type, &raw, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(raw == nullptr);
+    REQUIRE(error != nullptr);
+    CHECK(std::string(sirius_error_message(error), sirius_error_message_size(error)) ==
+          "Unsupported literal type");
+    sirius_error_destroy(error);
+  }
+  CHECK(sirius_expression_literal_null(SIRIUS_TYPE_STRING, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  // A CASE does not coerce a NULL of another type.
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_FLOAT64, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle no_price(raw, sirius_expression_release);
+  CHECK(sirius_expression_case(
+          column(leaf.get(), 3).get(), supplier.get(), no_price.get(), &raw, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
 }
 
 TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but not a measure",

@@ -163,12 +163,18 @@ TEST_CASE("an instance plan lowers to exchange edges and refuses what it cannot 
   CHECK_THROWS_WITH(lower_instance_plan(*unordered.c_plan(), bindings),
                     ContainsSubstring("keys are not its first input columns"));
 
-  // A min and a max are one state each, as a count is: theirs follow the keys in measure order.
-  Field extremes[]   = {{"l_returnflag", DataType::string, true},
-                        {"least", DataType::float64, true},
-                        {"most", DataType::float64, true}};
-  Measure in_order[] = {{AggregateFunction::min, 1, "least"}, {AggregateFunction::max, 2, "most"}};
-  Measure swapped[]  = {{AggregateFunction::max, 2, "most"}, {AggregateFunction::min, 1, "least"}};
+  // A min, a max and a count of a column are one state each, as a count of rows is: theirs
+  // follow the keys in measure order.
+  Field extremes[]           = {{"l_returnflag", DataType::string, true},
+                                {"least", DataType::float64, true},
+                                {"most", DataType::float64, true},
+                                {"late", DataType::int64, false}};
+  Measure in_order[]         = {{AggregateFunction::min, 1, "least"},
+                                {AggregateFunction::max, 2, "most"},
+                                {AggregateFunction::count, 3, "late"}};
+  Measure swapped[]          = {{AggregateFunction::max, 2, "most"},
+                                {AggregateFunction::min, 1, "least"},
+                                {AggregateFunction::count, 3, "late"}};
   auto const merged_extremes = [&](std::span<const Measure> measures) {
     return Plan::create_instance(
              "S2",

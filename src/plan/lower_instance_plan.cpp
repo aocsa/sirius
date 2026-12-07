@@ -141,6 +141,7 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     return std::make_unique<ast::node>(
       ast::function_call{sirius::function_id::year, std::move(arguments), std::move(type)});
   }
+  // A NULL literal has no value to take: the constant stays the NULL it starts as.
   sirius::value literal;
   if (auto value = std::get_if<int64_t>(&expression.value)) {
     literal = *value;
@@ -152,8 +153,8 @@ std::unique_ptr<ast::node> to_ast(const sirius_expression& expression)
     literal = *value;
   } else if (auto value = std::get_if<ir::date>(&expression.value)) {
     literal = sirius::date_value{value->days};
-  } else {
-    literal = std::get<std::string>(expression.value);
+  } else if (auto value = std::get_if<std::string>(&expression.value)) {
+    literal = *value;
   }
   return std::make_unique<ast::node>(ast::constant{std::move(literal), std::move(type)});
 }
@@ -522,7 +523,8 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
                                    sirius::aggregate_id::sum,
                                    sirius::aggregate_id::avg,
                                    sirius::aggregate_id::min,
-                                   sirius::aggregate_id::max};
+                                   sirius::aggregate_id::max,
+                                   sirius::aggregate_id::count};
     auto function = functions[measure.function - SIRIUS_AGGREGATE_COUNT_STAR];
     if (measure.function != SIRIUS_AGGREGATE_COUNT_STAR) {
       arguments.push_back(column(in, measure.column));

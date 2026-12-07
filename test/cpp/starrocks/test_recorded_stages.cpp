@@ -159,6 +159,7 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
     if (type == "bool") { return ok(Expression::literal_boolean(yyjson_get_bool(value))); }
     fail("unknown literal type '" + type + "'");
   }
+  if (kind == "null") { return ok(Expression::literal_null(type_of(text(e, "type")))); }
   if (kind == "case") {
     return ok(
       expression(member(e, "when"), input)
@@ -247,10 +248,11 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     std::vector<Measure> measures;
     for (auto* measure : list(n, "measures")) {
       auto const fn = text(measure, "fn");
-      auto function = fn == "sum"   ? AggregateFunction::sum
-                      : fn == "avg" ? AggregateFunction::avg
-                      : fn == "min" ? AggregateFunction::min
-                      : fn == "max" ? AggregateFunction::max
+      auto function = fn == "sum"     ? AggregateFunction::sum
+                      : fn == "avg"   ? AggregateFunction::avg
+                      : fn == "min"   ? AggregateFunction::min
+                      : fn == "max"   ? AggregateFunction::max
+                      : fn == "count" ? AggregateFunction::count
                       : fn == "count_star"
                         ? AggregateFunction::count_star
                         : (fail("unknown aggregate '" + fn + "'"), AggregateFunction::sum);

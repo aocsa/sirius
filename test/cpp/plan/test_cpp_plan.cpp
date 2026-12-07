@@ -401,6 +401,59 @@ TEST_CASE("A C++ min and max have their column's type in every phase", "[cpp_pla
   CHECK_FALSE(scan.aggregate(AggregatePhase::partial, keys, of_int32).has_value());
 }
 
+TEST_CASE("A C++ count of a CASE without a value states the late lines of TPC-H query 21",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"l_orderkey", DataType::int64, true},
+                        {"l_suppkey", DataType::int64, false},
+                        {"l_commitdate", DataType::date, true},
+                        {"l_receiptdate", DataType::date, true}};
+  ScanSplit splits[] = {{"lineitem.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  auto none = Expression::literal_null(DataType::int64).value();
+  CHECK(none.type() == DataType::int64);
+  CHECK(none.nullable());
+  auto late = scan.column(3).value().compare(Comparison::greater, scan.column(2).value()).value();
+  auto late_supplier = late.choose(scan.column(1).value(), none).value();
+  CHECK(late_supplier.type() == DataType::int64);
+  CHECK(late_supplier.nullable());
+  NamedExpression columns[] = {{"l_orderkey", scan.column(0).value()},
+                               {"late_supplier", late_supplier}};
+  std::size_t keys[]        = {0};
+  Measure measures[]        = {{AggregateFunction::count, 1, "late_lines"}};
+  auto partial =
+    scan.project(columns).value().aggregate(AggregatePhase::partial, keys, measures).value();
+  CHECK(partial.schema().field(1).value().type == DataType::int64);
+  CHECK_FALSE(partial.schema().field(1).value().nullable);
+  // The state is the count, which the final phase reads at its position.
+  auto final_rows = partial.aggregate(AggregatePhase::final, keys, measures).value();
+  CHECK_FALSE(final_rows.schema().field(1).value().nullable);
+  CHECK(Plan::from_root(final_rows).value().describe().value() ==
+        "e0 = $0\n"
+        "e3 = $3\n"
+        "e4 = $2\n"
+        "e2 = e3 > e4\n"
+        "e5 = $1\n"
+        "e6 = NULL\n"
+        "e1 = CASE WHEN e2 THEN e5 ELSE e6 END\n"
+        "Aggregate final keys=[l_orderkey] measures=[count(late_lines)]\n"
+        "└─ Aggregate partial keys=[l_orderkey] measures=[count(late_supplier)]\n"
+        "   └─ Project [l_orderkey := e0, late_supplier := e1]\n"
+        "      └─ Scan lineitem [l_orderkey, l_suppkey, l_commitdate, l_receiptdate]  "
+        "shards=explicit_splits\n");
+
+  // No count of a Date, no NULL of an unknown type, and no CASE between two types.
+  Measure of_date[] = {{AggregateFunction::count, 2, "dates"}};
+  CHECK_FALSE(scan.aggregate(AggregatePhase::partial, keys, of_date).has_value());
+  auto unknown = Expression::literal_null(static_cast<DataType>(0));
+  REQUIRE_FALSE(unknown.has_value());
+  CHECK(unknown.error().code == ErrorCode::invalid_argument);
+  CHECK_FALSE(late.choose(scan.column(1).value(), Expression::literal_null(DataType::date).value())
+                .has_value());
+}
+
 TEST_CASE("A C++ one-phase aggregate gives final values, and an Int32 is a key and a join key",
           "[cpp_plan][plan]")
 {
