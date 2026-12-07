@@ -977,6 +977,72 @@ TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][pl
         SIRIUS_INVALID_ARGUMENT);
 }
 
+TEST_CASE("C min and max measures have their column's type, and their state is one column",
+          "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"part", 4, SIRIUS_TYPE_INT64, 1},
+                                 {"cost", 4, SIRIUS_TYPE_FLOAT64, 0},
+                                 {"size", 4, SIRIUS_TYPE_INT32, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* out         = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            "partsupp", 8, &split, 1, columns.get(), nullptr, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle leaf(out, sirius_plan_node_release);
+
+  const size_t key                = 0;
+  const sirius_measure measures[] = {{SIRIUS_AGGREGATE_MIN, 1, "least", 5},
+                                     {SIRIUS_AGGREGATE_MAX, 0, "last", 4}};
+  REQUIRE(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, measures, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle partial(out, sirius_plan_node_release);
+  // A group without a value has none, whatever its column declares.
+  auto* state = sirius_plan_node_schema(partial.get());
+  REQUIRE(sirius_schema_field_count(state) == 3);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(state, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "least");
+  CHECK(observed.type == SIRIUS_TYPE_FLOAT64);
+  CHECK(observed.nullable == 1);
+  REQUIRE(sirius_schema_field(state, 2, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "last");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+
+  // The final phase takes the least of the least values and the greatest of the greatest.
+  const sirius_measure merged[] = {{SIRIUS_AGGREGATE_MIN, 1, "least", 5},
+                                   {SIRIUS_AGGREGATE_MAX, 2, "last", 4}};
+  REQUIRE(sirius_plan_aggregate(
+            partial.get(), SIRIUS_AGGREGATE_FINAL, &key, 1, merged, 2, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle final(out, sirius_plan_node_release);
+  CHECK(sirius_schema_field_count(sirius_plan_node_schema(final.get())) == 3);
+  CHECK(std::string(sirius_plan_describe(plan(final.get()).get())) ==
+        "Aggregate final keys=[part] measures=[min(least), max(last)]\n"
+        "└─ Aggregate partial keys=[part] measures=[min(cost), max(part)]\n"
+        "   └─ Scan partsupp [part, cost, size]  shards=explicit_splits\n");
+
+  // No min or max of an Int32, and no sixth function.
+  for (sirius_aggregate_function function : {SIRIUS_AGGREGATE_MIN, SIRIUS_AGGREGATE_MAX}) {
+    const sirius_measure of_int32 = {function, 2, "m", 1};
+    sirius_error* error           = nullptr;
+    CHECK(sirius_plan_aggregate(
+            leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, &of_int32, 1, &out, &error) ==
+          SIRIUS_INVALID_ARGUMENT);
+    REQUIRE(error != nullptr);
+    CHECK(std::string(sirius_error_message(error), sirius_error_message_size(error)) ==
+          "Measure column is not Int64 or Float64");
+    sirius_error_destroy(error);
+  }
+  const sirius_measure unknown = {SIRIUS_AGGREGATE_MAX + 1, 1, "m", 1};
+  CHECK(sirius_plan_aggregate(
+          leaf.get(), SIRIUS_AGGREGATE_SINGLE, nullptr, 0, &unknown, 1, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+}
+
 TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but not a measure",
           "[public_plan][plan]")
 {

@@ -91,7 +91,9 @@ ExchangeSink x4 gather -> S3 [frag0#0]
 
 A stage that has every row of each group, as one whose input is hashed on the keys has, can
 state the aggregation in one phase from the raw rows: `AggregatePhase::single`. An aggregate
-with keys and no measure gives the distinct keys, in any phase.
+with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
+sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
+greatest value of an Int64 or Float64 column.
 
 `PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
 table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that

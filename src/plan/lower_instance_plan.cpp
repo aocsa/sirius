@@ -518,10 +518,13 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
   auto output = aggregate.keys.size();
   for (const auto& measure : aggregate.measures) {
     std::vector<std::unique_ptr<ast::node>> arguments;
-    auto function = sirius::aggregate_id::count_star;
+    constexpr std::array functions{sirius::aggregate_id::count_star,
+                                   sirius::aggregate_id::sum,
+                                   sirius::aggregate_id::avg,
+                                   sirius::aggregate_id::min,
+                                   sirius::aggregate_id::max};
+    auto function = functions[measure.function - SIRIUS_AGGREGATE_COUNT_STAR];
     if (measure.function != SIRIUS_AGGREGATE_COUNT_STAR) {
-      function = measure.function == SIRIUS_AGGREGATE_SUM ? sirius::aggregate_id::sum
-                                                          : sirius::aggregate_id::avg;
       arguments.push_back(column(in, measure.column));
     }
     measures.push_back(std::make_unique<ast::node>(ast::aggregate{

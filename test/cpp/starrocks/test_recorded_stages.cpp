@@ -249,6 +249,8 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
       auto const fn = text(measure, "fn");
       auto function = fn == "sum"   ? AggregateFunction::sum
                       : fn == "avg" ? AggregateFunction::avg
+                      : fn == "min" ? AggregateFunction::min
+                      : fn == "max" ? AggregateFunction::max
                       : fn == "count_star"
                         ? AggregateFunction::count_star
                         : (fail("unknown aggregate '" + fn + "'"), AggregateFunction::sum);

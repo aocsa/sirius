@@ -283,9 +283,10 @@ std::string node_text(const sirius_plan_node& node,
   std::string measures;
   for (const auto& measure : value.measures) {
     if (!measures.empty()) { measures += ", "; }
+    constexpr std::array functions{"sum", "avg", "min", "max"};
     measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
                   ? "count(*)"
-                  : (measure.function == SIRIUS_AGGREGATE_AVG ? "avg(" : "sum(") +
+                  : std::string(functions[measure.function - SIRIUS_AGGREGATE_SUM]) + "(" +
                       absl::CHexEscape(input.fields[measure.column].name) + ")";
   }
   constexpr std::array phases{"partial", "final", "single"};
@@ -789,11 +790,11 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
     for (size_t i = 0; i < measure_count; ++i) {
       const auto& measure = measures[i];
       require(
-        measure.function >= SIRIUS_AGGREGATE_COUNT_STAR && measure.function <= SIRIUS_AGGREGATE_AVG,
+        measure.function >= SIRIUS_AGGREGATE_COUNT_STAR && measure.function <= SIRIUS_AGGREGATE_MAX,
         "Unknown aggregate function");
       bool averages = measure.function == SIRIUS_AGGREGATE_AVG;
-      // Only a count of rows reads no column: every other measure adds up a column, the Int64
-      // states of a count or the Int64 or Float64 input or states of a sum.
+      // Only a count of rows reads no column: every other measure reads one, the Int64 states
+      // of a count or the Int64 or Float64 input or states of a sum, a min or a max.
       bool counts_rows =
         measure.function == SIRIUS_AGGREGATE_COUNT_STAR && phase != SIRIUS_AGGREGATE_FINAL;
       sirius_data_type type = SIRIUS_TYPE_INT64;
@@ -808,11 +809,10 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                      columns[measure.column + 1].type == SIRIUS_TYPE_INT64),
                   "Average state has no Int64 count after its sum");
         } else {
-          require(type == SIRIUS_TYPE_INT64 ||
-                    (type == SIRIUS_TYPE_FLOAT64 && measure.function == SIRIUS_AGGREGATE_SUM),
-                  measure.function == SIRIUS_AGGREGATE_SUM
-                    ? "Measure column is not Int64 or Float64"
-                    : "Measure column is not Int64");
+          bool counts = measure.function == SIRIUS_AGGREGATE_COUNT_STAR;
+          require(
+            type == SIRIUS_TYPE_INT64 || (type == SIRIUS_TYPE_FLOAT64 && !counts),
+            counts ? "Measure column is not Int64" : "Measure column is not Int64 or Float64");
         }
       }
       auto name = bytes(measure.name, measure.name_size);

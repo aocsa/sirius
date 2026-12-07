@@ -163,6 +163,28 @@ TEST_CASE("an instance plan lowers to exchange edges and refuses what it cannot 
   CHECK_THROWS_WITH(lower_instance_plan(*unordered.c_plan(), bindings),
                     ContainsSubstring("keys are not its first input columns"));
 
+  // A min and a max are one state each, as a count is: theirs follow the keys in measure order.
+  Field extremes[]   = {{"l_returnflag", DataType::string, true},
+                        {"least", DataType::float64, true},
+                        {"most", DataType::float64, true}};
+  Measure in_order[] = {{AggregateFunction::min, 1, "least"}, {AggregateFunction::max, 2, "most"}};
+  Measure swapped[]  = {{AggregateFunction::max, 2, "most"}, {AggregateFunction::min, 1, "least"}};
+  auto const merged_extremes = [&](std::span<const Measure> measures) {
+    return Plan::create_instance(
+             "S2",
+             WorkerSet::create("merges", 1).value().at(0),
+             PlanNode::exchange_source(3, Schema::create(extremes).value(), leaves, "S1")
+               .value()
+               .aggregate(AggregatePhase::final, keys, measures)
+               .value()
+               .exchange_sink(5, Exchange::gather(root), "S3")
+               .value())
+      .value();
+  };
+  CHECK_NOTHROW(lower_instance_plan(*merged_extremes(in_order).c_plan(), bindings));
+  CHECK_THROWS_WITH(lower_instance_plan(*merged_extremes(swapped).c_plan(), bindings),
+                    ContainsSubstring("states do not follow its keys in order"));
+
   // An exchange source counts the ranks that ended its stream, so the 4 senders of S2 need 4
   // ranks. Bindings without the sender set are not checked.
   bindings.worker_ranks["root"]   = {1};

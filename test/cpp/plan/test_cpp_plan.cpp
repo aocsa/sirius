@@ -370,6 +370,37 @@ TEST_CASE("A C++ average keeps a sum and a count between its phases, and a sort 
   CHECK_FALSE(final_rows.sort(outside).has_value());
 }
 
+TEST_CASE("A C++ min and max have their column's type in every phase", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[]     = {{"part", DataType::int64, true},
+                        {"cost", DataType::float64, true},
+                        {"size", DataType::int32, true}};
+  ScanSplit splits[] = {{"partsupp.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("partsupp", splits, Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure measures[] = {{AggregateFunction::min, 1, "least"}, {AggregateFunction::max, 1, "most"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, measures).value();
+  REQUIRE(partial.schema().size() == 3);
+  CHECK(partial.schema().field(1).value().name == "least");
+  CHECK(partial.schema().field(1).value().type == DataType::float64);
+  CHECK(partial.schema().field(2).value().type == DataType::float64);
+
+  // Each state is one column, which the final phase reads at its position.
+  Measure merged[] = {{AggregateFunction::min, 1, "least"}, {AggregateFunction::max, 2, "most"}};
+  auto final_rows  = partial.aggregate(AggregatePhase::final, keys, merged).value();
+  CHECK(final_rows.schema().size() == 3);
+  auto single = scan.aggregate(AggregatePhase::single, keys, measures).value();
+  CHECK(single.schema().field(2).value().name == "most");
+  CHECK(Plan::from_root(final_rows).value().describe().value() ==
+        "Aggregate final keys=[part] measures=[min(least), max(most)]\n"
+        "└─ Aggregate partial keys=[part] measures=[min(cost), max(cost)]\n"
+        "   └─ Scan partsupp [part, cost, size]  shards=explicit_splits\n");
+  Measure of_int32[] = {{AggregateFunction::max, 2, "largest"}};
+  CHECK_FALSE(scan.aggregate(AggregatePhase::partial, keys, of_int32).has_value());
+}
+
 TEST_CASE("A C++ one-phase aggregate gives final values, and an Int32 is a key and a join key",
           "[cpp_plan][plan]")
 {

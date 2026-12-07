@@ -52,7 +52,9 @@ enum class PlanNodeKind : sirius_plan_node_kind {
 enum class AggregateFunction : sirius_aggregate_function {
   count_star = SIRIUS_AGGREGATE_COUNT_STAR,
   sum        = SIRIUS_AGGREGATE_SUM,
-  avg        = SIRIUS_AGGREGATE_AVG  ///< Its partial state is two columns: a sum and a count.
+  avg        = SIRIUS_AGGREGATE_AVG,  ///< Its partial state is two columns: a sum and a count.
+  min        = SIRIUS_AGGREGATE_MIN,
+  max        = SIRIUS_AGGREGATE_MAX
 };
 /// The half of a two-phase aggregation that PlanNode::aggregate() computes: partial states per
 /// worker, or the final merge of every worker's states. Or the whole of it: single computes
@@ -75,12 +77,13 @@ enum class JoinType : sirius_join_type {
   left_semi = SIRIUS_JOIN_LEFT_SEMI
 };
 /// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
-/// Int64 or Float64 input column, and avg reads a Float64 one. In the final phase, the column
-/// is the input column that holds the measure's partial state. A count is Int64 and a sum has
-/// its column's type. An avg is Float64: its partial phase gives two columns, the sum under
-/// the measure's name and an Int64 count under `<name>.count`, and its final phase reads the
-/// sum at `column` and the count after it. In the single phase a measure reads its input as in
-/// the partial phase and gives its final value: an avg is one column.
+/// Int64 or Float64 input column, min and max give the least and the greatest value of one,
+/// and avg reads a Float64 one. In the final phase, the column is the input column that holds
+/// the measure's partial state. A count is Int64, and a sum, a min and a max have their
+/// column's type. An avg is Float64: its partial phase gives two columns, the sum under the
+/// measure's name and an Int64 count under `<name>.count`, and its final phase reads the sum
+/// at `column` and the count after it. In the single phase a measure reads its input as in the
+/// partial phase and gives its final value: an avg is one column.
 /// @code{.cpp}
 /// sirius::Measure count{sirius::AggregateFunction::count_star, 0, "cnt"};
 /// @endcode

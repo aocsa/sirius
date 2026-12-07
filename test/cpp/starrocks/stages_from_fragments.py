@@ -1007,7 +1007,7 @@ class Translator:
             )
             name = call["fn_"]["name"]["function_name"]
             if (
-                name not in ("sum", "avg", "count")
+                name not in ("sum", "avg", "count", "min", "max")
                 or call["fn_"]["aggregate_fn"]["is_distinct"]
             ):
                 die(
@@ -1139,7 +1139,7 @@ class Translator:
                 out_cols.append(column(name, "int64", False, slot))
                 continue
             out_measures.append({"fn": fn, "column": position[at_wanted], "name": name})
-            if fn == "sum":
+            if fn != "avg":
                 out_cols.append(column(name, wanted[at_wanted][1], True, slot))
             else:
                 out_cols.append(column(name, "float64", True, slot))
@@ -1196,8 +1196,8 @@ class Translator:
                 fn, t, nullable, width = "count_star", "int64", False, 1
             else:
                 if state_type not in ("int64", "float64") or cols[at_input]["role"]:
-                    die(f"{at}: the sum state is a {state_type}")
-                fn, t, nullable, width = "sum", state_type, True, 1
+                    die(f"{at}: the {name} state is a {state_type}")
+                fn, t, nullable, width = name, state_type, True, 1
             measures.append({"fn": fn, "column": at_input, "name": f"{name}_{slot}"})
             out_cols.append(column(f"{name}_{slot}", t, nullable, slot))
             expected += width
