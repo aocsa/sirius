@@ -485,4 +485,8 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
     REQUIRE_FALSE(finished->error);
   }
   service->detach(finished_stream);
+  // The process leaves with quick_exit, which stops nothing. Stopping the exchange here joins its
+  // thread, so the ends closed above have left before this worker does; otherwise a peer can
+  // wait for an end that was still queued.
+  sirius_ctx->shutdown_exchange();
 }
