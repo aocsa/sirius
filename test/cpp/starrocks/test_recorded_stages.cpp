@@ -1,12 +1,18 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
 // Runs the stages of one query that a StarRocks frontend planned, one worker per process and GPU
-// over NIXL. stages_from_fragments.py turns the frontend's recorded fragments into stage files;
-// each process builds the plans of its own compute node's stages with the plan API, lowers them
-// to one fragment (lower_worker_plans) and runs it. The process that has the query's output
-// writes the rows to result.tsv in the stage folder.
+// over NIXL. stages_from_fragments.py turns the frontend's recorded fragments into stage files,
+// and stages_from_description.py writes them from a plan stated by hand; each process builds the
+// plans of its own compute node's stages with the plan API, lowers them to one fragment
+// (lower_worker_plans) and runs it. The process that has the query's output writes the rows to
+// result.tsv in the stage folder.
 //
 //   SIRIUS_STAGE_DIR=<folder with query.json> TEST='[recorded_stages_nixl]' <launcher> 4
+//
+// [stage_check] builds and lowers the stages of every worker of such a folder in one process,
+// without an exchange, the data or a run:
+//
+//   SIRIUS_STAGE_DIR=<folder with query.json> sirius_unittest '[stage_check]'
 
 #include "exchange/exchange_service.hpp"
 #include "exchange/fragment_edges.hpp"
@@ -321,6 +327,31 @@ sirius::Plan stage_plan(const std::filesystem::path& path, const worker_sets& se
                           text(terminal, "receiver_stage")))));
 }
 
+/// The worker sets of query.json, and in @p bindings the process of each worker of each set.
+worker_sets worker_sets_of(yyjson_val* query_json, sirius::plan::instance_bindings& bindings)
+{
+  worker_sets sets;
+  auto* set_list = member(query_json, "worker_sets");
+  std::size_t index;
+  std::size_t count;
+  yyjson_val* name;
+  yyjson_val* members;
+  yyjson_obj_foreach(set_list, index, count, name, members)
+  {
+    std::string const set_name{yyjson_get_str(name), yyjson_get_len(name)};
+    auto& ranks = bindings.worker_ranks[set_name];
+    std::size_t at;
+    std::size_t size;
+    yyjson_val* cn;
+    yyjson_arr_foreach(members, at, size, cn)
+    {
+      ranks.push_back(static_cast<worker_t>(yyjson_get_uint(cn)));
+    }
+    sets.emplace(set_name, ok(sirius::WorkerSet::create(set_name, ranks.size())));
+  }
+  return sets;
+}
+
 duckdb::Connection engine_connection()
 {
   REQUIRE(sirius::test::g_integration_env != nullptr);
@@ -385,28 +416,8 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
   document query_file(dir / "query.json");
   auto* query_json = query_file.root();
   auto const query = number(query_json, "query");
-  worker_sets sets;
   sirius::plan::instance_bindings bindings;
-  {
-    auto* set_list = member(query_json, "worker_sets");
-    std::size_t index;
-    std::size_t count;
-    yyjson_val* name;
-    yyjson_val* members;
-    yyjson_obj_foreach(set_list, index, count, name, members)
-    {
-      std::string const set_name{yyjson_get_str(name), yyjson_get_len(name)};
-      auto& ranks = bindings.worker_ranks[set_name];
-      std::size_t at;
-      std::size_t size;
-      yyjson_val* cn;
-      yyjson_arr_foreach(members, at, size, cn)
-      {
-        ranks.push_back(static_cast<worker_t>(yyjson_get_uint(cn)));
-      }
-      sets.emplace(set_name, ok(sirius::WorkerSet::create(set_name, ranks.size())));
-    }
-  }
+  auto const sets = worker_sets_of(query_json, bindings);
   // In the order of the stage list, which has senders before receivers: lower_worker_plans()
   // needs that order where the stages are chains that do not feed one another on this worker.
   std::vector<sirius::Plan> plans;
@@ -489,4 +500,42 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
   // thread, so the ends closed above have left before this worker does; otherwise a peer can
   // wait for an end that was still queued.
   sirius_ctx->shutdown_exchange();
+}
+
+TEST_CASE("the stage files of a folder build and lower without a run", "[.][stage_check]")
+{
+  auto const* dir_text = std::getenv("SIRIUS_STAGE_DIR");
+  REQUIRE(dir_text != nullptr);
+  std::filesystem::path const dir{dir_text};
+  document query_file(dir / "query.json");
+  auto* query_json = query_file.root();
+  sirius::plan::instance_bindings bindings;
+  auto const sets = worker_sets_of(query_json, bindings);
+  bindings.query  = number(query_json, "query");
+
+  // As the runner builds them: each worker's stages in the order of the stage list.
+  std::map<worker_t, std::vector<sirius::Plan>> plans;
+  for (auto* stage : list(query_json, "stages")) {
+    auto const file = text(stage, "file");
+    try {
+      plans[static_cast<worker_t>(number(stage, "cn"))].push_back(stage_plan(dir / file, sets));
+    } catch (const std::exception& error) {
+      FAIL(file << ": " << error.what());
+    }
+  }
+  REQUIRE_FALSE(plans.empty());
+  // The bindings have no exchange service, and the spec's operator source is not called: it
+  // needs the engine, and a fragment to declare the exchange sources. So what the lowering
+  // refuses only when it builds operators (lower_instance_plan.hpp) is not seen here.
+  for (auto const& [worker, stages] : plans) {
+    std::vector<const sirius_plan*> mine;
+    for (auto const& plan : stages) {
+      mine.push_back(plan.c_plan());
+    }
+    try {
+      (void)sirius::plan::lower_worker_plans(mine, bindings);
+    } catch (const std::exception& error) {
+      FAIL("the stages of worker " << worker << ": " << error.what());
+    }
+  }
 }
