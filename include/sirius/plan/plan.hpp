@@ -109,6 +109,16 @@ struct ScanSplit {
   std::uint64_t offset{};  ///< First byte of the range.
   std::uint64_t length{};  ///< Nonzero number of bytes.
 };
+/// One end of a runtime filter inside one instance plan. The host chooses the id. On a scan the
+/// column is a column of the scan's schema; on a hash join it is a position in the key lists,
+/// and the filter holds the build input's values of that key.
+/// @code{.cpp}
+/// sirius::RuntimeFilter filter{7, 0};
+/// @endcode
+struct RuntimeFilter {
+  std::uint32_t id{};    ///< Names the filter in its instance plan.
+  std::size_t column{};  ///< Zero-based scan column, or position in a join's key lists.
+};
 
 class WorkerSet;
 /// One worker of a set, as WorkerSet::at() returns it: the worker an instance plan runs as.
@@ -604,19 +614,31 @@ class PlanNode {
   /// by name. Construction copies the name and the splits and retains the schema. An empty
   /// list, a zero-length or overflowing range, two overlapping splits of one path, or a path
   /// that scan_parquet() rejects returns ErrorCode::invalid_argument.
+  ///
+  /// For each of @p filters the scan keeps only the rows whose column can match a build key of
+  /// the hash join that builds the filter of that id in the same instance plan. A filter can let
+  /// extra rows through and never drops a row that matches. The scan produces no row before
+  /// every one of those joins has its build input complete. A column out of range or an id
+  /// named twice returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// sirius::ScanSplit splits[] = {{"data.parquet", 0, 4096}};
   /// auto scan = sirius::PlanNode::scan_parquet_splits("weather", splits, *schema);
   /// if (!scan) return std::unexpected(scan.error());
+  /// sirius::RuntimeFilter filters[] = {{7, 0}};
+  /// auto filtered = sirius::PlanNode::scan_parquet_splits("weather", splits, *schema, filters);
   /// @endcode
   [[nodiscard]] static std::expected<PlanNode, Error> scan_parquet_splits(
-    std::string_view table, std::span<const ScanSplit> splits, const Schema& schema) noexcept
+    std::string_view table,
+    std::span<const ScanSplit> splits,
+    const Schema& schema,
+    std::span<const RuntimeFilter> filters = {}) noexcept
   {
     try {
       std::vector<sirius_scan_split> descriptors;
       descriptors.reserve(splits.size());
       for (const auto& split : splits)
         descriptors.push_back({split.path.data(), split.path.size(), split.offset, split.length});
+      const auto applied       = runtime_filters(filters);
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status        = sirius_plan_scan_parquet_splits(table.data(),
@@ -624,6 +646,8 @@ class PlanNode {
                                                           descriptors.data(),
                                                           descriptors.size(),
                                                           schema.handle_,
+                                                          applied.data(),
+                                                          applied.size(),
                                                           &result,
                                                           &diagnostic);
       if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
@@ -796,31 +820,47 @@ class PlanNode {
   /// time: this node's columns only. The sides are not swapped. Key spans of different sizes
   /// or no key, a key out of range, keys of different types, or, for an inner join, a column
   /// name on both sides returns ErrorCode::invalid_argument.
+  ///
+  /// The join builds each of @p filters from the build input's values of the key at the
+  /// filter's column, for the scans of this node that name the same id
+  /// (scan_parquet_splits()). A column that is not a key position or an id named twice returns
+  /// ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, order_key, line_key);
   /// auto with_lines = orders->hash_join(*lines, order_key, line_key, sirius::JoinType::left_semi);
+  /// sirius::RuntimeFilter filters[] = {{7, 0}};
+  /// auto filtering =
+  ///   orders->hash_join(*lines, order_key, line_key, sirius::JoinType::inner, filters);
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> hash_join(
     const PlanNode& build,
     std::span<const std::size_t> probe_keys,
     std::span<const std::size_t> build_keys,
-    JoinType type = JoinType::inner) const noexcept
+    JoinType type                          = JoinType::inner,
+    std::span<const RuntimeFilter> filters = {}) const noexcept
   {
     if (probe_keys.size() != build_keys.size())
       return std::unexpected(Error{ErrorCode::invalid_argument, {}});
-    sirius_plan_node* result = nullptr;
-    sirius_error* diagnostic = nullptr;
-    const auto status        = sirius_plan_hash_join(handle_,
-                                              build.handle_,
-                                              static_cast<sirius_join_type>(type),
-                                              probe_keys.data(),
-                                              build_keys.data(),
-                                              probe_keys.size(),
-                                              &result,
-                                              &diagnostic);
-    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
-    return PlanNode(result);
+    try {
+      const auto built         = runtime_filters(filters);
+      sirius_plan_node* result = nullptr;
+      sirius_error* diagnostic = nullptr;
+      const auto status        = sirius_plan_hash_join(handle_,
+                                                build.handle_,
+                                                static_cast<sirius_join_type>(type),
+                                                probe_keys.data(),
+                                                build_keys.data(),
+                                                probe_keys.size(),
+                                                built.data(),
+                                                built.size(),
+                                                &result,
+                                                &diagnostic);
+      if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+      return PlanNode(result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error{ErrorCode::allocation_failure, {}});
+    }
   }
 
   /// Share ownership of the build input of a hash join, or return an empty optional for any
@@ -939,6 +979,14 @@ class PlanNode {
 
  private:
   explicit PlanNode(sirius_plan_node* owned) noexcept : handle_(owned) {}
+  static std::vector<sirius_runtime_filter> runtime_filters(std::span<const RuntimeFilter> filters)
+  {
+    std::vector<sirius_runtime_filter> descriptors;
+    descriptors.reserve(filters.size());
+    for (const auto& filter : filters)
+      descriptors.push_back({filter.id, filter.column});
+    return descriptors;
+  }
   sirius_plan_node* handle_;
   friend class Plan;
 };

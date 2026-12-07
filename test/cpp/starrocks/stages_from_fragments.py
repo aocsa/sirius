@@ -38,6 +38,13 @@ An INT column is an int32. An integer literal is an int64, or an int32 where it 
 with an int32.
 The year of a date is an int64, though the frontend types it SMALLINT: a column has the type of
 the expression that computes it, so the columns, keys and exchanges that carry a year are int64.
+
+A runtime filter is written where it is local: a join filter that a hash join builds from one of
+its build keys for one scan under its probe child, in the same fragment, which applies it to one
+of its columns. The join's "runtime_filters" then names the filter id and the position of the
+key, and the scan's names the id and the column. Every other runtime filter (one with targets in
+another fragment, or with a target that is not a scan) is left out with a note that says why;
+it would only drop rows that its join drops anyway.
 """
 
 import copy
@@ -505,11 +512,9 @@ def conjunction(parts):
 
 # ---- plan nodes ----------------------------------------------------------------------------
 
-# Read past on purpose. Runtime filters only drop rows the join drops anyway.
+# Read past on purpose.
 IGNORED_PLAN_NODE = {
     "row_tuples",
-    "probe_runtime_filters",
-    "local_rf_waiting_set",
     "connector_scan_node",
 }
 # min_max_conjuncts repeat the conjuncts for row-group pruning; the rest is display text,
@@ -546,7 +551,6 @@ IGNORED_AGG = {
 IGNORED_JOIN = {
     "is_push_down",
     "sql_join_predicates",
-    "build_runtime_filters",
     "build_runtime_filters_from_planner",
     "distribution_mode",
     "partition_exprs",
@@ -554,6 +558,11 @@ IGNORED_JOIN = {
     "enable_partition_hash_join",
 }
 JOIN_TYPE = {"INNER_JOIN": "inner", "LEFT_SEMI_JOIN": "left_semi"}
+# How StarRocks partitions a filter among its drivers and merges it across its nodes. A filter
+# written here is the build keys of one join of one worker.
+IGNORED_RUNTIME_FILTER = {"build_join_mode", "layout", "runtime_filter_merge_nodes"}
+# The key types the engine builds a runtime filter from.
+FILTER_KEY_TYPES = ("int64", "int32", "date", "string")
 # per_pipeline lets each pipeline keep its own first rows; a top-N that keeps the first rows of
 # them all returns no row that this one would drop from the query's result.
 IGNORED_SORT = {
@@ -596,6 +605,12 @@ def rename(node, index, name, where):
         node["columns"][index]["name"] = name
     else:
         die(f"{where}: a column of a {node['op']} cannot be named {name}")
+
+
+def ids_below(tree):
+    """The ids of a plan node and of the nodes under it."""
+    node, kids = tree
+    return {node["node_id"]}.union(*(ids_below(kid) for kid in kids))
 
 
 def sort_keys(info, cols, where):
@@ -692,11 +707,18 @@ class Translator:
     def __init__(self, instance, exchange_input):
         self.inst = instance
         self.exchange_input = exchange_input
+        self.trees = {}  # plan node id -> its Thrift tree
+        self.scans = {}  # plan node id of a scan -> (NODE, cols)
+        # plan node id of a scan -> {id of a filter written on it: plan node id of its join}
+        self.written = {}
+        # The ids of the filters that the joins of this fragment build, written or not.
+        self.built_here = set()
 
     def node(self, tree):
         node, kids = tree
         kind = enum_name(node["node_type"], "TPlanNodeType", self.inst.file)
         where = f"{self.inst.file} node {node['node_id']} ({kind})"
+        self.trees[node["node_id"]] = tree
         handlers = {
             "HDFS_SCAN_NODE": ("hdfs_scan_node", self.scan, 0),
             "FILE_SCAN_NODE": ("file_scan_node", self.file_scan, 0),
@@ -720,6 +742,8 @@ class Translator:
                 "limit",
                 "nullable_tuples",
                 "conjuncts",
+                "probe_runtime_filters",
+                "local_rf_waiting_set",
                 field,
             },
             IGNORED_PLAN_NODE,
@@ -731,9 +755,9 @@ class Translator:
             die(f"{where}: nullable tuples (an outer join) are not supported")
         if len(kids) != arity or node.get(field) is None:
             die(f"{where}: {len(kids)} children or a missing {field}")
-        if node.get("probe_runtime_filters"):
-            note(where, "runtime filter probes are left out")
         out, cols = handler(node, node[field], [self.node(kid) for kid in kids], where)
+        if arity == 0 and out["op"] == "scan":
+            self.scans[node["node_id"]] = (out, cols)
         if node.get("conjuncts"):
             if kind == "EXCHANGE_NODE" or kind == "SORT_NODE" or kind == "PROJECT_NODE":
                 die(f"{where}: conjuncts on this node kind are not supported")
@@ -1194,16 +1218,19 @@ class Translator:
         only(
             join,
             where,
-            {"join_op", "eq_join_conjuncts", "other_join_conjuncts"},
+            {
+                "join_op",
+                "eq_join_conjuncts",
+                "other_join_conjuncts",
+                "build_runtime_filters",
+            },
             IGNORED_JOIN,
         )
         join_op = enum_name(join["join_op"], "TJoinOp", where)
         if join_op not in JOIN_TYPE:
             die(f"{where}: a {join_op} is not supported")
         kind = JOIN_TYPE[join_op]
-        if join.get("build_runtime_filters"):
-            note(where, "runtime filter builds are left out")
-        probe_keys, build_keys = [], []
+        probe_keys, build_keys, build_slots = [], [], []
         for i, condition in enumerate(join["eq_join_conjuncts"]):
             at = f"{where} condition {i}"
             only(condition, at, {"left", "right", "opcode"})
@@ -1215,6 +1242,7 @@ class Translator:
                 die(f"{at}: a join key is not a plain column")
             probe_keys.append(slot_index(probe_cols, left, at))
             build_keys.append(slot_index(build_cols, right, at))
+            build_slots.append(right)
             if probe_cols[probe_keys[-1]]["type"] != build_cols[build_keys[-1]]["type"]:
                 die(f"{at}: the key types differ")
         if not probe_keys:
@@ -1227,6 +1255,11 @@ class Translator:
             "probe_keys": probe_keys,
             "build_keys": build_keys,
         }
+        filters = self.runtime_filters(
+            node, join, build_cols, build_keys, build_slots, where
+        )
+        if filters:
+            out["runtime_filters"] = filters
         cols = copy.deepcopy(probe_cols)
         if kind == "inner":
             taken = {c["name"] for c in cols}
@@ -1253,6 +1286,121 @@ class Translator:
                 join["other_join_conjuncts"], out, cols, f"{where} other join"
             )
         return out, cols
+
+    def runtime_filters(self, node, join, build_cols, build_keys, build_slots, where):
+        """The local runtime filters a join builds, as its "runtime_filters"; each is also
+        written on the scan that applies it. The others are left out with a note."""
+        probe_ids = ids_below(self.trees[node["node_id"]][1][0])
+        filters = []
+        for description in join.get("build_runtime_filters") or []:
+            filter_id = description["filter_id"]
+            at = f"{where} runtime filter {filter_id}"
+            self.built_here.add(filter_id)
+            local = self.local_filter(
+                description, probe_ids, build_cols, build_keys, build_slots, at
+            )
+            if isinstance(local, str):
+                note(where, f"runtime filter {filter_id} is left out: {local}")
+                continue
+            only(
+                description,
+                at,
+                {
+                    "filter_id",
+                    "build_expr",
+                    "expr_order",
+                    "plan_node_id_to_target_expr",
+                    "filter_type",
+                    "build_plan_node_id",
+                },
+                IGNORED_RUNTIME_FILTER,
+            )
+            if description["build_plan_node_id"] != node["node_id"]:
+                die(
+                    f"{at}: it names join {description['build_plan_node_id']} as its builder"
+                )
+            scan, column, key = local
+            self.scans[scan][0].setdefault("runtime_filters", []).append(
+                {"id": filter_id, "column": column}
+            )
+            self.written.setdefault(scan, {})[filter_id] = node["node_id"]
+            filters.append({"id": filter_id, "key": key})
+        return filters
+
+    def local_filter(
+        self, description, probe_ids, build_cols, build_keys, build_slots, at
+    ):
+        """(plan node id of the scan, its column, the position of the join key) of a runtime
+        filter that a stage can state, else why it cannot."""
+        if description.get("has_remote_targets"):
+            return "it has targets in other fragments"
+        if (
+            description.get("filter_type") is None
+            or enum_name(description["filter_type"], "TRuntimeFilterBuildType", at)
+            != "JOIN_FILTER"
+        ):
+            return "it is not a join filter"
+        key = description.get("expr_order")
+        built = slot_of(tree_of(description["build_expr"]["nodes"], at), at)
+        if (
+            key is None
+            or not 0 <= key < len(build_slots)
+            or built is None
+            or built != build_slots[key]
+        ):
+            return "its build expression is not the build key of the equality it names"
+        targets = description.get("plan_node_id_to_target_expr") or {}
+        if len(targets) != 1:
+            return f"it has {len(targets)} targets"
+        ((target, expr),) = targets.items()
+        target = int(target)
+        if target not in self.scans or target not in probe_ids:
+            return (
+                f"its target, node {target}, is not a scan under the join's probe child"
+            )
+        cols = self.scans[target][1]
+        slot = slot_of(tree_of(expr["nodes"], at), at)
+        column = [i for i, c in enumerate(cols) if c["slot"] == slot]
+        if slot is None or len(column) != 1:
+            return f"its target expression is not a column of the scan, node {target}"
+        key_type = build_cols[build_keys[key]]["type"]
+        if key_type not in FILTER_KEY_TYPES or cols[column[0]]["type"] != key_type:
+            return (
+                f"its key is a {key_type} and its target a {cols[column[0]]['type']}, "
+                f"not one of {', '.join(FILTER_KEY_TYPES)} on both sides"
+            )
+        return target, column[0], key
+
+    def unwritten_filters(self):
+        """Notes on the runtime filters that the nodes of the fragment apply or wait for and
+        that are not written."""
+        for node in self.inst.fragment["plan"]["nodes"]:
+            kind = enum_name(node["node_type"], "TPlanNodeType", self.inst.file)
+            where = f"{self.inst.file} node {node['node_id']} ({kind})"
+            written = self.written.get(node["node_id"], {})
+            probes = {d["filter_id"] for d in node.get("probe_runtime_filters") or []}
+            remote = sorted(probes - set(written) - self.built_here)
+            if remote:
+                note(
+                    where,
+                    f"runtime filter probes {remote} are left out: a join of another "
+                    "fragment builds them",
+                )
+            local = sorted((probes & self.built_here) - set(written))
+            if local:
+                note(
+                    where,
+                    f"runtime filter probes {local} are left out, as the notes of the joins "
+                    "that build them say",
+                )
+            waited = set(node.get("local_rf_waiting_set") or [])
+            unbuilt = sorted(waited - set(written.values()))
+            if unbuilt:
+                note(
+                    where,
+                    f"local_rf_waiting_set names joins {unbuilt}, whose runtime filters "
+                    "for this node are left out",
+                )
 
     def select(self, node, select, inputs, where):
         """A carrier of conjuncts: its child, which node() then filters."""
@@ -1531,7 +1679,9 @@ class Query:
     def translate(self, fragment):
         fragment.results = []
         for inst in fragment.workers:
-            out, cols = Translator(inst, self.exchange_input).node(inst.plan)
+            translator = Translator(inst, self.exchange_input)
+            out, cols = translator.node(inst.plan)
+            translator.unwritten_filters()
             unread = set(inst.params["per_node_scan_ranges"]) - inst.scans_read
             if unread:
                 die(
@@ -1684,8 +1834,13 @@ def show_node(node):
     if op == "scan":
         names = [c["name"] for c in node["columns"]]
         size = sum(s["length"] for s in node["splits"])
+        filters = "".join(
+            f"{', ' if i else '; '}rf{f['id']}:{names[f['column']]}"
+            for i, f in enumerate(node.get("runtime_filters", []))
+        )
         return (
-            f"scan {node['table']}[{','.join(names)}; {len(node['splits'])} splits, {size} bytes]",
+            f"scan {node['table']}[{','.join(names)}; {len(node['splits'])} splits, {size} bytes"
+            f"{filters}]",
             names,
         )
     if op == "exchange_source":
@@ -1702,8 +1857,10 @@ def show_node(node):
             f"probe.{probe_names[p]}=build.{build_names[b]}"
             for p, b in zip(node["probe_keys"], node["build_keys"])
         )
+        built = ", ".join(f"rf{f['id']}" for f in node.get("runtime_filters", []))
         return (
-            f"join.{node['type']}[{on}](probe: {probe}, build: {build})",
+            f"join.{node['type']}[{on}{'; builds ' + built if built else ''}]"
+            f"(probe: {probe}, build: {build})",
             probe_names + (build_names if node["type"] == "inner" else []),
         )
     child, names = show_node(node["input"])

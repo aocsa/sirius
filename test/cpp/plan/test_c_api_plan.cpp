@@ -832,8 +832,8 @@ TEST_CASE("C split scans check their splits and print the scan line", "[public_p
                                 {"part-1.parquet", 14, 4096, 1}};
   auto split_scan            = [&](const sirius_scan_split* items, size_t count) {
     sirius_plan_node* out = nullptr;
-    auto status =
-      sirius_plan_scan_parquet_splits("FILES", 5, items, count, strings.get(), &out, nullptr);
+    auto status           = sirius_plan_scan_parquet_splits(
+      "FILES", 5, items, count, strings.get(), nullptr, 0, &out, nullptr);
     return std::pair{status, node_handle(out, sirius_plan_node_release)};
   };
   auto [status, node] = split_scan(splits, 3);
@@ -874,7 +874,8 @@ TEST_CASE("C split scans check their splits and print the scan line", "[public_p
   CHECK(split_scan(overlapping, 2).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(split_scan(remote, 1).first == SIRIUS_INVALID_ARGUMENT);
   sirius_plan_node* unnamed = nullptr;
-  CHECK(sirius_plan_scan_parquet_splits("", 0, splits, 3, strings.get(), &unnamed, nullptr) ==
+  CHECK(sirius_plan_scan_parquet_splits(
+          "", 0, splits, 3, strings.get(), nullptr, 0, &unnamed, nullptr) ==
         SIRIUS_INVALID_ARGUMENT);
 }
 
@@ -888,7 +889,8 @@ TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][pl
   const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
   sirius_plan_node* raw_scan    = nullptr;
   REQUIRE(sirius_plan_scan_parquet_splits(
-            "FILES", 5, &split, 1, weather.get(), &raw_scan, nullptr) == SIRIUS_SUCCESS);
+            "FILES", 5, &split, 1, weather.get(), nullptr, 0, &raw_scan, nullptr) ==
+          SIRIUS_SUCCESS);
   node_handle leaf(raw_scan, sirius_plan_node_release);
   auto aggregate = [](const sirius_plan_node* input,
                       sirius_aggregate_phase phase,
@@ -992,7 +994,8 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
   const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
   sirius_plan_node* raw_scan    = nullptr;
   REQUIRE(sirius_plan_scan_parquet_splits(
-            "orders", 6, &split, 1, columns.get(), &raw_scan, nullptr) == SIRIUS_SUCCESS);
+            "orders", 6, &split, 1, columns.get(), nullptr, 0, &raw_scan, nullptr) ==
+          SIRIUS_SUCCESS);
   node_handle leaf(raw_scan, sirius_plan_node_release);
 
   // The measures read raw columns, as a partial phase does, and an average is its one final
@@ -1079,9 +1082,10 @@ TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's
     REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
     schema_handle columns(raw_schema, sirius_schema_release);
     sirius_plan_node* out = nullptr;
-    REQUIRE(sirius_plan_scan_parquet_splits(
-              name, std::string(name).size(), &split, 1, columns.get(), &out, nullptr) ==
-            SIRIUS_SUCCESS);
+    REQUIRE(
+      sirius_plan_scan_parquet_splits(
+        name, std::string(name).size(), &split, 1, columns.get(), nullptr, 0, &out, nullptr) ==
+      SIRIUS_SUCCESS);
     return node_handle(out, sirius_plan_node_release);
   };
   auto orders      = table("orders", order_fields);
@@ -1089,7 +1093,8 @@ TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's
   const size_t key = 0;
   auto join        = [&](const sirius_plan_node* build, sirius_join_type type) {
     sirius_plan_node* out = nullptr;
-    auto status = sirius_plan_hash_join(orders.get(), build, type, &key, &key, 1, &out, nullptr);
+    auto status =
+      sirius_plan_hash_join(orders.get(), build, type, &key, &key, 1, nullptr, 0, &out, nullptr);
     return std::pair{status, node_handle(out, sirius_plan_node_release)};
   };
 
@@ -1125,7 +1130,8 @@ TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's
   for (sirius_join_type unknown : {0u, SIRIUS_JOIN_LEFT_SEMI + 1u}) {
     sirius_plan_node* out = nullptr;
     sirius_error* error   = nullptr;
-    CHECK(sirius_plan_hash_join(orders.get(), lines.get(), unknown, &key, &key, 1, &out, &error) ==
+    CHECK(sirius_plan_hash_join(
+            orders.get(), lines.get(), unknown, &key, &key, 1, nullptr, 0, &out, &error) ==
           SIRIUS_INVALID_ARGUMENT);
     CHECK(out == nullptr);
     REQUIRE(error != nullptr);
@@ -1133,6 +1139,92 @@ TEST_CASE("C hash joins print their type, and a left semi join keeps the probe's
           "Unknown join type");
     sirius_error_destroy(error);
   }
+}
+
+TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_plan][plan]")
+{
+  const sirius_field line_fields[]  = {{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                       {"l_suppkey", 9, SIRIUS_TYPE_INT64, 1}};
+  const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                       {"o_custkey", 9, SIRIUS_TYPE_INT64, 1}};
+  auto columns_of                   = [](const sirius_field* fields) {
+    sirius_schema* out = nullptr;
+    REQUIRE(sirius_schema_create(fields, 2, &out, nullptr) == SIRIUS_SUCCESS);
+    return schema_handle(out, sirius_schema_release);
+  };
+  auto lines                    = columns_of(line_fields);
+  auto orders                   = columns_of(order_fields);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  auto message                  = [](sirius_error* error) {
+    REQUIRE(error != nullptr);
+    std::string text(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return text;
+  };
+  auto split_scan = [&](std::string_view table,
+                        const sirius_schema* columns,
+                        const sirius_runtime_filter* filters,
+                        size_t count,
+                        sirius_error** error = nullptr) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_scan_parquet_splits(
+      table.data(), table.size(), &split, 1, columns, filters, count, &out, error);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+
+  const sirius_runtime_filter applied[] = {{2, 1}, {5, 0}};
+  auto [filtered_status, filtered]      = split_scan("lineitem", lines.get(), applied, 2);
+  REQUIRE(filtered_status == SIRIUS_SUCCESS);
+  // A filter leaves the scan's columns as they are.
+  CHECK(sirius_plan_node_schema(filtered.get()) == lines.get());
+  CHECK(std::string(sirius_plan_describe(plan(filtered.get()).get())) ==
+        "Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits "
+        "filters=[rf2:l_suppkey, rf5:l_orderkey]\n");
+
+  sirius_error* error                        = nullptr;
+  const sirius_runtime_filter out_of_range[] = {{2, 2}};
+  CHECK(split_scan("lineitem", lines.get(), out_of_range, 1, &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Runtime filter column is out of range");
+  const sirius_runtime_filter repeated[] = {{2, 0}, {2, 1}};
+  CHECK(split_scan("lineitem", lines.get(), repeated, 2, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Duplicate runtime filter id");
+  CHECK(split_scan("lineitem", lines.get(), nullptr, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Runtime filters are NULL");
+
+  auto build        = split_scan("orders", orders.get(), nullptr, 0).second;
+  const size_t keys = 0;
+  auto join         = [&](sirius_join_type type,
+                  const sirius_runtime_filter* filters,
+                  size_t count,
+                  sirius_error** error = nullptr) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_hash_join(
+      filtered.get(), build.get(), type, &keys, &keys, 1, filters, count, &out, error);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  const sirius_runtime_filter built[] = {{5, 0}};
+  auto [inner_status, inner]          = join(SIRIUS_JOIN_INNER, built, 1);
+  REQUIRE(inner_status == SIRIUS_SUCCESS);
+  CHECK(sirius_schema_field_count(sirius_plan_node_schema(inner.get())) == 4);
+  CHECK(std::string(sirius_plan_describe(plan(inner.get()).get())) ==
+        "HashJoin inner [l_orderkey] = build [o_orderkey] builds=[rf5:o_orderkey]\n"
+        "├─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits "
+        "filters=[rf2:l_suppkey, rf5:l_orderkey]\n"
+        "└─ Scan orders [o_orderkey, o_custkey]  shards=explicit_splits\n");
+  auto [semi_status, semi] = join(SIRIUS_JOIN_LEFT_SEMI, built, 1);
+  REQUIRE(semi_status == SIRIUS_SUCCESS);
+  CHECK(sirius_schema_field_count(sirius_plan_node_schema(semi.get())) == 2);
+
+  // A join's filter names a position in its key lists, not a column.
+  const sirius_runtime_filter not_a_key[] = {{5, 1}};
+  CHECK(join(SIRIUS_JOIN_INNER, not_a_key, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Runtime filter column is out of range");
+  const sirius_runtime_filter twice[] = {{5, 0}, {5, 0}};
+  CHECK(join(SIRIUS_JOIN_INNER, twice, 2, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Duplicate runtime filter id");
+  CHECK(join(SIRIUS_JOIN_INNER, nullptr, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Runtime filters are NULL");
 }
 
 TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[public_plan][plan]")
@@ -1173,8 +1265,8 @@ TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[pu
   const size_t key              = 0;
 
   // S1: scan, partial count, hashed on the key to the two workers of frag1.
-  auto leaf =
-    owned(sirius_plan_scan_parquet_splits("weather", 7, &split, 1, weather.get(), &out, nullptr));
+  auto leaf                  = owned(sirius_plan_scan_parquet_splits(
+    "weather", 7, &split, 1, weather.get(), nullptr, 0, &out, nullptr));
   const sirius_measure count = {SIRIUS_AGGREGATE_COUNT_STAR, 0, "cnt", 3};
   auto partial               = owned(
     sirius_plan_aggregate(leaf.get(), SIRIUS_AGGREGATE_PARTIAL, &key, 1, &count, 1, &out, nullptr));

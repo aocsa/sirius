@@ -120,16 +120,33 @@ typedef struct sirius_scan_split {
   uint64_t offset;
   uint64_t length;
 } sirius_scan_split;
+/** One end of a runtime filter inside one instance plan. id is chosen by the host and names the
+ * filter. On a scan, column is a zero-based column of the scan's schema. On a hash join, column
+ * is a zero-based position in its key lists: the filter holds the build input's values of that
+ * key. Factories copy the descriptors.
+ */
+typedef struct sirius_runtime_filter {
+  uint32_t id;
+  size_t column;
+} sirius_runtime_filter;
 /** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
  * nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
  * order; they are matched to file columns by name, and other file columns are not read. Two
  * splits of one path must not overlap. No file is opened; preparation must bind the files and
  * check their schemas. splits, schema, and out_node must not be NULL.
+ *
+ * filters are the runtime filters the scan applies, each at a column in range and with an id
+ * the scan names once. For each of them the scan keeps only the rows whose column can match a
+ * build key of the hash join that builds filter id in the same instance plan. A filter can let
+ * extra rows through, as the join still decides, and never drops a row that matches. The scan
+ * produces no row before every one of those joins has its build input complete. filters may be
+ * NULL when filter_count is zero.
  * @code{.c}
  * sirius_scan_split split = {"data.parquet", 12, 0, 4096};
+ * sirius_runtime_filter filter = {7, 0};
  * sirius_plan_node *scan = NULL;
  * sirius_status status =
- *   sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &scan, NULL);
+ *   sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &filter, 1, &scan, NULL);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
@@ -137,6 +154,8 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
                                                             const sirius_scan_split* splits,
                                                             size_t split_count,
                                                             const sirius_schema* schema,
+                                                            const sirius_runtime_filter* filters,
+                                                            size_t filter_count,
                                                             sirius_plan_node** out_node,
                                                             sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
@@ -478,11 +497,15 @@ enum { SIRIUS_JOIN_INNER = 1, SIRIUS_JOIN_LEFT_SEMI = 2 };
  * the probe's columns, then the build's, and their names are unique together.
  * SIRIUS_JOIN_LEFT_SEMI returns each probe row that has such a match in the build input, one
  * time: the output is the probe's columns only. Any other type is refused.
+ *
+ * filters are the runtime filters the join builds, for the scans of its probe input that name
+ * the same ids (sirius_plan_scan_parquet_splits()). column is less than key_count, and the join
+ * names an id once. Both join types build filters. filters may be NULL when filter_count is zero.
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;
  * sirius_status status = sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, &order_key,
- *                                              &line_key, 1, &joined, NULL);
+ *                                              &line_key, 1, NULL, 0, &joined, NULL);
  * @endcode
  */
 SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
@@ -491,6 +514,8 @@ SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                                   const size_t* probe_keys,
                                                   const size_t* build_keys,
                                                   size_t key_count,
+                                                  const sirius_runtime_filter* filters,
+                                                  size_t filter_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Borrow the build input of a hash join; NULL for any other node. sirius_plan_node_input()

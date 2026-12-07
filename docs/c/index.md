@@ -200,7 +200,7 @@ division for Float64 only), a LIKE pattern match (sirius_expression_like()), an 
 test (sirius_expression_is_not_null()), the year of a Date as an Int64
 (sirius_expression_year()), a project
 node (sirius_plan_project()), a CASE between two expressions (sirius_expression_case()), an
-inner or left semi hash join with a stated build side (sirius_plan_hash_join(), SIRIUS_JOIN_INNER and SIRIUS_JOIN_LEFT_SEMI), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n()), one phase of an aggregation, or the
+inner or left semi hash join with a stated build side (sirius_plan_hash_join(), SIRIUS_JOIN_INNER and SIRIUS_JOIN_LEFT_SEMI), runtime filters inside one instance plan (sirius_runtime_filter: a hash join builds a filter of one of its build keys, and a split scan of its probe input that names the same id keeps only the rows that can match), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n()), one phase of an aggregation, or the
 whole of it in one phase (SIRIUS_AGGREGATE_SINGLE), with or without keys
 (sirius_plan_aggregate(): count, sum and avg, or keys and no measure for the distinct keys), and the edges of one stage of a distributed query: a
 sirius_worker_set names the workers a stage runs on, sirius_plan_exchange_sink() and

@@ -92,9 +92,14 @@ struct split {
   uint64_t offset;
   uint64_t length;
 };
+struct runtime_filter {
+  uint32_t id;
+  size_t column;  // of a scan's schema, or a position in a join's key lists
+};
 struct parquet_split_scan {
   std::string table;
   std::vector<split> splits;
+  std::vector<runtime_filter> filters;
 };
 struct filter {
   owner<sirius_plan_node> input;
@@ -124,6 +129,7 @@ struct hash_join {
   std::vector<size_t> probe_keys;
   std::vector<size_t> build_keys;
   sirius_join_type type;
+  std::vector<runtime_filter> filters;
 };
 struct measure {
   sirius_aggregate_function function;

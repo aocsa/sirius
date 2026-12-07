@@ -6,6 +6,7 @@
 #include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
 #include "sirius/exception.hpp"
@@ -252,4 +253,137 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
   CHECK(total(first) < total(whole));
   auto const second = run({{path, half, size - half}}, 13);
   CHECK(total(first) + total(second) == total(whole));
+}
+
+TEST_CASE("a lowered runtime filter needs its scan under the probe input of its join, in one stage",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit line_splits[]  = {{data + "/lineitem.parquet", 0, 100}};
+  ScanSplit order_splits[] = {{data + "/orders.parquet", 0, 100}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, true},
+                              {"l_shipmode", DataType::string, true},
+                              {"l_discount", DataType::float64, true}};
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, true},
+                              {"o_clerk", DataType::string, true},
+                              {"o_totalprice", DataType::float64, true}};
+  auto const lines         = [&](std::span<const RuntimeFilter> filters) {
+    return PlanNode::scan_parquet_splits(
+             "lineitem", line_splits, Schema::create(line_fields).value(), filters)
+      .value();
+  };
+  auto const orders = [&](std::span<const RuntimeFilter> filters) {
+    return PlanNode::scan_parquet_splits(
+             "orders", order_splits, Schema::create(order_fields).value(), filters)
+      .value();
+  };
+  auto const one   = WorkerSet::create("all", 1).value();
+  auto const root  = WorkerSet::create("root", 1).value();
+  auto const whole = [&](const PlanNode& body) {
+    return Plan::create_instance("S1", one.at(0), body.output("result").value()).value();
+  };
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"all", {0}}, {"root", {0}}};
+  // The operators are built, and a filter refused, when the fragment is.
+  auto const build = [&](const sirius::plan::lowered_instance& lowered) {
+    return lowered.spec.operators(*con.context);
+  };
+  auto const refused = [&](const Plan& plan, const std::string& message) {
+    auto const lowered = lower_instance_plan(*plan.c_plan(), bindings);
+    CHECK_THROWS_AS(build(lowered), sirius::invalid_input_exception);
+    CHECK_THROWS_WITH(build(lowered), ContainsSubstring(message));
+  };
+  std::size_t key[]         = {0};
+  std::size_t text_key[]    = {1};
+  std::size_t number_key[]  = {2};
+  RuntimeFilter on_key[]    = {{7, 0}};
+  RuntimeFilter on_text[]   = {{7, 1}};
+  RuntimeFilter on_number[] = {{7, 2}};
+
+  con.BeginTransaction();
+  // The scan under the join's probe input applies the filter the join builds.
+  auto const body = build(lower_instance_plan(
+    *whole(lines(on_key).hash_join(orders({}), key, key, JoinType::left_semi, on_key).value())
+       .c_plan(),
+    bindings));
+  REQUIRE(body->type == T::HASH_JOIN);
+  CHECK(body->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+  CHECK(body->children[0]->children[0]->children[0]->type == T::DYNAMIC_FILTER);
+  // The scan makes no task before the join's build input is complete, and sends the task
+  // creator on to that input meanwhile.
+  auto& scan = *body->children[0]->children[0]->children[0]->children[0];
+  REQUIRE(scan.type == T::GPU_SCAN);
+  auto const waiting = scan.get_next_task_hint();
+  REQUIRE(waiting.has_value());
+  CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  CHECK(waiting->producer == body->children[1].get());
+  CHECK(scan.get_next_task_input_data() == nullptr);
+  body->children[1]->finalize_operator();
+  auto const ready = scan.get_next_task_hint();
+  REQUIRE(ready.has_value());
+  CHECK(ready->hint == sirius::op::TaskCreationHint::READY);
+  // A join without a filter publishes none, and its scan has no endpoint.
+  auto const plain = build(lower_instance_plan(
+    *whole(lines({}).hash_join(orders({}), key, key).value()).c_plan(), bindings));
+  CHECK_FALSE(plain->Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+  CHECK(plain->children[0]->children[0]->children[0]->type == T::GPU_SCAN);
+
+  // No join builds the filter the scan applies.
+  refused(whole(lines(on_key)), "a scan applies runtime filter 7");
+  refused(whole(lines(on_key).hash_join(orders({}), key, key).value()),
+          "a scan applies runtime filter 7");
+  // The join builds a filter that no scan applies, or one under its build input.
+  refused(whole(lines({}).hash_join(orders({}), key, key, JoinType::inner, on_key).value()),
+          "a hash join builds runtime filter 7");
+  refused(whole(lines({}).hash_join(orders(on_key), key, key, JoinType::inner, on_key).value()),
+          "a hash join builds runtime filter 7");
+  // A Float64 key has no filter, and a filter is applied to a column of its key's type.
+  refused(whole(lines(on_number)
+                  .hash_join(orders({}), number_key, number_key, JoinType::inner, on_key)
+                  .value()),
+          "Int64, Int32, Date and String keys");
+  refused(whole(lines(on_text).hash_join(orders({}), key, key, JoinType::inner, on_key).value()),
+          "a scan column whose type is not that of key 'o_orderkey'");
+  CHECK_NOTHROW(build(lower_instance_plan(
+    *whole(
+       lines(on_text).hash_join(orders({}), text_key, text_key, JoinType::inner, on_key).value())
+       .c_plan(),
+    bindings)));
+
+  con.Rollback();
+
+  // An id names a filter of one stage. S1 sends the lines its scan filters to S2, whose join
+  // probes with them: the join of S2 builds no filter for the scan of S1. An exchange source is
+  // built by its fragment, which declares it.
+  auto const s1 =
+    Plan::create_instance(
+      "S1", one.at(0), lines(on_key).exchange_sink(1, Exchange::gather(root), "S2").value())
+      .value();
+  auto const s2 =
+    Plan::create_instance("S2",
+                          root.at(0),
+                          PlanNode::exchange_source(1, lines({}).schema(), one, "S1")
+                            .value()
+                            .hash_join(orders({}), key, key, JoinType::left_semi, on_key)
+                            .value()
+                            .output("result")
+                            .value())
+      .value();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  bindings.service            = ranks.all[0].service;
+  bindings.query              = 21;
+  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
+  sirius::exec::streaming_fragment fragment(
+    *con.context, sirius::plan::lower_worker_plans(stages, bindings).spec);
+  con.BeginTransaction();
+  CHECK_THROWS_WITH(fragment.build(), ContainsSubstring("a scan applies runtime filter 7"));
+  con.Rollback();
 }

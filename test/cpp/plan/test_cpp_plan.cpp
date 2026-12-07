@@ -527,6 +527,57 @@ TEST_CASE("A C++ hash join keeps its probe and build sides, and a choice picks b
   CHECK_FALSE(counted.choose(counted, counted).has_value());
 }
 
+TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field line_fields[]  = {{"l_orderkey", DataType::int64, true},
+                          {"l_suppkey", DataType::int64, true}};
+  Field order_fields[] = {{"o_orderkey", DataType::int64, true},
+                          {"o_custkey", DataType::int64, true}};
+  ScanSplit splits[]   = {{"part-0.parquet", 0, 100}};
+  auto const columns   = Schema::create(line_fields).value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_fields).value()).value();
+
+  RuntimeFilter applied[] = {{2, 1}, {5, 0}};
+  auto const lines = PlanNode::scan_parquet_splits("lineitem", splits, columns, applied).value();
+  // A filter leaves the scan's columns as they are.
+  REQUIRE(lines.schema().size() == 2);
+  CHECK(lines.schema().field(1).value().name == "l_suppkey");
+
+  std::size_t key[]     = {0};
+  RuntimeFilter built[] = {{5, 0}};
+  auto const joined     = lines.hash_join(orders, key, key, JoinType::inner, built).value();
+  CHECK(joined.schema().size() == 4);
+  CHECK(Plan::from_root(joined).value().describe().value() ==
+        "HashJoin inner [l_orderkey] = build [o_orderkey] builds=[rf5:o_orderkey]\n"
+        "├─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits "
+        "filters=[rf2:l_suppkey, rf5:l_orderkey]\n"
+        "└─ Scan orders [o_orderkey, o_custkey]  shards=explicit_splits\n");
+  auto const semi = lines.hash_join(orders, key, key, JoinType::left_semi, built).value();
+  CHECK(semi.schema().size() == 2);
+  CHECK(Plan::from_root(semi).value().describe().value().starts_with(
+    "HashJoin left_semi [l_orderkey] = build [o_orderkey] builds=[rf5:o_orderkey]\n"));
+
+  auto refused = [](const std::expected<PlanNode, Error>& node, std::string_view message) {
+    REQUIRE_FALSE(node.has_value());
+    CHECK(node.error().code == ErrorCode::invalid_argument);
+    CHECK(node.error().message == message);
+  };
+  RuntimeFilter out_of_range[] = {{2, 2}};
+  RuntimeFilter repeated[]     = {{2, 0}, {2, 1}};
+  refused(PlanNode::scan_parquet_splits("lineitem", splits, columns, out_of_range),
+          "Runtime filter column is out of range");
+  refused(PlanNode::scan_parquet_splits("lineitem", splits, columns, repeated),
+          "Duplicate runtime filter id");
+  // A join's filter names a position in its key lists, not a column.
+  RuntimeFilter not_a_key[] = {{5, 1}};
+  RuntimeFilter twice[]     = {{5, 0}, {5, 0}};
+  refused(lines.hash_join(orders, key, key, JoinType::inner, not_a_key),
+          "Runtime filter column is out of range");
+  refused(lines.hash_join(orders, key, key, JoinType::inner, twice), "Duplicate runtime filter id");
+}
+
 TEST_CASE("C++ division, LIKE and IS NOT NULL state the expressions of TPC-H query 14",
           "[cpp_plan][plan]")
 {

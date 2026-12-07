@@ -97,6 +97,13 @@ with keys and no measure gives the distinct keys, in any phase.
 table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that
 has a match, one time, with the probe's columns only.
 
+A join can build runtime filters for the scans of its probe side in the same instance plan. A
+`RuntimeFilter` is an id the host chooses and a column: on `hash_join()` a position in the key
+lists, on `PlanNode::scan_parquet_splits()` a column of the scan. The scan keeps only the rows
+whose column can match a build key of the join that builds the filter of that id, and produces
+no row before that join has its build input complete. A filter can let extra rows through; the
+join still decides.
+
 Construction checks each plan on its own. Where the workers of a set run, and that the two
 ends of an exchange agree, belong to preparation, which has no public call yet.
 

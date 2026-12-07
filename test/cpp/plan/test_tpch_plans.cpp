@@ -2338,6 +2338,70 @@ std::vector<std::vector<duckdb::Value>> q19_expected()
                shipping));
 }
 
+// ---- A runtime filter: lineitem probes a hash table of the few parts of one size, and the
+// ---- join builds a filter of their keys for the scan of lineitem.
+
+constexpr std::uint32_t kPartFilter = 1;
+
+/// lineitem as (l_partkey, l_extendedprice): the rows whose part key the filter can match.
+sirius::PlanNode filtered_lineitem(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[]         = {{"l_partkey", DataType::int64, true},
+                             {"l_extendedprice", DataType::float64, true}};
+  RuntimeFilter filters[] = {{kPartFilter, 0}};
+  return PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value(), filters)
+    .value();
+}
+
+/// The keys of the parts of size 1.
+sirius::PlanNode small_parts(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"p_partkey", DataType::int64, true}, {"p_size", DataType::int32, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
+  auto rows = scan
+                .filter(scan.column(1)
+                          .value()
+                          .compare(Comparison::equal, Expression::literal_int32(1).value())
+                          .value())
+                .value();
+  NamedExpression key[] = {{"p_partkey", rows.column(0).value()}};
+  return rows.project(key).value();
+}
+
+/// @p lineitem probes @p parts, whose keys the join builds the filter from, and the joined rows
+/// are counted and their prices added.
+sirius::PlanNode filtered_partial(const sirius::PlanNode& lineitem, const sirius::PlanNode& parts)
+{
+  using namespace sirius;
+  std::size_t key[]     = {0};
+  RuntimeFilter built[] = {{kPartFilter, 0}};
+  Measure measures[]    = {{AggregateFunction::count_star, 0, "lines"},
+                           {AggregateFunction::sum, 1, "price"}};
+  return lineitem.hash_join(parts, key, key, JoinType::inner, built)
+    .value()
+    .aggregate(AggregatePhase::partial, {}, measures)
+    .value();
+}
+
+sirius::PlanNode filtered_final(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  Measure measures[] = {{AggregateFunction::count_star, 0, "lines"},
+                        {AggregateFunction::sum, 1, "price"}};
+  return states.aggregate(AggregatePhase::final, {}, measures).value();
+}
+
+std::vector<std::vector<duckdb::Value>> filtered_expected()
+{
+  auto con = cpu_connection();
+  return rows_of(*con.Query("SELECT count(*), sum(l_extendedprice) FROM read_parquet('" +
+                            tpch().lineitem() + "'), read_parquet('" + tpch().part() +
+                            "') WHERE l_partkey = p_partkey AND p_size = 1"));
+}
+
 /// @p actual equals @p expected row by row: strings and integers exactly, doubles closely.
 void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
                 const std::vector<std::vector<duckdb::Value>>& expected)
@@ -4634,4 +4698,183 @@ TEST_CASE("a worker's stages that are two chains run as one fragment", "[plan][t
   CHECK(on_left[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
   REQUIRE(on_right.size() == 1);
   CHECK(on_right[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+}
+
+TEST_CASE("a scan applies the runtime filter that the join above it builds", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  auto const one = WorkerSet::create("all", 1).value();
+  auto const whole =
+    filtered_final(filtered_partial(filtered_lineitem({share_of(tpch().lineitem(), 0, 1)}),
+                                    small_parts({share_of(tpch().part(), 0, 1)})));
+  std::vector<stage> stages;
+  stages.push_back(
+    {Plan::create_instance("S1", one.at(0), whole.output("result").value()).value(), 0, false});
+
+  auto const text = stages[0].plan.describe().value();
+  INFO(text);
+  CHECK(
+    text.contains("      └─ HashJoin inner [l_partkey] = build [p_partkey] builds=[rf1:p_partkey]\n"
+                  "         ├─ Scan lineitem [l_partkey, l_extendedprice]  shards=explicit_splits "
+                  "filters=[rf1:l_partkey]\n"));
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  con.BeginTransaction();
+  {
+    // The scan is under the endpoint that applies the filter, and the join publishes it.
+    auto const body = lower_instance_plan(*stages[0].plan.c_plan(), instance_bindings{})
+                        .spec.operators(*con.context);
+    CHECK(operator_types(*body) == std::vector{T::MERGE_AGGREGATE,
+                                               T::UNGROUPED_AGGREGATE,
+                                               T::HASH_JOIN,
+                                               T::CONCAT,
+                                               T::PARTITION,
+                                               T::DYNAMIC_FILTER,
+                                               T::GPU_SCAN});
+    CHECK(body->children[0]
+            ->children[0]
+            ->Cast<sirius::op::sirius_physical_hash_join>()
+            .publishes_dynamic_filters());
+  }
+  con.Rollback();
+
+  // While the stage ran, the join published a filter of its build keys to the scan's channel.
+  auto const before = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  check_rows(run_stages(stages, 1, {}, 231), filtered_expected());
+  auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  CHECK(after.publications_finished - before.publications_finished == 1);
+  CHECK(after.filters_pushed - before.filters_pushed >= 1);
+}
+
+TEST_CASE("a join whose build side is a broadcast builds a runtime filter on 4 workers",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The shape of the lineitem stage a StarRocks frontend plans for queries 5 and 17: 4 scans of
+  // part, each broadcast to 4 joins; each join probes with its own scan of lineitem, which
+  // applies the filter the join builds from the parts it received.
+  auto const part_scans = WorkerSet::create("part", 4).value();
+  auto const joins      = WorkerSet::create("join", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> parts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = small_parts({share_of(tpch().part(), worker, 4)});
+    parts           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             part_scans.at(worker),
+                             rows.exchange_sink(1, Exchange::broadcast(joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      filtered_partial(filtered_lineitem({share_of(tpch().lineitem(), worker, 4)}),
+                       PlanNode::exchange_source(1, *parts, part_scans, "S1").value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S2", joins.at(worker), partial.exchange_sink(2, Exchange::gather(root), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const totals = filtered_final(PlanNode::exchange_source(2, *states, joins, "S2").value());
+  stages.push_back(
+    {Plan::create_instance("S3", root.at(0), totals.output("result").value()).value(), 3, true});
+
+  auto const text = stages[4].plan.describe().value();
+  INFO(text);
+  CHECK(
+    text.contains("   └─ HashJoin inner [l_partkey] = build [p_partkey] builds=[rf1:p_partkey]\n"
+                  "      ├─ Scan lineitem [l_partkey, l_extendedprice]  shards=explicit_splits "
+                  "filters=[rf1:l_partkey]\n"
+                  "      └─ ExchangeSource x1 <- S1 senders=[part#0..3]\n"));
+
+  // Each of the 4 joins published the filter it built from what the exchange brought it.
+  auto con          = engine_connection();
+  auto sirius_ctx   = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  auto const before = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  check_rows(
+    run_stages(stages, 4, {{"part", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {3}}}, 232),
+    filtered_expected());
+  auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  CHECK(after.publications_finished - before.publications_finished == 4);
+}
+
+TEST_CASE("two stages of one worker each build a runtime filter of the same id",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // S1 is the join of the test above, which sends the lines of the small parts. S2 scans part
+  // again and keeps the parts that have such a line: its left semi join builds a filter, of the
+  // same id, from what S1 sends.
+  auto const lines       = WorkerSet::create("lines", 1).value();
+  auto const root        = WorkerSet::create("root", 1).value();
+  std::size_t key[]      = {0};
+  RuntimeFilter on_key[] = {{kPartFilter, 0}};
+  auto const joined =
+    filtered_lineitem({share_of(tpch().lineitem(), 0, 1)})
+      .hash_join(small_parts({share_of(tpch().part(), 0, 1)}), key, key, JoinType::inner, on_key)
+      .value();
+  auto const s1 =
+    Plan::create_instance(
+      "S1", lines.at(0), joined.exchange_sink(1, Exchange::gather(root), "S2").value())
+      .value();
+  Field part_key[] = {{"p_partkey", DataType::int64, true}};
+  ScanSplit all[]  = {share_of(tpch().part(), 0, 1)};
+  Measure count[]  = {{AggregateFunction::count_star, 0, "parts"}};
+  auto const s2 =
+    Plan::create_instance(
+      "S2",
+      root.at(0),
+      PlanNode::scan_parquet_splits("part", all, Schema::create(part_key).value(), on_key)
+        .value()
+        .hash_join(PlanNode::exchange_source(1, joined.schema(), lines, "S1").value(),
+                   key,
+                   key,
+                   JoinType::left_semi,
+                   on_key)
+        .value()
+        .aggregate(AggregatePhase::single, {}, count)
+        .value()
+        .output("result")
+        .value())
+      .value();
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"lines", {0}}, {"root", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 233;
+
+  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
+  auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  std::vector<std::vector<duckdb::Value>> rows;
+  con.BeginTransaction();
+  {
+    streaming_fragment fragment(*con.context,
+                                sirius::plan::lower_worker_plans(stages, bindings).spec);
+    fragment.build();
+    run_receiver(fragment, *ranks.all[0].service, bindings.query);
+    rows = rows_of(*fragment.take_result());
+  }
+  con.Rollback();
+  // Each join published its own filter: the build side of S2's is the exchange source that
+  // S1's sink is under.
+  auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  CHECK(after.publications_finished - before.publications_finished == 2);
+  auto cpu      = cpu_connection();
+  auto expected = cpu.Query("SELECT count(*) FROM read_parquet('" + tpch().part() +
+                            "') WHERE p_partkey IN (SELECT l_partkey FROM read_parquet('" +
+                            tpch().lineitem() + "'), read_parquet('" + tpch().part() +
+                            "') WHERE l_partkey = p_partkey AND p_size = 1)");
+  check_rows(rows, rows_of(*expected));
 }

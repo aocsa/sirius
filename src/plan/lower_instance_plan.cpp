@@ -2,13 +2,18 @@
 #include "plan/lower_instance_plan.hpp"
 
 #include "c_api/plan_internal.hpp"
+#include "cudf/cudf_utils.hpp"
 #include "exchange/fragment_edges.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
+#include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "op/partition/consumer_partition_policy.hpp"
+#include "op/scan/dynamic_filter_merge.hpp"
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
+#include "op/scan/sirius_physical_dynamic_filter.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
@@ -20,7 +25,9 @@
 #include "op/sirius_physical_top_n_merge.hpp"
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
+#include "plan/waiting_scan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
+#include "planner/sirius_plan_join_utils.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -32,6 +39,8 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -254,6 +263,18 @@ struct producer {
   exec::exchange_output output;
 };
 
+/// Where a scan applies a runtime filter: its channel, shared by all filters of the scan, and
+/// the column of its output the filter is for.
+struct filter_target {
+  waiting_scan* scan;
+  std::shared_ptr<op::sirius_dynamic_filter_set> channel;
+  std::size_t column;
+  cudf::data_type type;
+};
+
+/// By filter id. An id can name a column of more than one scan.
+using filter_targets = std::multimap<uint32_t, filter_target>;
+
 struct build_state {
   duckdb::ClientContext& context;
   duckdb::SiriusContext& sirius;
@@ -268,7 +289,21 @@ struct build_state {
     std::make_shared<transparent::read_view_registry>();
   uint64_t generation     = planner::reserve_standalone_plan_generation();
   uint64_t next_scan_node = 1;
+  /// The filters that the scans built so far apply and no join above them builds yet: those of
+  /// the stage being built, and under a join those of the input being built.
+  filter_targets filters;
 };
+
+/// A filter id names one filter of one stage, so a stage's joins build every filter its scans
+/// apply.
+void check_filters_built(const build_state& build)
+{
+  if (build.filters.empty()) { return; }
+  throw sirius::invalid_input_exception(
+    "lower_instance_plan: a scan applies runtime filter " +
+    std::to_string(build.filters.begin()->first) +
+    ", which no hash join of its stage builds for its probe input");
+}
 
 operator_ptr scan_operator(const sirius_plan_node& node,
                            const ir::parquet_split_scan& scan,
@@ -320,13 +355,148 @@ operator_ptr scan_operator(const sirius_plan_node& node,
   info->physical_contract.profiles = info->profiles;
   // A fragment publishes cuDF batches directly; it has no DuckDB host exporter.
   info->physical_contract.host_export_available = false;
-  return duckdb::make_uniq<op::scan::sirius_gpu_scan_operator>(
-    logical_types(*node.schema),
-    0,
-    op::scan::make_ingestible(std::move(info)),
-    contract,
-    &build.sirius,
-    build.read_views);
+
+  auto types = logical_types(*node.schema);
+  if (scan.filters.empty()) {
+    return duckdb::make_uniq<op::scan::sirius_gpu_scan_operator>(
+      std::move(types),
+      0,
+      op::scan::make_ingestible(std::move(info)),
+      contract,
+      &build.sirius,
+      build.read_views);
+  }
+  // The planner's scan under a dynamic filter endpoint: the scan prunes and decodes with the
+  // filters of its channel, and the endpoint applies them to the rows. The joins that publish
+  // on the channel are built after the scan, so it has no producer yet. The scan waits for the
+  // build input of each of them.
+  auto channel                 = std::make_shared<op::sirius_dynamic_filter_set>();
+  info->sirius_dynamic_filters = channel;
+  auto ingestible              = op::scan::make_ingestible(std::move(info));
+  auto consumer                = op::scan::make_dynamic_filter_consumer(
+    channel,
+    op::scan::dynamic_filter_apply_mode::MEMBERSHIP_MASKS_ONLY,
+    build.sirius.get_config().get_operator_params().dynamic_filter_keep_threshold,
+    op::scan::scan_decode_bindings(*ingestible, types.size()),
+    &build.sirius.get_dynamic_filter_stats());
+  auto endpoint = duckdb::make_uniq<op::scan::sirius_physical_dynamic_filter>(types, 0, consumer);
+  auto waiting  = duckdb::make_uniq<waiting_scan>(
+    types, 0, std::move(ingestible), contract, &build.sirius, build.read_views, consumer);
+  for (const auto& filter : scan.filters) {
+    // Every column type of a plan has a cuDF type.
+    build.filters.emplace(
+      filter.id,
+      filter_target{
+        waiting.get(), channel, filter.column, *sirius::get_cudf_type(types[filter.column])});
+  }
+  endpoint->children.push_back(std::move(waiting));
+  return endpoint;
+}
+
+/// What @p join publishes for the filters it builds: one admitted key per key position a filter
+/// is built from, and one target per scan of @p probe_filters that applies one of them. Takes
+/// those filters out of @p probe_filters and adds those scans to @p scans.
+op::dynamic_filter_publish_plan publish_plan(const ir::hash_join& join,
+                                             filter_targets& probe_filters,
+                                             std::vector<waiting_scan*>& scans,
+                                             build_state& build)
+{
+  using plan = op::dynamic_filter_publish_plan;
+  if (join.filters.empty()) { return {}; }
+  std::vector<plan::admitted_key> keys;
+  std::vector<plan::probe_target> targets;
+  // By key position.
+  std::map<std::size_t, std::size_t> key_of;
+  for (const auto& filter : join.filters) {
+    auto const [first, last] = probe_filters.equal_range(filter.id);
+    if (first == last) {
+      throw sirius::invalid_input_exception(
+        "lower_instance_plan: a hash join builds runtime filter " + std::to_string(filter.id) +
+        ", which no scan of its probe input in the same stage applies");
+    }
+    auto const build_column = join.build_keys[filter.column];
+    auto const& field       = join.build->schema->fields[build_column];
+    auto const type         = *sirius::get_cudf_type(logical_type(field.type));
+    if (!op::membership_key_supported(type)) {
+      throw sirius::invalid_input_exception(
+        "lower_instance_plan: runtime filter " + std::to_string(filter.id) +
+        " is built from key '" + field.name +
+        "', whose type the engine's dynamic filters do not take: they take Int64, Int32, Date "
+        "and String keys");
+    }
+    auto const [key, added] = key_of.try_emplace(filter.column, keys.size());
+    if (added) {
+      // A direct column on both sides. The zero cardinality leaves the coverage gate off: the
+      // host planned the filter, so the join builds it whatever its build input holds.
+      keys.push_back(
+        {.planner_condition_index = filter.column,
+         .build_key_ordinal       = static_cast<cudf::size_type>(build_column),
+         .probe_key_ordinal       = static_cast<cudf::size_type>(join.probe_keys[filter.column]),
+         .storage_type            = type,
+         .probe_storage_type      = type,
+         .key_shape               = {},
+         .build_key_domain        = {.cardinality = 0}});
+    }
+    for (auto scan = first; scan != last; ++scan) {
+      if (scan->second.type != type) {
+        throw sirius::invalid_input_exception(
+          "lower_instance_plan: runtime filter " + std::to_string(filter.id) +
+          " is applied to a scan column whose type is not that of key '" + field.name +
+          "' it is built from");
+      }
+      auto target = std::find_if(targets.begin(), targets.end(), [&](const auto& candidate) {
+        return candidate.filter_set == scan->second.channel;
+      });
+      if (target == targets.end()) {
+        targets.push_back({.filter_set               = scan->second.channel,
+                           .route_class              = op::dynamic_filter_route_class::scan,
+                           .accepts_zone_map_filters = true,
+                           .key_bindings             = {}});
+        target = std::prev(targets.end());
+        scans.push_back(scan->second.scan);
+      }
+      target->key_bindings.push_back({.admitted_key_index   = key->second,
+                                      .channel_push_ordinal = scan->second.column,
+                                      .probe_storage_type   = type});
+    }
+    probe_filters.erase(first, last);
+  }
+
+  // A replica of each filter on every GPU, staged through that GPU's NUMA-local HOST space or
+  // else the first one, as the planner places them.
+  auto& memory           = build.sirius.get_memory_manager();
+  auto const gpu_spaces  = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::GPU);
+  auto const host_spaces = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+  if (gpu_spaces.empty() || host_spaces.empty()) {
+    throw sirius::invalid_input_exception(
+      "lower_instance_plan: runtime filters need a GPU and a HOST memory space");
+  }
+  auto const& topology = build.sirius.get_config().get_hw_topology();
+  std::vector<op::dynamic_filter_replica_space> replicas;
+  for (auto const* gpu_space : gpu_spaces) {
+    auto const gpu_id = gpu_space->get_device_id();
+    auto const gpu =
+      std::find_if(topology.gpus.begin(), topology.gpus.end(), [gpu_id](auto const& info) {
+        return static_cast<int>(info.id) == gpu_id;
+      });
+    auto const numa_node = gpu == topology.gpus.end() ? -1 : gpu->numa_node;
+    auto const local_host =
+      std::find_if(host_spaces.begin(), host_spaces.end(), [numa_node](auto const* host) {
+        return numa_node >= 0 && host->get_device_id() == numa_node;
+      });
+    replicas.emplace_back(*memory.get_memory_space(cucascade::memory::Tier::GPU, gpu_id),
+                          local_host == host_spaces.end() ? *host_spaces.front() : **local_host);
+  }
+  const auto& params = build.sirius.get_config().get_operator_params();
+  return plan{std::move(keys),
+              std::move(targets),
+              std::move(replicas),
+              {.emit_zone_map_filters     = params.enable_dynamic_zone_map_filter,
+               .emit_key_ranges           = params.enable_dynamic_filter_row_group_pruning,
+               .domain_coverage_threshold = params.dynamic_filter_domain_coverage_threshold,
+               .inlist_max_l2_fraction    = params.dynamic_filter_inlist_max_l2_fraction,
+               .enable_multi_partition    = params.enable_dynamic_filter_multi_partition,
+               .max_bloom_bytes_per_gpu   = params.max_dynamic_filter_bloom_bytes_per_gpu()}};
 }
 
 /// A partial aggregate is the local half alone, whose output is the states. A final one is the
@@ -464,8 +634,12 @@ operator_ptr source_operator(uint32_t id, build_state& build)
     exec::fragment_spec sender;
     sender.exchange_output = found->second.output;
     sender.edges           = build.edges;
-    source->children.push_back(
-      exchange::make_fragment_sink(sender, node_operator(*found->second.body, build)));
+    // The sender is another stage, with runtime filters of its own.
+    auto receiver = std::exchange(build.filters, {});
+    auto body     = node_operator(*found->second.body, build);
+    check_filters_built(build);
+    build.filters = std::move(receiver);
+    source->children.push_back(exchange::make_fragment_sink(sender, std::move(body)));
   }
   return source;
 }
@@ -532,22 +706,35 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
       conditions.push_back(std::move(condition));
     }
     const auto& params = build.sirius.get_config().get_operator_params();
+    // The build input is lowered before the probe input: source_operator() gives the stages
+    // that no stage of this worker reads to the sources in the order it meets them. Each input
+    // is lowered alone, so the join builds its filters for the scans of its probe input only.
+    // What it does not build stays for a join above.
+    auto above         = std::exchange(build.filters, {});
+    auto built         = node_operator(*join->build, build);
+    auto build_filters = std::exchange(build.filters, {});
+    auto probe         = node_operator(*join->probe, build);
+    auto probe_filters = std::exchange(build.filters, std::move(above));
+    std::vector<waiting_scan*> scans;
+    auto filter_plan = publish_plan(*join, probe_filters, scans, build);
+    build.filters.merge(build_filters);
+    build.filters.merge(probe_filters);
     // children[0] probes and children[1] builds: the sides stay as the plan states them.
-    auto joined = duckdb::make_uniq<op::sirius_physical_hash_join>(
+    auto joined = planner::make_hash_join(
       output,
-      node_operator(*join->probe, build),
-      node_operator(*join->build, build),
+      std::move(probe),
+      std::move(built),
       std::move(conditions),
       join->type == SIRIUS_JOIN_INNER ? duckdb::JoinType::INNER : duckdb::JoinType::SEMI,
-      duckdb::vector<std::size_t>{},
-      duckdb::vector<std::size_t>{},
-      duckdb::vector<sirius::logical_type>{},
-      0,
-      params.max_build_hash_table_bytes,
-      op::dynamic_filter_publish_plan{},
-      params.hash_partition_bytes,
-      params.max_broadcast_join_size);
-    return planner::make_partitioned_join(std::move(joined), params, &build.sirius);
+      params,
+      {.dynamic_filter_plan       = std::move(filter_plan),
+       .dynamic_filter_stats_sink = &build.sirius.get_dynamic_filter_stats()});
+    auto* publisher  = joined.get();
+    auto partitioned = planner::make_partitioned_join(std::move(joined), params, &build.sirius);
+    for (auto* scan : scans) {
+      scan->wait_for(*publisher);
+    }
+    return partitioned;
   }
   const auto& aggregate = std::get<ir::aggregate>(node.value);
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);
@@ -669,6 +856,7 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
     }
     build_state build{context, *sirius, *producers, edges, unread};
     auto tree = node_operator(*root, build);
+    check_filters_built(build);
     if (!build.unread.empty()) {
       throw sirius::not_implemented_exception(
         "lower_worker_plans: stages of one worker that do not feed one another, and no "

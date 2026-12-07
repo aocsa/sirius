@@ -190,6 +190,18 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
   fail("unknown expression '" + kind + "'");
 }
 
+/// The runtime filters of a scan or a join, whose @p column is "column" or "key"; none where
+/// the node has no "runtime_filters".
+std::vector<sirius::RuntimeFilter> runtime_filters(yyjson_val* n, const char* column)
+{
+  std::vector<sirius::RuntimeFilter> filters;
+  if (yyjson_obj_get(n, "runtime_filters") == nullptr) { return filters; }
+  for (auto* filter : list(n, "runtime_filters")) {
+    filters.push_back({static_cast<std::uint32_t>(number(filter, "id")), number(filter, column)});
+  }
+  return filters;
+}
+
 using worker_sets = std::map<std::string, sirius::WorkerSet>;
 
 sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
@@ -201,7 +213,8 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     for (auto* split : list(n, "splits")) {
       splits.push_back({text(split, "path"), number(split, "offset"), number(split, "length")});
     }
-    return ok(PlanNode::scan_parquet_splits(text(n, "table"), splits, schema_of(n)));
+    return ok(PlanNode::scan_parquet_splits(
+      text(n, "table"), splits, schema_of(n), runtime_filters(n, "column")));
   }
   if (op == "exchange_source") {
     return ok(PlanNode::exchange_source(static_cast<std::uint32_t>(number(n, "exchange")),
@@ -218,7 +231,8 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
                                                        {"left_semi", JoinType::left_semi}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
-    return ok(probe.hash_join(build, probe_keys, build_keys, type->second));
+    return ok(
+      probe.hash_join(build, probe_keys, build_keys, type->second, runtime_filters(n, "key")));
   }
   auto const input = node(member(n, "input"), sets);
   if (op == "filter") { return ok(input.filter(expression(member(n, "predicate"), input))); }

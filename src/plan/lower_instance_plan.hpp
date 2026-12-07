@@ -47,7 +47,8 @@ struct lowered_instance {
 
 /// Lowers @p plan.
 ///
-/// - A split scan becomes a GPU_SCAN of its files, columns and byte ranges.
+/// - A split scan becomes a GPU_SCAN of its files, columns and byte ranges. One that applies
+///   runtime filters is under a DYNAMIC_FILTER endpoint, on the channel its filters arrive on.
 /// - A filter becomes a FILTER and a project node a PROJECTION, each over the engine's own
 ///   expression tree.
 /// - A partial aggregate becomes a HASH_GROUP_BY, whose output is the states. A final aggregate
@@ -56,7 +57,10 @@ struct lowered_instance {
 ///   give the distinct keys.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it.
 /// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
-///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join.
+///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join. A
+///   runtime filter it builds is a dynamic filter of that build key, which it publishes to the
+///   scans of its probe input that apply the filter of the same id when its build input arrives
+///   whole. A filter id names one filter of one instance plan.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of
@@ -69,6 +73,12 @@ struct lowered_instance {
 /// @throws sirius::not_implemented_exception naming a node the lowering has no operator for (a
 ///         single-file scan), and on a final aggregate whose input is not its keys followed by
 ///         one state per measure.
+///
+/// The spec's operator source throws sirius::invalid_input_exception, when the fragment is
+/// built, on a hash join that builds a runtime filter which no scan under its probe input in the
+/// same stage applies, on a scan that applies one which no hash join of its stage builds, on a
+/// filter built from a Boolean or Float64 key, which the engine's dynamic filters do not take,
+/// and on a filter applied to a scan column whose type is not its key's.
 [[nodiscard]] lowered_instance lower_instance_plan(const sirius_plan& plan,
                                                    const instance_bindings& bindings);
 

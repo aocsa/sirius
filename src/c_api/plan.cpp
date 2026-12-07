@@ -201,6 +201,19 @@ std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_k
   }
   return result;
 }
+/// The runtime filters at @p columns of @p schema, as `rf2:a, rf5:b`.
+std::string filters_text(const sirius_schema& schema,
+                         const std::vector<runtime_filter>& filters,
+                         const std::vector<size_t>* columns = nullptr)
+{
+  std::string result;
+  for (const auto& filter : filters) {
+    if (!result.empty()) { result += ", "; }
+    auto column = columns ? (*columns)[filter.column] : filter.column;
+    result += "rf" + std::to_string(filter.id) + ":" + absl::CHexEscape(schema.fields[column].name);
+  }
+  return result;
+}
 std::string node_text(const sirius_plan_node& node,
                       std::unordered_map<const sirius_expression*, size_t>& expressions,
                       std::string& definitions)
@@ -223,7 +236,9 @@ std::string node_text(const sirius_plan_node& node,
   }
   if (auto scan = std::get_if<parquet_split_scan>(&node.value)) {
     return "Scan " + absl::CHexEscape(scan->table) + " [" + column_names(*node.schema) +
-           "]  shards=explicit_splits";
+           "]  shards=explicit_splits" +
+           (scan->filters.empty() ? ""
+                                  : " filters=[" + filters_text(*node.schema, scan->filters) + "]");
   }
   if (auto sink = std::get_if<exchange_sink>(&node.value)) {
     auto routing = sink->mode == SIRIUS_EXCHANGE_GATHER ? std::string("gather")
@@ -257,7 +272,11 @@ std::string node_text(const sirius_plan_node& node,
   if (auto value = std::get_if<hash_join>(&node.value)) {
     return std::string("HashJoin ") + (value->type == SIRIUS_JOIN_INNER ? "inner" : "left_semi") +
            " [" + column_names(*value->probe->schema, &value->probe_keys) + "] = build [" +
-           column_names(*value->build->schema, &value->build_keys) + "]";
+           column_names(*value->build->schema, &value->build_keys) + "]" +
+           (value->filters.empty()
+              ? ""
+              : " builds=[" +
+                  filters_text(*value->build->schema, value->filters, &value->build_keys) + "]");
   }
   const auto& value = std::get<aggregate>(node.value);
   const auto& input = *value.input->schema;
@@ -304,6 +323,21 @@ std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
     require(keys[i].descending <= 1 && keys[i].nulls_first <= 1,
             "Sort key direction and NULL placement must be 0 or 1");
     result.push_back({keys[i].column, keys[i].descending != 0, keys[i].nulls_first != 0});
+  }
+  return result;
+}
+/// The runtime filters of a scan of @p columns columns, or of a join of that many keys.
+std::vector<runtime_filter> runtime_filters_of(const sirius_runtime_filter* filters,
+                                               size_t filter_count,
+                                               size_t columns)
+{
+  require(filters || !filter_count, "Runtime filters are NULL");
+  std::vector<runtime_filter> result;
+  std::set<uint32_t> ids;
+  for (size_t i = 0; i < filter_count; ++i) {
+    require(filters[i].column < columns, "Runtime filter column is out of range");
+    require(ids.insert(filters[i].id).second, "Duplicate runtime filter id");
+    result.push_back({filters[i].id, filters[i].column});
   }
   return result;
 }
@@ -426,6 +460,8 @@ sirius_status sirius_plan_scan_parquet_splits(const char* table,
                                               const sirius_scan_split* splits,
                                               size_t split_count,
                                               const sirius_schema* schema,
+                                              const sirius_runtime_filter* filters,
+                                              size_t filter_count,
                                               sirius_plan_node** out_node,
                                               sirius_error** out_error) noexcept
 {
@@ -453,8 +489,11 @@ sirius_status sirius_plan_scan_parquet_splits(const char* table,
         require(spans[i - 1].second <= spans[i].first, "Two splits of one file overlap");
       }
     }
+    auto applied = runtime_filters_of(filters, filter_count, schema->fields.size());
     return new sirius_plan_node(
-      acquire(schema), parquet_split_scan{std::move(name), std::move(result)}, 1);
+      acquire(schema),
+      parquet_split_scan{std::move(name), std::move(result), std::move(applied)},
+      1);
   });
 }
 sirius_status sirius_expression_column(const sirius_plan_node* input,
@@ -797,6 +836,8 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                     const size_t* probe_keys,
                                     const size_t* build_keys,
                                     size_t key_count,
+                                    const sirius_runtime_filter* filters,
+                                    size_t filter_count,
                                     sirius_plan_node** out_node,
                                     sirius_error** out_error) noexcept
 {
@@ -807,7 +848,12 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
     require(probe_keys && build_keys && key_count, "Expected at least one pair of join keys");
     auto depth = 1 + std::max(probe->depth, build->depth);
     require(depth <= max_depth, "Plan node depth exceeds 256");
-    hash_join value{acquire(probe), acquire(build), {}, {}, type};
+    hash_join value{acquire(probe),
+                    acquire(build),
+                    {},
+                    {},
+                    type,
+                    runtime_filters_of(filters, filter_count, key_count)};
     const auto& left  = probe->schema->fields;
     const auto& right = build->schema->fields;
     for (size_t i = 0; i < key_count; ++i) {
