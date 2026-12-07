@@ -103,10 +103,13 @@ has a match, one time, with the probe's columns only. With `JoinType::left_outer
 outer join: each probe row with each of its matches, or one time with NULL build columns if it
 has none. The build's columns are nullable in its output, and `Expression::is_null()` tells
 the rows without a match. `Expression::not_()` is the opposite of a Boolean expression: over a
-`like()`, a NOT LIKE.
+`like()`, a NOT LIKE. With `JoinType::right_semi` it is a right semi join: each build row that
+has a match in the probe side, one time, with the build's columns only; the node still probes.
+`Expression::cast()` gives an Int32 or an Int64 expression as a Float64, to compare it with one.
 
 An inner or a left semi join can build runtime filters for the scans of its probe side in the
-same instance plan; a left outer join, which keeps the probe rows without a match, builds none. A
+same instance plan; a left outer join, which keeps the probe rows without a match, builds none,
+and neither does a right semi join. A
 `RuntimeFilter` is an id the host chooses and a column: on `hash_join()` a position in the key
 lists, on `PlanNode::scan_parquet_splits()` a column of the scan. The scan keeps only the rows
 whose column can match a build key of the join that builds the filter of that id, and produces

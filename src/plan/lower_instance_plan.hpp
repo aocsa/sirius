@@ -57,10 +57,12 @@ struct lowered_instance {
 ///   give the distinct keys.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it.
 /// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
-///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join and a
-///   left outer join a LEFT join. A runtime filter it builds is a dynamic filter of that build
-///   key, which it publishes to the scans of its probe input that apply the filter of the same
-///   id when its build input arrives whole. A filter id names one filter of one instance plan.
+///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join, a
+///   left outer join a LEFT join, and a right semi join a RIGHT_SEMI join that keeps its build
+///   rows and streams its probe rows. A runtime filter it builds is a dynamic filter of that
+///   build key, which it publishes to the scans of its probe input that apply the filter of the
+///   same id when its build input arrives whole. A filter id names one filter of one instance
+///   plan.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of

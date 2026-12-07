@@ -678,6 +678,63 @@ TEST_CASE("A C++ left outer join, IS NULL and NOT state the customers of TPC-H q
   CHECK_FALSE(customer.hash_join(customer, key, key, JoinType::left_outer).has_value());
 }
 
+TEST_CASE("A C++ right semi join and a cast state the suppliers of TPC-H query 20",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field partsupp_fields[] = {{"ps_suppkey", DataType::int64, false},
+                             {"ps_availqty", DataType::int32, true},
+                             {"half_quantity", DataType::float64, true}};
+  Field supplier_fields[] = {{"s_suppkey", DataType::int64, false},
+                             {"s_name", DataType::string, true}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto partsupp =
+    PlanNode::scan_parquet_splits("partsupp", splits, Schema::create(partsupp_fields).value())
+      .value();
+  auto supplier =
+    PlanNode::scan_parquet_splits("supplier", splits, Schema::create(supplier_fields).value())
+      .value();
+  // An Int32 compares with a Float64 as a Float64.
+  auto available = partsupp.column(1).value().cast(DataType::float64).value();
+  CHECK(available.type() == DataType::float64);
+  CHECK(available.nullable());
+  auto enough =
+    partsupp.filter(available.compare(Comparison::greater, partsupp.column(2).value()).value())
+      .value();
+
+  // The suppliers that have such a part, one time each: the build's columns only.
+  std::size_t key[] = {0};
+  auto joined       = enough.hash_join(supplier, key, key, JoinType::right_semi).value();
+  REQUIRE(joined.schema().size() == 2);
+  CHECK(joined.schema().field(0).value().name == "s_suppkey");
+  CHECK_FALSE(joined.schema().field(0).value().nullable);
+  CHECK(joined.schema().field(1).value().name == "s_name");
+  CHECK(Plan::from_root(joined).value().describe().value() ==
+        "e2 = $1\n"
+        "e1 = CAST(e2 AS Float64)\n"
+        "e3 = $2\n"
+        "e0 = e1 > e3\n"
+        "HashJoin right_semi [ps_suppkey] = build [s_suppkey]\n"
+        "├─ Filter(e0)\n"
+        "│  └─ Scan partsupp [ps_suppkey, ps_availqty, half_quantity]  shards=explicit_splits\n"
+        "└─ Scan supplier [s_suppkey, s_name]  shards=explicit_splits\n");
+
+  // Only an Int32 or an Int64 is cast, and only to a Float64; a right semi join builds no
+  // runtime filter.
+  auto refused = partsupp.column(2).value().cast(DataType::float64);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK(refused.error().message == "Cast input is not Int32 or Int64");
+  auto narrowed = partsupp.column(0).value().cast(DataType::int32);
+  REQUIRE_FALSE(narrowed.has_value());
+  CHECK(narrowed.error().message == "Cast type is not Float64");
+  RuntimeFilter built[] = {{5, 0}};
+  auto filtering        = enough.hash_join(supplier, key, key, JoinType::right_semi, built);
+  REQUIRE_FALSE(filtering.has_value());
+  CHECK(filtering.error().code == ErrorCode::invalid_argument);
+  CHECK(filtering.error().message == "A right semi join builds no runtime filter");
+}
+
 TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_plan][plan]")
 {
   using namespace sirius;

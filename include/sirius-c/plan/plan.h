@@ -368,6 +368,19 @@ SIRIUS_EXPORT sirius_status sirius_expression_is_null(const sirius_expression* i
 SIRIUS_EXPORT sirius_status sirius_expression_not(const sirius_expression* input,
                                                   sirius_expression** out_expression,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** The value of an Int32 or Int64 expression as a Float64. type, the type of the result, is
+ * SIRIUS_TYPE_FLOAT64; an input of any other type and any other type are refused. The result
+ * has the nullability and the scope of input. input and out_expression must not be NULL.
+ * @code{.c}
+ * sirius_expression *available = NULL;
+ * sirius_status status =
+ *   sirius_expression_cast(availqty, SIRIUS_TYPE_FLOAT64, &available, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_expression_cast(const sirius_expression* input,
+                                                   sirius_data_type type,
+                                                   sirius_expression** out_expression,
+                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** The calendar year of a Date expression, as 1995 for 1995-03-15. The result is Int64, with
  * the nullability and the scope of input. input and out_expression must not be NULL.
  * @code{.c}
@@ -531,7 +544,12 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of the rows a hash join returns. */
 typedef uint32_t sirius_join_type;
-enum { SIRIUS_JOIN_INNER = 1, SIRIUS_JOIN_LEFT_SEMI = 2, SIRIUS_JOIN_LEFT_OUTER = 3 };
+enum {
+  SIRIUS_JOIN_INNER      = 1,
+  SIRIUS_JOIN_LEFT_SEMI  = 2,
+  SIRIUS_JOIN_LEFT_OUTER = 3,
+  SIRIUS_JOIN_RIGHT_SEMI = 4
+};
 /** Join two inputs on equal keys with a hash table of the second input, the build side; the
  * first input, the probe side, is matched against it. probe_keys[i] and build_keys[i] are
  * zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
@@ -541,13 +559,15 @@ enum { SIRIUS_JOIN_INNER = 1, SIRIUS_JOIN_LEFT_SEMI = 2, SIRIUS_JOIN_LEFT_OUTER 
  * SIRIUS_JOIN_LEFT_SEMI returns each probe row that has such a match in the build input, one
  * time: the output is the probe's columns only. SIRIUS_JOIN_LEFT_OUTER returns each probe row
  * with each of its matches, and one time with NULL build columns if it has none: the output is
- * the inner join's, with the build's columns nullable. Any other type is refused.
+ * the inner join's, with the build's columns nullable. SIRIUS_JOIN_RIGHT_SEMI returns each
+ * build row that has a match in the probe input, one time: the output is the build's columns
+ * only, and the first input still probes. Any other type is refused.
  *
  * filters are the runtime filters the join builds, for the scans of its probe input that name
  * the same ids (sirius_plan_scan_parquet_splits()). column is less than key_count, and the join
  * names an id once. An inner and a left semi join build filters; a left outer join keeps the
- * probe rows without a match, so it builds none and filter_count is zero. filters may be NULL
- * when filter_count is zero.
+ * probe rows without a match, so it builds none, and a right semi join builds none either: for
+ * both filter_count is zero. filters may be NULL when filter_count is zero.
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;

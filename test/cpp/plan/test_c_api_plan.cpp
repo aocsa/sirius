@@ -594,6 +594,60 @@ TEST_CASE("C year states an Int64 of a Date and refuses other inputs", "[public_
                        "Filter(e0)\n"));
 }
 
+TEST_CASE("C cast states a Float64 of an Int32 or an Int64 and refuses other types",
+          "[public_plan]")
+{
+  const sirius_field fields[] = {{"availqty", 8, SIRIUS_TYPE_INT32, 1},
+                                 {"id", 2, SIRIUS_TYPE_INT64, 0},
+                                 {"total", 5, SIRIUS_TYPE_FLOAT64, 1}};
+  sirius_schema* raw          = nullptr;
+  REQUIRE(sirius_schema_create(fields, 3, &raw, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw, sirius_schema_release);
+  auto source            = scan(columns.get());
+  auto availqty          = column(source.get(), 0);
+  auto id                = column(source.get(), 1);
+  auto total             = column(source.get(), 2);
+  sirius_expression* out = nullptr;
+
+  REQUIRE(sirius_expression_cast(availqty.get(), SIRIUS_TYPE_FLOAT64, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  expression_handle available(out, sirius_expression_release);
+  CHECK(sirius_expression_type(available.get()) == SIRIUS_TYPE_FLOAT64);
+  CHECK(sirius_expression_nullable(available.get()) == 1);
+  REQUIRE(sirius_expression_cast(id.get(), SIRIUS_TYPE_FLOAT64, &out, nullptr) == SIRIUS_SUCCESS);
+  expression_handle real_id(out, sirius_expression_release);
+  CHECK(sirius_expression_type(real_id.get()) == SIRIUS_TYPE_FLOAT64);
+  CHECK(sirius_expression_nullable(real_id.get()) == 0);
+
+  auto refused = [&](const sirius_expression* input, sirius_data_type type) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_expression_cast(input, type, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string text(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return text;
+  };
+  CHECK(refused(total.get(), SIRIUS_TYPE_FLOAT64) == "Cast input is not Int32 or Int64");
+  CHECK(refused(availqty.get(), SIRIUS_TYPE_INT64) == "Cast type is not Float64");
+  CHECK(refused(id.get(), SIRIUS_TYPE_STRING) == "Cast type is not Float64");
+  CHECK(sirius_expression_cast(nullptr, SIRIUS_TYPE_FLOAT64, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  CHECK(sirius_expression_cast(availqty.get(), SIRIUS_TYPE_FLOAT64, nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+
+  // The cast is a Float64 as any other: it compares with a Float64 column.
+  auto enough    = compare(available.get(), total.get());
+  auto described = plan(filter(source.get(), enough.get()).get());
+  CHECK(std::string_view(sirius_plan_describe(described.get()))
+          .starts_with("e2 = $0\n"
+                       "e1 = CAST(e2 AS Float64)\n"
+                       "e3 = $2\n"
+                       "e0 = e1 = e3\n"
+                       "Filter(e0)\n"));
+}
+
 TEST_CASE("C schemas reject malformed names and field descriptors", "[public_plan]")
 {
   const std::array<std::string, 10> invalid_names{"",
@@ -1300,8 +1354,8 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
 }
 
 TEST_CASE(
-  "C hash joins print their type: a left semi join keeps the probe's columns, and a left "
-  "outer join makes the build's nullable",
+  "C hash joins print their type: a left semi join keeps the probe's columns, a left outer "
+  "join makes the build's nullable, and a right semi join keeps the build's columns",
   "[public_plan][plan]")
 {
   const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
@@ -1383,7 +1437,28 @@ TEST_CASE(
         "└─ Scan line_counts [l_orderkey, lines]  shards=explicit_splits\n");
   CHECK(join(orders.get(), SIRIUS_JOIN_LEFT_OUTER).first == SIRIUS_INVALID_ARGUMENT);
 
-  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_LEFT_OUTER + 1u}) {
+  // The line counts of the orders there are: the build's columns, as the build declares them,
+  // and orders still probes.
+  auto [right_status, right] = join(counts.get(), SIRIUS_JOIN_RIGHT_SEMI);
+  REQUIRE(right_status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_input(right.get()) == orders.get());
+  CHECK(sirius_plan_node_build_input(right.get()) == counts.get());
+  auto* built = sirius_plan_node_schema(right.get());
+  REQUIRE(sirius_schema_field_count(built) == 2);
+  REQUIRE(sirius_schema_field(built, 0, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "l_orderkey");
+  REQUIRE(sirius_schema_field(built, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "lines");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  CHECK(observed.nullable == 0);
+  CHECK(std::string(sirius_plan_describe(plan(right.get()).get())) ==
+        "HashJoin right_semi [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan line_counts [l_orderkey, lines]  shards=explicit_splits\n");
+  // The probe's names are not in its output, so they may be the build's.
+  CHECK(join(orders.get(), SIRIUS_JOIN_RIGHT_SEMI).first == SIRIUS_SUCCESS);
+
+  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_RIGHT_SEMI + 1u}) {
     sirius_plan_node* out = nullptr;
     sirius_error* error   = nullptr;
     CHECK(sirius_plan_hash_join(
@@ -1476,6 +1551,9 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   CHECK(join(SIRIUS_JOIN_LEFT_OUTER, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "A left outer join builds no runtime filter");
   CHECK(join(SIRIUS_JOIN_LEFT_OUTER, nullptr, 0).first == SIRIUS_SUCCESS);
+  CHECK(join(SIRIUS_JOIN_RIGHT_SEMI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A right semi join builds no runtime filter");
+  CHECK(join(SIRIUS_JOIN_RIGHT_SEMI, nullptr, 0).first == SIRIUS_SUCCESS);
 
   // A join's filter names a position in its key lists, not a column.
   const sirius_runtime_filter not_a_key[] = {{5, 1}};

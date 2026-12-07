@@ -170,6 +170,9 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
   if (kind == "is_null") { return ok(expression(member(e, "input"), input).is_null()); }
   if (kind == "not") { return ok(expression(member(e, "input"), input).not_()); }
   if (kind == "year") { return ok(expression(member(e, "input"), input).year()); }
+  if (kind == "cast") {
+    return ok(expression(member(e, "input"), input).cast(type_of(text(e, "type"))));
+  }
   auto const left  = expression(member(e, "l"), input);
   auto const right = expression(member(e, "r"), input);
   if (kind == "and") { return ok(left.and_(right)); }
@@ -232,7 +235,8 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     auto const build_keys = positions(n, "build_keys");
     static const std::map<std::string, JoinType> types{{"inner", JoinType::inner},
                                                        {"left_semi", JoinType::left_semi},
-                                                       {"left_outer", JoinType::left_outer}};
+                                                       {"left_outer", JoinType::left_outer},
+                                                       {"right_semi", JoinType::right_semi}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
     return ok(

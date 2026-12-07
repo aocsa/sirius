@@ -20,10 +20,11 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 "mode": "broadcast" (one destination is "gather"); and an inner join's condition beyond its
 equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
 
-A join is an inner join, a left semi join or a left outer join ("type"); its first child probes
-and its second builds, as StarRocks runs it. A left semi join's output is its probe's columns.
-A left outer join's output is an inner join's with the build's columns nullable; it builds no
-runtime filter, so one that the plan gives it is left out with a note.
+A join is an inner join, a left semi join, a left outer join or a right semi join ("type"); its
+first child probes and its second builds, as StarRocks runs it. A left semi join's output is its
+probe's columns and a right semi join's its build's.
+A left outer join's output is an inner join's with the build's columns nullable. Neither it nor
+a right semi join builds a runtime filter, so one that the plan gives it is left out with a note.
 An inner join's output is its probe's columns, then its build's, and the names are unique: a
 build column that has the name of a probe column (the query reads a table twice) is named with
 its slot id, "n_name_52", by the project or the exchange source that brings it to the join, and
@@ -42,6 +43,7 @@ The year of a date is an int64, though the frontend types it SMALLINT: a column 
 the expression that computes it, so the columns, keys and exchanges that carry a year are int64.
 A NULL literal has the type the frontend gives it.
 A COMPOUND_NOT is a "not" of its operand: a NOT LIKE is a "not" of a "like".
+A cast of an int32 or an int64 that is not a literal to DOUBLE is a "cast" to float64.
 A count of an expression ("count") counts its values that are not NULL. A count that merges is
 a "count_star" over its states, whichever count they are of.
 
@@ -465,6 +467,12 @@ def translate_expr(tree, cols, where):
             )
         if T_OF.get(target) == t:
             return expr, t, nullable
+        if t in ("int32", "int64") and target == "DOUBLE":
+            return (
+                {"e": "cast", "type": "float64", "input": expr},
+                "float64",
+                nullable,
+            )
         die(f"{where}: a cast of {t} to {target} is not supported")
 
     if kind == "CLONE_EXPR":
@@ -581,6 +589,7 @@ JOIN_TYPE = {
     "INNER_JOIN": "inner",
     "LEFT_SEMI_JOIN": "left_semi",
     "LEFT_OUTER_JOIN": "left_outer",
+    "RIGHT_SEMI_JOIN": "right_semi",
 }
 # How StarRocks partitions a filter among its drivers and merges it across its nodes. A filter
 # written here is the build keys of one join of one worker.
@@ -1298,7 +1307,7 @@ class Translator:
         )
         if filters:
             out["runtime_filters"] = filters
-        cols = copy.deepcopy(probe_cols)
+        cols = [] if kind == "right_semi" else copy.deepcopy(probe_cols)
         if kind != "left_semi":
             taken = {c["name"] for c in cols}
             for i, c in enumerate(copy.deepcopy(build_cols)):
@@ -1310,8 +1319,9 @@ class Translator:
                 cols.append(c)
         if join.get("other_join_conjuncts"):
             # Only for an inner join does a filter above it keep the rows the join would: a
-            # left semi join's output has no build columns for the filter to read, and a left
-            # outer join returns the probe rows that the condition leaves without a match.
+            # semi join's output has the columns of one side only for the filter to read, and
+            # a left outer join returns the probe rows that the condition leaves without a
+            # match.
             if kind != "inner":
                 die(
                     f"{where}: a {kind} join's condition beyond its equalities is not "
@@ -1339,8 +1349,8 @@ class Translator:
             at = f"{where} runtime filter {filter_id}"
             self.built_here.add(filter_id)
             local = (
-                "a left outer join builds none"
-                if kind == "left_outer"
+                f"a {kind.replace('_', ' ')} join builds none"
+                if kind in ("left_outer", "right_semi")
                 else self.local_filter(
                     description, probe_ids, build_cols, build_keys, build_slots, at
                 )
@@ -1876,6 +1886,8 @@ def show_expr(expr, names):
         return f"(not {show_expr(expr['input'], names)})"
     if kind == "year":
         return f"year({show_expr(expr['input'], names)})"
+    if kind == "cast":
+        return f"cast({show_expr(expr['input'], names)} as {expr['type']})"
     op = SYMBOL[expr["op"]] if kind in ("cmp", "arith") else kind
     return f"({show_expr(expr['l'], names)} {op} {show_expr(expr['r'], names)})"
 
@@ -1913,7 +1925,8 @@ def show_node(node):
         return (
             f"join.{node['type']}[{on}{'; builds ' + built if built else ''}]"
             f"(probe: {probe}, build: {build})",
-            probe_names + (build_names if node["type"] != "left_semi" else []),
+            ([] if node["type"] == "right_semi" else probe_names)
+            + ([] if node["type"] == "left_semi" else build_names),
         )
     child, names = show_node(node["input"])
     if op == "filter":
