@@ -359,6 +359,9 @@ operator_ptr scan_operator(const sirius_plan_node& node,
   }
   info->returned_types         = logical_types(*node.schema);
   info->projected_output_count = node.schema->fields.size();
+  // The size of a scan batch is the engine's setting, as for a planned scan.
+  info->approximate_batch_size =
+    build.sirius.get_config().get_operator_params().scan_task_batch_size;
 
   // The scan validates each split against a contract. A planned scan gets it from DuckDB's bind
   // of the table function; this one states it from the plan's schema, with no bound read view.
