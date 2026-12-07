@@ -8,7 +8,6 @@
 //
 //   SIRIUS_STAGE_DIR=<folder with query.json> TEST='[recorded_stages_nixl]' <launcher> 4
 
-#include "exchange/exchange_runtime.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/fragment_edges.hpp"
 #include "exchange/transport.hpp"
@@ -425,9 +424,14 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
 
   auto con        = engine_connection();
   auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-  auto& gpu = *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0);
-  // Blocks until every worker is reached.
-  auto service = sirius::exchange::make_nixl_exchange(worker, peers, gpu, nullptr);
+  // The engine's own exchange, as a distributed worker gets it: a batch that finds no room on the
+  // GPU lands in host memory, or asks the downgrade executor for room. An exchange made here
+  // without a host space can only land on the GPU, and two workers whose tasks hold the whole GPU
+  // while they send then wait on each other. Blocks until every worker is reached.
+  auto params            = sirius_ctx->get_config().get_operator_params();
+  params.exchange_peers  = peers;
+  params.exchange_worker = worker;
+  auto service           = sirius_ctx->get_exchange_service(params);
 
   auto const finished_stream = sirius::exchange::make_stream_id(query, 1000);
   auto finished              = std::make_shared<finished_workers>();
