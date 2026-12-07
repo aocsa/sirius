@@ -61,7 +61,8 @@ enum {
   SIRIUS_NODE_PROJECT            = 8,
   SIRIUS_NODE_SORT               = 9,
   SIRIUS_NODE_HASH_JOIN          = 10,
-  SIRIUS_NODE_TOP_N              = 11
+  SIRIUS_NODE_TOP_N              = 11,
+  SIRIUS_NODE_NESTED_LOOP_JOIN   = 12
 };
 /** Fixed-width comparison selector. Comparisons do not implicitly coerce types. */
 typedef uint32_t sirius_comparison;
@@ -592,8 +593,25 @@ SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                                   size_t filter_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Borrow the build input of a hash join; NULL for any other node. sirius_plan_node_input()
- * returns its probe input. The returned node is owned by node.
+/** Pair each row of the first input, the probe side, with each row of the second, the build
+ * side: an inner nested-loop join without a condition. The output is the probe's columns, then
+ * the build's, and their names are unique together. The two sides are not swapped. A condition
+ * on the pairs is a filter over this node (sirius_plan_filter()), whose predicate reads the
+ * output columns. A worker pairs the rows it reads: on a stage of several workers each reads
+ * the whole build input, as a broadcast gives it. The join builds no runtime filter. probe,
+ * build and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *pairs = NULL;
+ * sirius_status status = sirius_plan_nested_loop_join(sums, total, &pairs, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_nested_loop_join(const sirius_plan_node* probe,
+                                                         const sirius_plan_node* build,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Borrow the build input of a hash join or a nested-loop join; NULL for any other node.
+ * sirius_plan_node_input() returns its probe input. The returned node is owned by node.
  * @code{.c}
  * sirius_plan_node *build = sirius_plan_node_build_input(joined);
  * @endcode
@@ -669,8 +687,8 @@ SIRIUS_EXPORT uint32_t sirius_expression_nullable(const sirius_expression* expre
  */
 SIRIUS_EXPORT sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node)
   SIRIUS_C_NOEXCEPT;
-/** Borrow the input of a node that has one, or the probe input of a hash join; NULL for a
- * scan, an exchange source or a NULL node. The returned node is
+/** Borrow the input of a node that has one, or the probe input of a hash join or a nested-loop
+ * join; NULL for a scan, an exchange source or a NULL node. The returned node is
  * owned by node. Retain it before releasing node if it is needed independently.
  * @code{.c}
  * sirius_plan_node *input = sirius_plan_node_input(filtered);

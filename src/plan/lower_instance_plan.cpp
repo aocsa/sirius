@@ -18,6 +18,7 @@
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
 #include "op/sirius_physical_hash_join.hpp"
+#include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_order.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_projection.hpp"
@@ -182,7 +183,8 @@ const char* node_name(const sirius_plan_node& node)
                              "Project",
                              "Sort",
                              "HashJoin",
-                             "TopN"};
+                             "TopN",
+                             "NestedLoopJoin"};
   return names[node.value.index()];
 }
 
@@ -260,6 +262,10 @@ void check_node(const sirius_plan_node& node,
     return check_node(*top_n->input, bindings, inputs);
   }
   if (auto join = std::get_if<ir::hash_join>(&node.value)) {
+    check_node(*join->probe, bindings, inputs);
+    return check_node(*join->build, bindings, inputs);
+  }
+  if (auto join = std::get_if<ir::nested_loop_join>(&node.value)) {
     check_node(*join->probe, bindings, inputs);
     return check_node(*join->build, bindings, inputs);
   }
@@ -786,6 +792,28 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     projected->children.push_back(std::move(unmatched));
     return projected;
   }
+  if (auto join = std::get_if<ir::nested_loop_join>(&node.value)) {
+    // The planner's cross product: a nested-loop join without conditions, which takes its
+    // output types from a logical operator and nothing else from it.
+    duckdb::LogicalDummyScan output(duckdb::TableIndex(0));
+    output.types       = sirius::to_duckdb_vec(logical_types(*node.schema));
+    const auto& params = build.sirius.get_config().get_operator_params();
+    // The build input is lowered before the probe input, as a hash join's is. The join builds
+    // no runtime filter: what the scans of its inputs apply stays for a join above.
+    auto built = node_operator(*join->build, build);
+    auto probe = node_operator(*join->probe, build);
+    // children[0] probes and children[1] builds: the sides stay as the plan states them.
+    auto pairs = duckdb::make_uniq<op::sirius_physical_nested_loop_join>(
+      output,
+      std::move(probe),
+      std::move(built),
+      duckdb::vector<sirius::join_condition>{},
+      duckdb::JoinType::INNER,
+      0);
+    // The output of each task aims for cross_join_task_bytes.
+    pairs->set_cross_join_task_bytes(params.cross_join_task_bytes);
+    return planner::make_partitioned_join(std::move(pairs), params, &build.sirius);
+  }
   const auto& aggregate = std::get<ir::aggregate>(node.value);
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);
 }
@@ -832,7 +860,7 @@ void sources_of(const sirius_plan_node& node, std::set<uint32_t>& ids)
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
     ids.insert(source->exchange_id);
   }
-  if (auto join = std::get_if<ir::hash_join>(&node.value)) { sources_of(*join->build, ids); }
+  if (auto* built = sirius_plan_node_build_input(&node)) { sources_of(*built, ids); }
   if (auto* input = sirius_plan_node_input(&node)) { sources_of(*input, ids); }
 }
 

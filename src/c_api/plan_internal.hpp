@@ -141,6 +141,10 @@ struct hash_join {
   sirius_join_type type;
   std::vector<runtime_filter> filters;
 };
+struct nested_loop_join {
+  owner<sirius_plan_node> probe;
+  owner<sirius_plan_node> build;
+};
 struct measure {
   sirius_aggregate_function function;
   size_t column;
@@ -234,7 +238,8 @@ struct sirius_plan_node {
                                   sirius::c_api::plan::project,
                                   sirius::c_api::plan::sort,
                                   sirius::c_api::plan::hash_join,
-                                  sirius::c_api::plan::top_n>;
+                                  sirius::c_api::plan::top_n,
+                                  sirius::c_api::plan::nested_loop_join>;
   std::atomic<size_t> references{1};
   const sirius::c_api::plan::owner<sirius_schema> schema;
   const value_type value;

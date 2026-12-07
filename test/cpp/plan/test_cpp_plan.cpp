@@ -779,6 +779,51 @@ TEST_CASE("A C++ null-aware left anti join states the NOT IN of TPC-H query 16",
   CHECK(filtering.error().message == "A null-aware left anti join builds no runtime filter");
 }
 
+TEST_CASE("A C++ nested-loop join and a filter over it state the HAVING of TPC-H query 11",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field sum_fields[] = {{"ps_partkey", DataType::int64, true}, {"value", DataType::float64, true}};
+  Field total_fields[] = {{"total", DataType::float64, true}};
+  ScanSplit splits[]   = {{"part-0.parquet", 0, 100}};
+  auto sums =
+    PlanNode::scan_parquet_splits("sums", splits, Schema::create(sum_fields).value()).value();
+  auto total =
+    PlanNode::scan_parquet_splits("total", splits, Schema::create(total_fields).value()).value();
+
+  // Each sum with the total: the probe's columns, then the build's.
+  auto pairs = sums.nested_loop_join(total).value();
+  CHECK(pairs.kind() == PlanNodeKind::nested_loop_join);
+  CHECK(pairs.input().value().schema().size() == 2);
+  CHECK(pairs.build_input().value().schema().size() == 1);
+  REQUIRE(pairs.schema().size() == 3);
+  CHECK(pairs.schema().field(1).value().name == "value");
+  CHECK(pairs.schema().field(2).value().name == "total");
+
+  // The sums above a part of the total: the condition is a filter over the pairs.
+  auto part  = Expression::literal_float64(0.0001).value();
+  auto above = pairs.column(1).value().compare(Comparison::greater,
+                                               pairs.column(2).value().multiply(part).value());
+  auto kept  = pairs.filter(above.value()).value();
+  CHECK(Plan::from_root(kept).value().describe().value() ==
+        "e1 = $1\n"
+        "e3 = $2\n"
+        "e4 = 0.0001\n"
+        "e2 = e3 * e4\n"
+        "e0 = e1 > e2\n"
+        "Filter(e0)\n"
+        "└─ NestedLoopJoin inner\n"
+        "   ├─ Scan sums [ps_partkey, value]  shards=explicit_splits\n"
+        "   └─ Scan total [total]  shards=explicit_splits\n");
+
+  // A column name on both sides, and a terminal as an input.
+  auto twice = sums.nested_loop_join(sums);
+  REQUIRE_FALSE(twice.has_value());
+  CHECK(twice.error().code == ErrorCode::invalid_argument);
+  CHECK(twice.error().message == "Duplicate output column name");
+  CHECK_FALSE(sums.nested_loop_join(total.output("result").value()).has_value());
+}
+
 TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_plan][plan]")
 {
   using namespace sirius;

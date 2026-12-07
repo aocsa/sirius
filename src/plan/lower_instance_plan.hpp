@@ -64,6 +64,9 @@ struct lowered_instance {
 ///   states a NOT IN. A runtime filter it builds is a dynamic filter of that build key, which
 ///   it publishes to the scans of its probe input that apply the filter of the same id when its
 ///   build input arrives whole. A filter id names one filter of one instance plan.
+/// - A nested-loop join becomes the planner's cross product: a NESTED_LOOP_JOIN without
+///   conditions whose first input probes and whose second builds, with the planner's PARTITION
+///   and CONCAT under each side. A condition on its pairs is a filter above it.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
 ///   after as many ranks as its sender set has workers.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of

@@ -19,6 +19,7 @@ Two things are written that the plain translation has no word for, each with a n
 UNPARTITIONED stream sink with more than one destination is a broadcast, and its terminal gets
 "mode": "broadcast" (one destination is "gather"); and an inner join's condition beyond its
 equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
+So is the condition of a nested-loop join (join_conjuncts).
 
 A join is an inner join, a left semi join, a left outer join, a right semi join or a null-aware
 left anti join ("type"); its first child probes and its second builds, as StarRocks runs it. A
@@ -32,6 +33,11 @@ An inner join's output is its probe's columns, then its build's, and the names a
 build column that has the name of a probe column (the query reads a table twice) is named with
 its slot id, "n_name_52", by the project or the exchange source that brings it to the join, and
 keeps that name from there on. No other column's name changes.
+
+A NESTLOOP_JOIN_NODE is an inner nested-loop join ("nested_loop_join"): each pair of a row of
+its first child, which probes, and a row of its second, which builds. Its output is its probe's
+columns, then its build's. It builds no runtime filter, so one that the plan gives it is left
+out with a note.
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 A SELECT_NODE is a filter over its child.
@@ -765,6 +771,7 @@ class Translator:
             "PROJECT_NODE": ("project_node", self.project, 1),
             "AGGREGATION_NODE": ("agg_node", self.aggregate, 1),
             "HASH_JOIN_NODE": ("hash_join_node", self.join, 2),
+            "NESTLOOP_JOIN_NODE": ("nestloop_join_node", self.nested_loop_join, 2),
             "SORT_NODE": ("sort_node", self.sort, 1),
             "SELECT_NODE": ("select_node", self.select, 1),
             "EXCHANGE_NODE": ("exchange_node", self.exchange, 0),
@@ -1352,6 +1359,25 @@ class Translator:
             )
         return out, cols
 
+    def nested_loop_join(self, node, join, inputs, where):
+        (probe, probe_cols), (build, build_cols) = inputs
+        only(
+            join,
+            where,
+            {"join_op", "join_conjuncts", "build_runtime_filters"},
+            {"sql_join_conjuncts"},
+        )
+        join_op = enum_name(join["join_op"], "TJoinOp", where)
+        if join_op != "INNER_JOIN":
+            die(f"{where}: a {join_op} is not supported")
+        self.runtime_filters(node, join, "nested-loop", build_cols, [], [], where)
+        out = {"op": "nested_loop_join", "probe": probe, "build": build}
+        cols = copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+        if join.get("join_conjuncts"):
+            note(where, "the join's condition is written as a filter above the join")
+            out = self.filter(join["join_conjuncts"], out, cols, f"{where} join")
+        return out, cols
+
     def runtime_filters(
         self, node, join, kind, build_cols, build_keys, build_slots, where
     ):
@@ -1365,7 +1391,13 @@ class Translator:
             self.built_here.add(filter_id)
             local = (
                 f"a {kind.replace('_', ' ')} join builds none"
-                if kind in ("left_outer", "right_semi", "null_aware_left_anti")
+                if kind
+                in (
+                    "left_outer",
+                    "right_semi",
+                    "null_aware_left_anti",
+                    "nested-loop",
+                )
                 else self.local_filter(
                     description, probe_ids, build_cols, build_keys, build_slots, at
                 )
@@ -1946,6 +1978,13 @@ def show_node(node):
                 if node["type"] in ("left_semi", "null_aware_left_anti")
                 else build_names
             ),
+        )
+    if op == "nested_loop_join":
+        probe, probe_names = show_node(node["probe"])
+        build, build_names = show_node(node["build"])
+        return (
+            f"nested_loop_join(probe: {probe}, build: {build})",
+            probe_names + build_names,
         )
     child, names = show_node(node["input"])
     if op == "filter":

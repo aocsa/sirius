@@ -111,6 +111,13 @@ the probe's columns only, but no row at all if a build key is NULL, and no probe
 is NULL unless the build side has no row. It has one key, and each worker of its stage reads
 the whole build side, as a broadcast gives it.
 
+`PlanNode::nested_loop_join()` is an inner nested-loop join: each row of a node, the probe
+side, with each row of the build side, with the probe's columns, then the build's. It states no
+condition. One on the pairs is a `filter()` of the join, whose predicate reads the columns of
+both sides: a HAVING against a scalar subquery is the groups, each paired with the subquery's
+one row, under a filter. Each worker of its stage reads the whole build side, as a broadcast
+gives it, and the join builds no runtime filter.
+
 An inner or a left semi join can build runtime filters for the scans of its probe side in the
 same instance plan; a left outer join, which keeps the probe rows without a match, builds none,
 and neither does a right semi or a null-aware left anti join. A

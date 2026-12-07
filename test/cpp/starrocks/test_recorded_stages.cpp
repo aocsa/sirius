@@ -244,6 +244,9 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     return ok(
       probe.hash_join(build, probe_keys, build_keys, type->second, runtime_filters(n, "key")));
   }
+  if (op == "nested_loop_join") {
+    return ok(node(member(n, "probe"), sets).nested_loop_join(node(member(n, "build"), sets)));
+  }
   auto const input = node(member(n, "input"), sets);
   if (op == "filter") { return ok(input.filter(expression(member(n, "predicate"), input))); }
   if (op == "project") {

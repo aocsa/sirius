@@ -9,6 +9,7 @@
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_hash_join.hpp"
+#include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
 #include "sirius/exception.hpp"
@@ -455,6 +456,84 @@ TEST_CASE("a lowered null-aware left anti join is a MARK join under a FILTER and
     }
     CHECK(join.children[0]->children[0]->children[0]->types.size() == 2);
     CHECK(join.children[1]->children[0]->children[0]->types.size() == 1);
+  }
+  con.Rollback();
+}
+
+TEST_CASE("a lowered nested-loop join is a cross product, under a FILTER where it has a condition",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit customer_splits[] = {{data + "/customer.parquet", 0, 100}};
+  ScanSplit order_splits[]    = {{data + "/orders.parquet", 0, 100}};
+  Field customer_fields[]     = {{"c_custkey", DataType::int64, true},
+                                 {"c_name", DataType::string, true}};
+  Field order_fields[]        = {{"o_custkey", DataType::int64, true}};
+  auto const customer         = PlanNode::scan_parquet_splits(
+                          "customer", customer_splits, Schema::create(customer_fields).value())
+                          .value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  auto const one   = WorkerSet::create("all", 1).value();
+  auto const pairs = customer.nested_loop_join(orders).value();
+  auto const all   = Plan::create_instance("S1", one.at(0), pairs.output("result").value()).value();
+  auto const above =
+    Plan::create_instance(
+      "S1",
+      one.at(0),
+      pairs
+        .filter(
+          pairs.column(0).value().compare(Comparison::greater, pairs.column(2).value()).value())
+        .value()
+        .output("result")
+        .value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    // Without a condition there is no FILTER: the join is the planner's cross product.
+    auto const body =
+      lower_instance_plan(*all.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(body->type == T::NESTED_LOOP_JOIN);
+    auto const& join = body->Cast<sirius::op::sirius_physical_nested_loop_join>();
+    CHECK(join.join_type == duckdb::JoinType::INNER);
+    CHECK(join.conditions.empty());
+    // The probe's two columns, then the build's one.
+    CHECK(join.types.size() == 3);
+    // Under the planner's CONCAT and PARTITION: customer probes and orders builds.
+    REQUIRE(join.children.size() == 2);
+    for (auto const& side : join.children) {
+      REQUIRE(side->type == T::CONCAT);
+      REQUIRE(side->children[0]->type == T::PARTITION);
+      REQUIRE(side->children[0]->children[0]->type == T::GPU_SCAN);
+    }
+    CHECK(join.children[0]->children[0]->children[0]->types.size() == 2);
+    CHECK(join.children[1]->children[0]->children[0]->types.size() == 1);
+
+    // The condition is the filter node above the join: a FILTER over the pairs' columns.
+    auto const kept =
+      lower_instance_plan(*above.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(kept->type == T::FILTER);
+    auto const& filter   = kept->Cast<sirius::op::sirius_physical_filter>();
+    auto const* compared = std::get_if<sirius::ast::comparison>(&filter.expression->v);
+    REQUIRE(compared != nullptr);
+    CHECK(compared->op == sirius::comparison_type::gt);
+    auto const* left  = std::get_if<sirius::ast::reference>(&compared->left->v);
+    auto const* right = std::get_if<sirius::ast::reference>(&compared->right->v);
+    REQUIRE(left != nullptr);
+    REQUIRE(right != nullptr);
+    CHECK(left->column_index == 0);
+    CHECK(right->column_index == 2);
+    REQUIRE(filter.children[0]->type == T::NESTED_LOOP_JOIN);
+    CHECK(
+      filter.children[0]->Cast<sirius::op::sirius_physical_nested_loop_join>().conditions.empty());
   }
   con.Rollback();
 }

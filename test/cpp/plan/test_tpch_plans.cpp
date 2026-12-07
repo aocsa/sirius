@@ -1932,6 +1932,147 @@ std::vector<std::vector<duckdb::Value>> q10_expected()
   return rows;
 }
 
+// ---- Query 11: the parts of a nation's suppliers whose stock is worth more than a fraction of
+// ---- all of the nation's stock, by value. The recorded plan's fraction, 0.00000001, is for
+// ---- 10000 times the benchmark's data and keeps every part of the test's; this is the
+// ---- benchmark's.
+
+constexpr double kQ11Fraction = 0.0001;
+
+/// The query's nation, as (n_nationkey, n_name): the key an Int32.
+sirius::PlanNode q11_nation(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"n_nationkey", DataType::int32, true}, {"n_name", DataType::string, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("nation", splits, Schema::create(columns).value()).value();
+  return scan
+    .filter(scan.column(1)
+              .value()
+              .compare(Comparison::equal, Expression::literal_string("GERMANY").value())
+              .value())
+    .value();
+}
+
+/// The keys of the nation's suppliers, as (s_suppkey): supplier, scanned by the join's own
+/// worker, probes a hash table of @p nation, whose key the join builds runtime filter @p filter
+/// of for the scan.
+sirius::PlanNode q11_supplier(std::vector<sirius::ScanSplit> splits,
+                              const sirius::PlanNode& nation,
+                              std::uint32_t filter)
+{
+  using namespace sirius;
+  Field columns[] = {{"s_suppkey", DataType::int64, true}, {"s_nationkey", DataType::int32, true}};
+  RuntimeFilter applied[] = {{filter, 1}};
+  auto scan =
+    PlanNode::scan_parquet_splits("supplier", splits, Schema::create(columns).value(), applied)
+      .value();
+  auto rows                     = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t supplier_nation[] = {1};
+  std::size_t key[]             = {0};
+  RuntimeFilter built[]         = {{filter, 0}};
+  auto joined = rows.hash_join(nation, supplier_nation, key, JoinType::inner, built).value();
+  NamedExpression supplier[] = {{"s_suppkey", joined.column(0).value()}};
+  return joined.project(supplier).value();
+}
+
+/// The partial sum of the value of the stock of @p suppliers, a cost times an Int32 quantity
+/// cast to a Float64: by part, as (ps_partkey, value), or of all of it, as (total). partsupp,
+/// scanned by the join's own worker under runtime filter @p filter of the supplier key, probes
+/// a hash table of the suppliers.
+sirius::PlanNode q11_partial(std::vector<sirius::ScanSplit> splits,
+                             const sirius::PlanNode& suppliers,
+                             std::uint32_t filter,
+                             bool by_part)
+{
+  using namespace sirius;
+  Field columns[]         = {{"ps_suppkey", DataType::int64, true},
+                             {"ps_availqty", DataType::int32, true},
+                             {"ps_supplycost", DataType::float64, true},
+                             {"ps_partkey", DataType::int64, true}};
+  RuntimeFilter applied[] = {{filter, 0}};
+  auto scan =
+    PlanNode::scan_parquet_splits("partsupp",
+                                  splits,
+                                  Schema::create(std::span(columns).first(by_part ? 4 : 3)).value(),
+                                  applied)
+      .value();
+  auto rows             = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t key[]     = {0};
+  RuntimeFilter built[] = {{filter, 0}};
+  auto joined           = rows.hash_join(suppliers, key, key, JoinType::inner, built).value();
+  auto const value      = joined.column(2)
+                       .value()
+                       .multiply(joined.column(1).value().cast(DataType::float64).value())
+                       .value();
+  if (!by_part) {
+    NamedExpression stock[] = {{"value", value}};
+    Measure sum[]           = {{AggregateFunction::sum, 0, "total"}};
+    return joined.project(stock).value().aggregate(AggregatePhase::partial, {}, sum).value();
+  }
+  NamedExpression stock[] = {{"ps_partkey", joined.column(3).value()}, {"value", value}};
+  std::size_t keys[]      = {0};
+  Measure sum[]           = {{AggregateFunction::sum, 1, "value"}};
+  return joined.project(stock).value().aggregate(AggregatePhase::partial, keys, sum).value();
+}
+
+/// The value above which a part counts, as one row of (least): the final sum of @p states,
+/// (total), times the query's fraction.
+sirius::PlanNode q11_least(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  Measure sum[]           = {{AggregateFunction::sum, 0, "total"}};
+  auto total              = states.aggregate(AggregatePhase::final, {}, sum).value();
+  NamedExpression least[] = {
+    {"least",
+     total.column(0).value().multiply(Expression::literal_float64(kQ11Fraction).value()).value()}};
+  return total.project(least).value();
+}
+
+/// Rows of (ps_partkey, value) by value, the largest first.
+sirius::PlanNode q11_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{1, true, false}};
+  return rows.sort(keys).value();
+}
+
+/// The parts whose value is above the least, sorted: the final sums of @p states, (ps_partkey,
+/// value), each paired with the one row of @p least by a nested-loop join, whose condition is a
+/// filter over the pairs.
+sirius::PlanNode q11_valued(const sirius::PlanNode& states, const sirius::PlanNode& least)
+{
+  using namespace sirius;
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "value"}};
+  auto pairs =
+    states.aggregate(AggregatePhase::final, keys, sum).value().nested_loop_join(least).value();
+  auto kept =
+    pairs
+      .filter(pairs.column(1).value().compare(Comparison::greater, pairs.column(2).value()).value())
+      .value();
+  NamedExpression row[] = {{"ps_partkey", kept.column(0).value()},
+                           {"value", kept.column(1).value()}};
+  return q11_sorted(kept.project(row).value());
+}
+
+/// The query as the benchmark states it. No two parts have one value, so the order of the rows
+/// is one.
+std::vector<std::vector<duckdb::Value>> q11_expected()
+{
+  auto con         = cpu_connection();
+  auto const stock = " FROM read_parquet('" + tpch().partsupp() + "'), read_parquet('" +
+                     tpch().suppliers() + "'), read_parquet('" + tpch().nation() +
+                     "') WHERE ps_suppkey = s_suppkey AND s_nationkey = n_nationkey AND "
+                     "n_name = 'GERMANY'";
+  auto rows =
+    rows_of(*con.Query("SELECT ps_partkey, sum(ps_supplycost * ps_availqty) AS value" + stock +
+                       " GROUP BY ps_partkey HAVING sum(ps_supplycost * ps_availqty) > "
+                       "(SELECT sum(ps_supplycost * ps_availqty) * 0.0001" +
+                       stock + ") ORDER BY value DESC"));
+  REQUIRE(rows.size() == 2541);
+  return rows;
+}
+
 // ---- Query 12: lineitem joined to orders, two conditional counts by l_shipmode.
 
 sirius::PlanNode q12_orders(std::vector<sirius::ScanSplit> splits)
@@ -6103,6 +6244,155 @@ TEST_CASE("TPC-H query 16 as stages on 4 workers returns DuckDB's rows", "[plan]
              q16_expected());
 }
 
+TEST_CASE("TPC-H query 11 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for it: one worker scans the nation, broadcast to 4
+  // joins that each scan supplier, broadcast to 4 joins that each scan partsupp with the
+  // partial sum of the stock's value by part, hashed on the part key. The same stages again,
+  // with scans of their own and another worker's nation, have the partial sum of all of the
+  // value, gathered to one worker's final sum, which it broadcasts, times the fraction, to the
+  // 4 workers of the final sums by part. Each pairs its sums with that one row by a nested-loop
+  // join, whose condition is a filter above it, and sorts, gathered to the root, which sorts
+  // again. The frontend's runtime filter of the one row for the sums by part is not stated.
+  auto const nation_scan    = WorkerSet::create("nation", 1).value();
+  auto const supplier_joins = WorkerSet::create("supplier", 4).value();
+  auto const value_joins    = WorkerSet::create("value", 4).value();
+  auto const total_nation   = WorkerSet::create("total_nation", 1).value();
+  auto const total_supplier = WorkerSet::create("total_supplier", 4).value();
+  auto const total_joins    = WorkerSet::create("total", 4).value();
+  auto const least_sum      = WorkerSet::create("least", 1).value();
+  auto const valued         = WorkerSet::create("valued", 4).value();
+  auto const root           = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  auto const nation = q11_nation({share_of(tpch().nation(), 0, 1)});
+  stages.push_back({Plan::create_instance(
+                      "S1",
+                      nation_scan.at(0),
+                      nation.exchange_sink(3, Exchange::broadcast(supplier_joins), "S2").value())
+                      .value(),
+                    3,
+                    false});
+  // Every supplier is read once: supplier is 4 files.
+  std::optional<Schema> suppliers;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q11_supplier({share_of(tpch().supplier(worker), 0, 1)},
+                   PlanNode::exchange_source(3, nation.schema(), nation_scan, "S1").value(),
+                   0);
+    suppliers = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             supplier_joins.at(worker),
+                             rows.exchange_sink(6, Exchange::broadcast(value_joins), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> values;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q11_partial({share_of(tpch().partsupp(), worker, 4)},
+                  PlanNode::exchange_source(6, *suppliers, supplier_joins, "S2").value(),
+                  1,
+                  true);
+    values = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S3",
+                             value_joins.at(worker),
+                             partial.exchange_sink(10, Exchange::hash({0}, valued), "S8").value())
+         .value(),
+       worker,
+       true});
+  }
+  stages.push_back({Plan::create_instance(
+                      "S4",
+                      total_nation.at(0),
+                      nation.exchange_sink(15, Exchange::broadcast(total_supplier), "S5").value())
+                      .value(),
+                    0,
+                    false});
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q11_supplier({share_of(tpch().supplier(worker), 0, 1)},
+                   PlanNode::exchange_source(15, nation.schema(), total_nation, "S4").value(),
+                   2);
+    stages.push_back(
+      {Plan::create_instance("S5",
+                             total_supplier.at(worker),
+                             rows.exchange_sink(18, Exchange::broadcast(total_joins), "S6").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::optional<Schema> totals;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q11_partial({share_of(tpch().partsupp(), worker, 4)},
+                  PlanNode::exchange_source(18, *suppliers, total_supplier, "S5").value(),
+                  3,
+                  false);
+    totals = partial.schema();
+    stages.push_back(
+      {Plan::create_instance("S6",
+                             total_joins.at(worker),
+                             partial.exchange_sink(22, Exchange::gather(least_sum), "S7").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const least = q11_least(PlanNode::exchange_source(22, *totals, total_joins, "S6").value());
+  stages.push_back(
+    {Plan::create_instance(
+       "S7", least_sum.at(0), least.exchange_sink(25, Exchange::broadcast(valued), "S8").value())
+       .value(),
+     1,
+     true});
+  std::optional<Schema> sorted;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      q11_valued(PlanNode::exchange_source(10, *values, value_joins, "S3").value(),
+                 PlanNode::exchange_source(25, least.schema(), least_sum, "S7").value());
+    sorted = rows.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S8", valued.at(worker), rows.exchange_sink(29, Exchange::gather(root), "S9").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q11_sorted(PlanNode::exchange_source(29, *sorted, valued, "S8").value());
+  stages.push_back(
+    {Plan::create_instance("S9", root.at(0), result.output("result").value()).value(), 2, true});
+
+  REQUIRE(stages.size() == 24);
+  auto const pair_text = stages[19].plan.describe().value();
+  INFO(pair_text);
+  CHECK(
+    pair_text.contains("ExchangeSink x29 gather -> S9 [root#0]\n"
+                       "└─ Sort [value desc]\n"
+                       "   └─ Project [ps_partkey := "));
+  CHECK(
+    pair_text.contains("         └─ NestedLoopJoin inner\n"
+                       "            ├─ Aggregate final keys=[ps_partkey] measures=[sum(value)]\n"
+                       "            │  └─ ExchangeSource x10 <- S3 senders=[value#0..3]\n"
+                       "            └─ ExchangeSource x25 <- S7 senders=[least#0]\n"));
+
+  check_rows(run_stages(stages,
+                        4,
+                        {{"nation", {3}},
+                         {"supplier", {0, 1, 2, 3}},
+                         {"value", {0, 1, 2, 3}},
+                         {"total_nation", {0}},
+                         {"total_supplier", {0, 1, 2, 3}},
+                         {"total", {0, 1, 2, 3}},
+                         {"least", {1}},
+                         {"valued", {0, 1, 2, 3}},
+                         {"root", {2}}},
+                        111),
+             q11_expected());
+}
+
 TEST_CASE("a lowered year of a date is an Int64 that is grouped by and sorted by",
           "[plan][tpch_plan]")
 {
@@ -6695,6 +6985,195 @@ TEST_CASE(
         stages, 4, {{"orders", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {0}}}, query + 1),
       expected);
   }
+}
+
+TEST_CASE("a lowered nested-loop join whose build input is one row returns DuckDB's rows",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The customers whose balance is above a part of the sum of all balances: each customer is
+  // paired with the one row of the sum, an aggregate without keys, and the join's condition is
+  // a filter over the pairs.
+  Field columns[] = {{"c_custkey", DataType::int64, true}, {"c_acctbal", DataType::float64, true}};
+  Field balance[] = {{"c_acctbal", DataType::float64, true}};
+  auto const customers = [&](std::vector<ScanSplit> splits) {
+    return PlanNode::scan_parquet_splits("customer", splits, Schema::create(columns).value())
+      .value();
+  };
+  Measure sum[]         = {{AggregateFunction::sum, 0, "total"}};
+  auto const total_from = [&](std::vector<ScanSplit> splits, AggregatePhase phase) {
+    return PlanNode::scan_parquet_splits("customer", splits, Schema::create(balance).value())
+      .value()
+      .aggregate(phase, {}, sum)
+      .value();
+  };
+  SortKey order[]  = {{0}};
+  auto const above = [&](const PlanNode& probe, const PlanNode& total) {
+    auto const pairs = probe.nested_loop_join(total).value();
+    auto const least =
+      pairs.column(2).value().multiply(Expression::literal_float64(0.000145).value()).value();
+    auto const kept =
+      pairs.filter(pairs.column(1).value().compare(Comparison::greater, least).value()).value();
+    NamedExpression row[] = {{"c_custkey", kept.column(0).value()},
+                             {"c_acctbal", kept.column(1).value()}};
+    return kept.project(row).value().sort(order).value();
+  };
+  auto con            = cpu_connection();
+  auto const expected = rows_of(
+    *con.Query("SELECT c_custkey, c_acctbal FROM read_parquet('" + tpch().customer() +
+               "') WHERE c_acctbal > (SELECT sum(c_acctbal) * 0.000145 FROM read_parquet('" +
+               tpch().customer() + "')) ORDER BY c_custkey"));
+  REQUIRE(expected.size() == 358);
+
+  // On one worker, whose join builds from the sum of a scan of its own.
+  auto const one = WorkerSet::create("all", 1).value();
+  std::vector<stage> single;
+  single.push_back({Plan::create_instance(
+                      "S1",
+                      one.at(0),
+                      above(customers({share_of(tpch().customer(), 0, 1)}),
+                            total_from({share_of(tpch().customer(), 0, 1)}, AggregatePhase::single))
+                        .output("result")
+                        .value())
+                      .value(),
+                    0,
+                    false});
+  check_rows(run_stages(single, 1, {}, 112), expected);
+
+  // On 4 workers, as the frontend brings the one row of query 11 to its join: 4 scans with a
+  // partial sum, gathered to one worker's final sum, which it broadcasts to 4 joins that each
+  // scan customer and sort, gathered to the root, which sorts again.
+  auto const scans  = WorkerSet::create("scan", 4).value();
+  auto const merger = WorkerSet::create("sum", 1).value();
+  auto const joins  = WorkerSet::create("join", 4).value();
+  auto const root   = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      total_from({share_of(tpch().customer(), worker, 4)}, AggregatePhase::partial);
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S1", scans.at(worker), partial.exchange_sink(1, Exchange::gather(merger), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  auto const total = PlanNode::exchange_source(1, *states, scans, "S1")
+                       .value()
+                       .aggregate(AggregatePhase::final, {}, sum)
+                       .value();
+  stages.push_back(
+    {Plan::create_instance(
+       "S2", merger.at(0), total.exchange_sink(2, Exchange::broadcast(joins), "S3").value())
+       .value(),
+     1,
+     true});
+  std::optional<Schema> sorted;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = above(customers({share_of(tpch().customer(), worker, 4)}),
+                            PlanNode::exchange_source(2, total.schema(), merger, "S2").value());
+    sorted          = rows.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S3", joins.at(worker), rows.exchange_sink(3, Exchange::gather(root), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result =
+    PlanNode::exchange_source(3, *sorted, joins, "S3").value().sort(order).value();
+  stages.push_back(
+    {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 0, true});
+  check_rows(
+    run_stages(stages,
+               4,
+               {{"scan", {0, 1, 2, 3}}, {"sum", {1}}, {"join", {0, 1, 2, 3}}, {"root", {0}}},
+               113),
+    expected);
+}
+
+TEST_CASE("a lowered nested-loop join without a condition returns every pair", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The first 100 customers, each with each of the 5 regions.
+  Field customer_columns[] = {{"c_custkey", DataType::int64, true}};
+  Field region_columns[]   = {{"r_name", DataType::string, true}};
+  auto const customers     = [&](std::vector<ScanSplit> splits) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_columns).value())
+        .value();
+    return scan
+      .filter(scan.column(0)
+                .value()
+                .compare(Comparison::less_equal, Expression::literal_int64(100).value())
+                .value())
+      .value();
+  };
+  auto const regions =
+    PlanNode::scan_parquet_splits(
+      "region", {{share_of(tpch().region(), 0, 1)}}, Schema::create(region_columns).value())
+      .value();
+  SortKey order[]     = {{0}, {1}};
+  auto con            = cpu_connection();
+  auto const expected = rows_of(*con.Query(
+    "SELECT c_custkey, r_name FROM read_parquet('" + tpch().customer() + "'), read_parquet('" +
+    tpch().region() + "') WHERE c_custkey <= 100 ORDER BY c_custkey, r_name"));
+  REQUIRE(expected.size() == 500);
+
+  // On one worker, whose join builds from a scan.
+  auto const one = WorkerSet::create("all", 1).value();
+  std::vector<stage> single;
+  single.push_back({Plan::create_instance("S1",
+                                          one.at(0),
+                                          customers({share_of(tpch().customer(), 0, 1)})
+                                            .nested_loop_join(regions)
+                                            .value()
+                                            .sort(order)
+                                            .value()
+                                            .output("result")
+                                            .value())
+                      .value(),
+                    0,
+                    false});
+  check_rows(run_stages(single, 1, {}, 114), expected);
+
+  // On 4 workers: one worker scans region, broadcast to 4 joins that each scan a share of
+  // customer and sort, gathered to the root, which sorts again. The first 100 customers are in
+  // one share, so three of the joins have build rows and no probe row.
+  auto const region_scan = WorkerSet::create("region", 1).value();
+  auto const joins       = WorkerSet::create("join", 4).value();
+  auto const root        = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  stages.push_back(
+    {Plan::create_instance(
+       "S1", region_scan.at(0), regions.exchange_sink(1, Exchange::broadcast(joins), "S2").value())
+       .value(),
+     2,
+     false});
+  std::optional<Schema> sorted;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows =
+      customers({share_of(tpch().customer(), worker, 4)})
+        .nested_loop_join(PlanNode::exchange_source(1, regions.schema(), region_scan, "S1").value())
+        .value()
+        .sort(order)
+        .value();
+    sorted = rows.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S2", joins.at(worker), rows.exchange_sink(2, Exchange::gather(root), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result =
+    PlanNode::exchange_source(2, *sorted, joins, "S2").value().sort(order).value();
+  stages.push_back(
+    {Plan::create_instance("S3", root.at(0), result.output("result").value()).value(), 0, true});
+  check_rows(run_stages(stages, 4, {{"region", {2}}, {"join", {0, 1, 2, 3}}, {"root", {0}}}, 115),
+             expected);
 }
 
 TEST_CASE("a lowered Int32 column is compared with a literal, grouped by and sorted by",

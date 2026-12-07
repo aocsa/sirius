@@ -43,7 +43,8 @@ enum class PlanNodeKind : sirius_plan_node_kind {
   project            = SIRIUS_NODE_PROJECT,
   sort               = SIRIUS_NODE_SORT,
   hash_join          = SIRIUS_NODE_HASH_JOIN,
-  top_n              = SIRIUS_NODE_TOP_N
+  top_n              = SIRIUS_NODE_TOP_N,
+  nested_loop_join   = SIRIUS_NODE_NESTED_LOOP_JOIN
 };
 /// Aggregate function of a Measure. Values may be copied between threads.
 /// @code{.cpp}
@@ -941,8 +942,28 @@ class PlanNode {
     }
   }
 
-  /// Share ownership of the build input of a hash join, or return an empty optional for any
-  /// other node. input() returns a join's probe input.
+  /// Inner nested-loop join of this node, the probe side, with @p build: each row of this node
+  /// with each row of @p build, this node's columns, then the build's. The sides are not
+  /// swapped. A condition on the pairs is a filter() of the result, whose predicate reads the
+  /// result's columns. A worker pairs the rows it reads: on a stage of several workers each
+  /// reads the whole of @p build, as a broadcast gives it. The join builds no runtime filter. A
+  /// column name on both sides returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto pairs = sums->nested_loop_join(*total);
+  /// auto above = pairs->filter(*predicate);
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> nested_loop_join(
+    const PlanNode& build) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status = sirius_plan_nested_loop_join(handle_, build.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Share ownership of the build input of a hash join or a nested-loop join, or return an
+  /// empty optional for any other node. input() returns a join's probe input.
   /// @code{.cpp}
   /// auto build = joined->build_input();
   /// @endcode

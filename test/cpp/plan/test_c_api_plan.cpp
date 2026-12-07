@@ -1511,6 +1511,100 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("C nested-loop joins pair their inputs, and a filter over one is its condition",
+          "[public_plan][plan]")
+{
+  const sirius_field sum_fields[]   = {{"ps_partkey", 10, SIRIUS_TYPE_INT64, 1},
+                                       {"value", 5, SIRIUS_TYPE_FLOAT64, 1}};
+  const sirius_field total_fields[] = {{"total", 5, SIRIUS_TYPE_FLOAT64, 0}};
+  const sirius_scan_split split     = {"part-0.parquet", 14, 0, 100};
+  auto table = [&](const char* name, const sirius_field* fields, size_t count) {
+    sirius_schema* raw_schema = nullptr;
+    REQUIRE(sirius_schema_create(fields, count, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+    schema_handle columns(raw_schema, sirius_schema_release);
+    sirius_plan_node* out = nullptr;
+    REQUIRE(
+      sirius_plan_scan_parquet_splits(
+        name, std::string(name).size(), &split, 1, columns.get(), nullptr, 0, &out, nullptr) ==
+      SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto sums  = table("sums", sum_fields, 2);
+  auto total = table("total", total_fields, 1);
+
+  // Every pair of a sum and the total: the probe's columns, then the build's, as each side
+  // declares them.
+  sirius_plan_node* out = nullptr;
+  REQUIRE(sirius_plan_nested_loop_join(sums.get(), total.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle pairs(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(pairs.get()) == SIRIUS_NODE_NESTED_LOOP_JOIN);
+  CHECK(sirius_plan_node_input(pairs.get()) == sums.get());
+  CHECK(sirius_plan_node_build_input(pairs.get()) == total.get());
+  auto* paired = sirius_plan_node_schema(pairs.get());
+  REQUIRE(sirius_schema_field_count(paired) == 3);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(paired, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "value");
+  CHECK(observed.nullable == 1);
+  REQUIRE(sirius_schema_field(paired, 2, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "total");
+  CHECK(observed.type == SIRIUS_TYPE_FLOAT64);
+  CHECK(observed.nullable == 0);
+  CHECK(std::string(sirius_plan_describe(plan(pairs.get()).get())) ==
+        "NestedLoopJoin inner\n"
+        "├─ Scan sums [ps_partkey, value]  shards=explicit_splits\n"
+        "└─ Scan total [total]  shards=explicit_splits\n");
+
+  // The sums above the total: the join's condition is a filter over it, whose predicate reads
+  // a column of each side.
+  auto value                   = column(pairs.get(), 1);
+  auto limit                   = column(pairs.get(), 2);
+  sirius_expression* raw_above = nullptr;
+  REQUIRE(sirius_expression_compare(
+            value.get(), SIRIUS_COMPARISON_GREATER, limit.get(), &raw_above, nullptr) ==
+          SIRIUS_SUCCESS);
+  expression_handle above(raw_above, sirius_expression_release);
+  auto kept = filter(pairs.get(), above.get());
+  CHECK(sirius_plan_node_schema(kept.get()) == paired);
+  CHECK(std::string(sirius_plan_describe(plan(kept.get()).get())) ==
+        "e1 = $1\n"
+        "e2 = $2\n"
+        "e0 = e1 > e2\n"
+        "Filter(e0)\n"
+        "└─ NestedLoopJoin inner\n"
+        "   ├─ Scan sums [ps_partkey, value]  shards=explicit_splits\n"
+        "   └─ Scan total [total]  shards=explicit_splits\n");
+  // A column of one input is not a column of the pairs.
+  auto of_probe = column(sums.get(), 1);
+  auto of_build = column(total.get(), 0);
+  CHECK(sirius_expression_compare(
+          of_probe.get(), SIRIUS_COMPARISON_GREATER, of_build.get(), &raw_above, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+
+  // A column name on both sides, no input, no output slot, and a terminal as an input.
+  sirius_error* error = nullptr;
+  CHECK(sirius_plan_nested_loop_join(sums.get(), sums.get(), &out, &error) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  REQUIRE(error != nullptr);
+  CHECK(std::string(sirius_error_message(error), sirius_error_message_size(error)) ==
+        "Duplicate output column name");
+  sirius_error_destroy(error);
+  CHECK(sirius_plan_nested_loop_join(nullptr, total.get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_nested_loop_join(sums.get(), nullptr, &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_nested_loop_join(sums.get(), total.get(), nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  REQUIRE(sirius_plan_output(total.get(), "result", 6, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle result(out, sirius_plan_node_release);
+  CHECK(sirius_plan_nested_loop_join(sums.get(), result.get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(sirius_plan_nested_loop_join(result.get(), sums.get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+}
+
 TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_plan][plan]")
 {
   const sirius_field line_fields[]  = {{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1},

@@ -174,6 +174,13 @@ const sirius_plan_node* input_of(const sirius_plan_node& node)
   if (auto value = std::get_if<sort>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<top_n>(&node.value)) { return value->input.get(); }
   if (auto value = std::get_if<hash_join>(&node.value)) { return value->probe.get(); }
+  if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->probe.get(); }
+  return nullptr;
+}
+const sirius_plan_node* build_of(const sirius_plan_node& node)
+{
+  if (auto value = std::get_if<hash_join>(&node.value)) { return value->build.get(); }
+  if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->build.get(); }
   return nullptr;
 }
 bool is_terminal(const sirius_plan_node& node)
@@ -289,6 +296,7 @@ std::string node_text(const sirius_plan_node& node,
               : " builds=[" +
                   filters_text(*value->build->schema, value->filters, &value->build_keys) + "]");
   }
+  if (std::holds_alternative<nested_loop_join>(node.value)) { return "NestedLoopJoin inner"; }
   const auto& value = std::get<aggregate>(node.value);
   const auto& input = *value.input->schema;
   std::string measures;
@@ -314,9 +322,9 @@ void tree_text(const sirius_plan_node& node,
                std::string& definitions)
 {
   result += first + node_text(node, expressions, definitions) + '\n';
-  if (auto join = std::get_if<hash_join>(&node.value)) {
-    tree_text(*join->probe, rest + "├─ ", rest + "│  ", result, expressions, definitions);
-    tree_text(*join->build, rest + "└─ ", rest + "   ", result, expressions, definitions);
+  if (auto* build = build_of(node)) {
+    tree_text(*input_of(node), rest + "├─ ", rest + "│  ", result, expressions, definitions);
+    tree_text(*build, rest + "└─ ", rest + "   ", result, expressions, definitions);
   } else if (auto* input = input_of(node)) {
     tree_text(*input, rest + "└─ ", rest + "   ", result, expressions, definitions);
   }
@@ -958,6 +966,27 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
     return new sirius_plan_node(std::move(schema), std::move(value), depth);
   });
 }
+sirius_status sirius_plan_nested_loop_join(const sirius_plan_node* probe,
+                                           const sirius_plan_node* build,
+                                           sirius_plan_node** out_node,
+                                           sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(probe && build, "Join input is NULL");
+    require(!is_terminal(*probe) && !is_terminal(*build), "A terminal node cannot be an input");
+    auto depth = 1 + std::max(probe->depth, build->depth);
+    require(depth <= max_depth, "Plan node depth exceeds 256");
+    auto output = probe->schema->fields;
+    output.insert(output.end(), build->schema->fields.begin(), build->schema->fields.end());
+    std::set<std::string> names;
+    for (const auto& column : output) {
+      require(names.insert(column.name).second, "Duplicate output column name");
+    }
+    owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(
+      std::move(schema), nested_loop_join{acquire(probe), acquire(build)}, depth);
+  });
+}
 sirius_status sirius_plan_sort(const sirius_plan_node* input,
                                const sirius_sort_key* keys,
                                size_t key_count,
@@ -1085,7 +1114,7 @@ uint32_t sirius_expression_nullable(const sirius_expression* value) noexcept
 sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) noexcept
 {
   if (!node) { return 0; }
-  constexpr std::array<sirius_plan_node_kind, 11> kinds{SIRIUS_NODE_PARQUET_SCAN,
+  constexpr std::array<sirius_plan_node_kind, 12> kinds{SIRIUS_NODE_PARQUET_SCAN,
                                                         SIRIUS_NODE_FILTER,
                                                         SIRIUS_NODE_PARQUET_SPLIT_SCAN,
                                                         SIRIUS_NODE_AGGREGATE,
@@ -1095,7 +1124,8 @@ sirius_plan_node_kind sirius_plan_node_get_kind(const sirius_plan_node* node) no
                                                         SIRIUS_NODE_PROJECT,
                                                         SIRIUS_NODE_SORT,
                                                         SIRIUS_NODE_HASH_JOIN,
-                                                        SIRIUS_NODE_TOP_N};
+                                                        SIRIUS_NODE_TOP_N,
+                                                        SIRIUS_NODE_NESTED_LOOP_JOIN};
   return kinds[node->value.index()];
 }
 sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
@@ -1104,8 +1134,7 @@ sirius_plan_node* sirius_plan_node_input(const sirius_plan_node* node) noexcept
 }
 sirius_plan_node* sirius_plan_node_build_input(const sirius_plan_node* node) noexcept
 {
-  auto join = node ? std::get_if<hash_join>(&node->value) : nullptr;
-  return join ? join->build.get() : nullptr;
+  return node ? const_cast<sirius_plan_node*>(build_of(*node)) : nullptr;
 }
 sirius_schema* sirius_plan_node_schema(const sirius_plan_node* node) noexcept
 {
