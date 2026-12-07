@@ -233,10 +233,12 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     auto const build      = node(member(n, "build"), sets);
     auto const probe_keys = positions(n, "probe_keys");
     auto const build_keys = positions(n, "build_keys");
-    static const std::map<std::string, JoinType> types{{"inner", JoinType::inner},
-                                                       {"left_semi", JoinType::left_semi},
-                                                       {"left_outer", JoinType::left_outer},
-                                                       {"right_semi", JoinType::right_semi}};
+    static const std::map<std::string, JoinType> types{
+      {"inner", JoinType::inner},
+      {"left_semi", JoinType::left_semi},
+      {"left_outer", JoinType::left_outer},
+      {"right_semi", JoinType::right_semi},
+      {"null_aware_left_anti", JoinType::null_aware_left_anti}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
     return ok(

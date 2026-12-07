@@ -1355,7 +1355,8 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
 
 TEST_CASE(
   "C hash joins print their type: a left semi join keeps the probe's columns, a left outer "
-  "join makes the build's nullable, and a right semi join keeps the build's columns",
+  "join makes the build's nullable, a right semi join keeps the build's columns, and a "
+  "null-aware left anti join the probe's",
   "[public_plan][plan]")
 {
   const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
@@ -1458,7 +1459,45 @@ TEST_CASE(
   // The probe's names are not in its output, so they may be the build's.
   CHECK(join(orders.get(), SIRIUS_JOIN_RIGHT_SEMI).first == SIRIUS_SUCCESS);
 
-  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_RIGHT_SEMI + 1u}) {
+  // The orders whose key is NOT IN the lines': the probe's columns, as the probe declares
+  // them.
+  auto [anti_status, anti] = join(lines.get(), SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI);
+  REQUIRE(anti_status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_input(anti.get()) == orders.get());
+  CHECK(sirius_plan_node_build_input(anti.get()) == lines.get());
+  auto* unmatched = sirius_plan_node_schema(anti.get());
+  REQUIRE(sirius_schema_field_count(unmatched) == 2);
+  REQUIRE(sirius_schema_field(unmatched, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "o_orderpriority");
+  CHECK(std::string(sirius_plan_describe(plan(anti.get()).get())) ==
+        "HashJoin null_aware_left_anti [o_orderkey] = build [l_orderkey]\n"
+        "├─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n"
+        "└─ Scan lineitem [l_orderkey, l_shipmode]  shards=explicit_splits\n");
+  CHECK(join(orders.get(), SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI).first == SIRIUS_SUCCESS);
+  // It has one key: NOT IN over a row of keys is not stated.
+  {
+    const size_t both[]   = {0, 1};
+    sirius_plan_node* out = nullptr;
+    sirius_error* error   = nullptr;
+    CHECK(sirius_plan_hash_join(orders.get(),
+                                lines.get(),
+                                SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI,
+                                both,
+                                both,
+                                2,
+                                nullptr,
+                                0,
+                                &out,
+                                &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    CHECK(std::string(sirius_error_message(error), sirius_error_message_size(error)) ==
+          "A null-aware left anti join has one key");
+    sirius_error_destroy(error);
+  }
+
+  // 5 is not a type yet.
+  for (sirius_join_type unknown : {0u, 5u, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI + 1u}) {
     sirius_plan_node* out = nullptr;
     sirius_error* error   = nullptr;
     CHECK(sirius_plan_hash_join(
@@ -1554,6 +1593,9 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   CHECK(join(SIRIUS_JOIN_RIGHT_SEMI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "A right semi join builds no runtime filter");
   CHECK(join(SIRIUS_JOIN_RIGHT_SEMI, nullptr, 0).first == SIRIUS_SUCCESS);
+  CHECK(join(SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A null-aware left anti join builds no runtime filter");
+  CHECK(join(SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, nullptr, 0).first == SIRIUS_SUCCESS);
 
   // A join's filter names a position in its key lists, not a column.
   const sirius_runtime_filter not_a_key[] = {{5, 1}};

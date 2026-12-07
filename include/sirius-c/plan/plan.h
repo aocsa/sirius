@@ -542,13 +542,14 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
-/** Fixed-width selector of the rows a hash join returns. */
+/** Fixed-width selector of the rows a hash join returns. 5 is not a type yet. */
 typedef uint32_t sirius_join_type;
 enum {
-  SIRIUS_JOIN_INNER      = 1,
-  SIRIUS_JOIN_LEFT_SEMI  = 2,
-  SIRIUS_JOIN_LEFT_OUTER = 3,
-  SIRIUS_JOIN_RIGHT_SEMI = 4
+  SIRIUS_JOIN_INNER                = 1,
+  SIRIUS_JOIN_LEFT_SEMI            = 2,
+  SIRIUS_JOIN_LEFT_OUTER           = 3,
+  SIRIUS_JOIN_RIGHT_SEMI           = 4,
+  SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI = 6
 };
 /** Join two inputs on equal keys with a hash table of the second input, the build side; the
  * first input, the probe side, is matched against it. probe_keys[i] and build_keys[i] are
@@ -561,13 +562,19 @@ enum {
  * with each of its matches, and one time with NULL build columns if it has none: the output is
  * the inner join's, with the build's columns nullable. SIRIUS_JOIN_RIGHT_SEMI returns each
  * build row that has a match in the probe input, one time: the output is the build's columns
- * only, and the first input still probes. Any other type is refused.
+ * only, and the first input still probes. SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI is SQL's NOT IN: it
+ * returns each probe row that has no match in the build input, but no row at all if a build key
+ * is NULL, and no probe row whose key is NULL unless the build input is empty. Its output is the
+ * probe's columns only and key_count is 1. A NULL build key counts where the join sees it, so
+ * each worker of a stage reads the whole build input, as a broadcast gives it. Any other type
+ * is refused.
  *
  * filters are the runtime filters the join builds, for the scans of its probe input that name
  * the same ids (sirius_plan_scan_parquet_splits()). column is less than key_count, and the join
  * names an id once. An inner and a left semi join build filters; a left outer join keeps the
- * probe rows without a match, so it builds none, and a right semi join builds none either: for
- * both filter_count is zero. filters may be NULL when filter_count is zero.
+ * probe rows without a match, so it builds none, and a right semi and a null-aware left anti
+ * join build none either: for the three filter_count is zero. filters may be NULL when
+ * filter_count is zero.
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;

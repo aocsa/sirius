@@ -5,7 +5,9 @@
 
 #include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
+#include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
@@ -26,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
@@ -384,6 +387,74 @@ TEST_CASE("a lowered right semi join is a RIGHT_SEMI join that keeps its build r
     }
     CHECK(join.children[0]->children[0]->children[0]->types.size() == 1);
     CHECK(join.children[1]->children[0]->children[0]->types.size() == 2);
+  }
+  con.Rollback();
+}
+
+TEST_CASE("a lowered null-aware left anti join is a MARK join under a FILTER and a PROJECTION",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit customer_splits[] = {{data + "/customer.parquet", 0, 100}};
+  ScanSplit order_splits[]    = {{data + "/orders.parquet", 0, 100}};
+  Field customer_fields[]     = {{"c_custkey", DataType::int64, true},
+                                 {"c_name", DataType::string, true}};
+  Field order_fields[]        = {{"o_custkey", DataType::int64, true}};
+  auto const customer         = PlanNode::scan_parquet_splits(
+                          "customer", customer_splits, Schema::create(customer_fields).value())
+                          .value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  std::size_t key[] = {0};
+  auto const plan =
+    Plan::create_instance("S1",
+                          WorkerSet::create("all", 1).value().at(0),
+                          customer.hash_join(orders, key, key, JoinType::null_aware_left_anti)
+                            .value()
+                            .output("result")
+                            .value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    // The probe's two columns, without the mark.
+    REQUIRE(body->type == T::PROJECTION);
+    CHECK(body->types.size() == 2);
+    // The rows whose mark is false: a NOT of the join's last column.
+    REQUIRE(body->children[0]->type == T::FILTER);
+    auto const& filter  = body->children[0]->Cast<sirius::op::sirius_physical_filter>();
+    auto const* negated = std::get_if<sirius::ast::unary_op>(&filter.expression->v);
+    REQUIRE(negated != nullptr);
+    CHECK(negated->op == sirius::ast::unary_op::kind::op_not);
+    auto const* mark = std::get_if<sirius::ast::reference>(&negated->child->v);
+    REQUIRE(mark != nullptr);
+    CHECK(mark->column_index == 2);
+    REQUIRE(filter.children[0]->type == T::HASH_JOIN);
+    auto const& join = filter.children[0]->Cast<sirius::op::sirius_physical_hash_join>();
+    CHECK(join.join_type == duckdb::JoinType::MARK);
+    // Not a correlated MARK: its NULL rule is the join's, not a group's.
+    CHECK(join.delim_types.empty());
+    REQUIRE(join.types.size() == 3);
+    CHECK(join.types[2].id() == sirius::type_id::BOOLEAN);
+    CHECK_FALSE(join.publishes_dynamic_filters());
+    // Under the planner's CONCAT and PARTITION: customer probes and orders builds.
+    REQUIRE(join.children.size() == 2);
+    for (auto const& side : join.children) {
+      REQUIRE(side->type == T::CONCAT);
+      REQUIRE(side->children[0]->type == T::PARTITION);
+      REQUIRE(side->children[0]->children[0]->type == T::GPU_SCAN);
+    }
+    CHECK(join.children[0]->children[0]->children[0]->types.size() == 2);
+    CHECK(join.children[1]->children[0]->children[0]->types.size() == 1);
   }
   con.Rollback();
 }

@@ -20,11 +20,14 @@ UNPARTITIONED stream sink with more than one destination is a broadcast, and its
 "mode": "broadcast" (one destination is "gather"); and an inner join's condition beyond its
 equalities (other_join_conjuncts) is a filter above the join, over the join's output columns.
 
-A join is an inner join, a left semi join, a left outer join or a right semi join ("type"); its
-first child probes and its second builds, as StarRocks runs it. A left semi join's output is its
-probe's columns and a right semi join's its build's.
-A left outer join's output is an inner join's with the build's columns nullable. Neither it nor
-a right semi join builds a runtime filter, so one that the plan gives it is left out with a note.
+A join is an inner join, a left semi join, a left outer join, a right semi join or a null-aware
+left anti join ("type"); its first child probes and its second builds, as StarRocks runs it. A
+left semi join's output is its probe's columns and a right semi join's its build's.
+A null-aware left anti join is a NOT IN: its output is its probe's columns, it has one key, and
+it is a broadcast join.
+A left outer join's output is an inner join's with the build's columns nullable. Neither it, a
+right semi join nor a null-aware left anti join builds a runtime filter, so one that the plan
+gives it is left out with a note.
 An inner join's output is its probe's columns, then its build's, and the names are unique: a
 build column that has the name of a probe column (the query reads a table twice) is named with
 its slot id, "n_name_52", by the project or the exchange source that brings it to the join, and
@@ -35,8 +38,8 @@ A SELECT_NODE is a filter over its child.
 An AGGREGATION_NODE that finalizes functions that do not merge computes final values from raw
 rows: its "phase" is "single".
 An AGGREGATION_NODE without functions gives its distinct keys ("measures" is empty). It is
-"partial" where it does not finalize, "final" where it finalizes what an exchange brings from
-such a partial aggregate, and "single" where it finalizes anything else.
+"final" where an exchange brings it the keys of such a partial aggregate, whether it finalizes
+or not; otherwise "partial" where it does not finalize and "single" where it does.
 An INT column is an int32. An integer literal is an int64, or an int32 where it is compared
 with an int32.
 The year of a date is an int64, though the frontend types it SMALLINT: a column has the type of
@@ -575,7 +578,8 @@ IGNORED_AGG = {
 }
 # output_columns names the slots a parent reads; the join here outputs every input column, or
 # every probe column for a left semi join. partition_exprs names the probe columns a bucket
-# shuffle hashes its inputs on; the sinks that feed the join say the same.
+# shuffle hashes its inputs on; the sinks that feed the join say the same, and so they do of
+# distribution_mode, which is read for a null-aware left anti join only.
 IGNORED_JOIN = {
     "is_push_down",
     "sql_join_predicates",
@@ -590,6 +594,7 @@ JOIN_TYPE = {
     "LEFT_SEMI_JOIN": "left_semi",
     "LEFT_OUTER_JOIN": "left_outer",
     "RIGHT_SEMI_JOIN": "right_semi",
+    "NULL_AWARE_LEFT_ANTI_JOIN": "null_aware_left_anti",
 }
 # How StarRocks partitions a filter among its drivers and merges it across its nodes. A filter
 # written here is the build keys of one join of one worker.
@@ -1054,15 +1059,17 @@ class Translator:
         merges = {merge for _, merge, _, _ in functions}
         if not functions:
             # The distinct keys. No function says whether it merges, so the input does: the
-            # aggregate is final where an exchange brings it the keys of a partial one.
+            # aggregate is final where an exchange brings it the keys of a partial one, also
+            # where it does not finalize (an aggregate above it reads its keys): a partial
+            # aggregate gives a key once a batch, and that one counts each key once.
             if not keys:
                 die(f"{where}: an aggregate without keys and measures is not supported")
-            if not agg["need_finalize"]:
-                phase, out_tuple = "partial", agg["intermediate_tuple_id"]
-            elif self.partial_keys(child):
-                phase, out_tuple = "final", agg["output_tuple_id"]
+            finalizes = agg["need_finalize"]
+            out_tuple = agg["output_tuple_id" if finalizes else "intermediate_tuple_id"]
+            if self.partial_keys(child):
+                phase = "final"
             else:
-                phase, out_tuple = "single", agg["output_tuple_id"]
+                phase = "single" if finalizes else "partial"
         elif merges == {False} and not agg["need_finalize"]:
             phase, out_tuple = "partial", agg["intermediate_tuple_id"]
         elif merges == {True} and agg["need_finalize"]:
@@ -1294,6 +1301,14 @@ class Translator:
                 die(f"{at}: the key types differ")
         if not probe_keys:
             die(f"{where}: a join without an equality is not supported")
+        if kind == "null_aware_left_anti":
+            if len(probe_keys) != 1:
+                die(f"{where}: a {kind} join with more than one key is not supported")
+            # A build key that is NULL empties the output of every worker, so each reads them
+            # all.
+            mode = enum_name(join["distribution_mode"], "TJoinDistributionMode", where)
+            if mode != "BROADCAST":
+                die(f"{where}: a {kind} join that is {mode} is not supported")
         out = {
             "op": "join",
             "type": kind,
@@ -1308,7 +1323,7 @@ class Translator:
         if filters:
             out["runtime_filters"] = filters
         cols = [] if kind == "right_semi" else copy.deepcopy(probe_cols)
-        if kind != "left_semi":
+        if kind not in ("left_semi", "null_aware_left_anti"):
             taken = {c["name"] for c in cols}
             for i, c in enumerate(copy.deepcopy(build_cols)):
                 if c["name"] in taken:
@@ -1350,7 +1365,7 @@ class Translator:
             self.built_here.add(filter_id)
             local = (
                 f"a {kind.replace('_', ' ')} join builds none"
-                if kind in ("left_outer", "right_semi")
+                if kind in ("left_outer", "right_semi", "null_aware_left_anti")
                 else self.local_filter(
                     description, probe_ids, build_cols, build_keys, build_slots, at
                 )
@@ -1926,7 +1941,11 @@ def show_node(node):
             f"join.{node['type']}[{on}{'; builds ' + built if built else ''}]"
             f"(probe: {probe}, build: {build})",
             ([] if node["type"] == "right_semi" else probe_names)
-            + ([] if node["type"] == "left_semi" else build_names),
+            + (
+                []
+                if node["type"] in ("left_semi", "null_aware_left_anti")
+                else build_names
+            ),
         )
     child, names = show_node(node["input"])
     if op == "filter":

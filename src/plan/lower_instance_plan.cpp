@@ -712,9 +712,14 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
   if (auto join = std::get_if<ir::hash_join>(&node.value)) {
     // The join takes its output types from a logical operator and nothing else from it. A
     // left semi join's are the probe's columns and a right semi join's the build's, which is
-    // the node's schema.
+    // the node's schema. A null-aware left anti join is the engine's MARK join, whose are the
+    // probe's columns and then the mark: true for a probe row with a match, false for one
+    // without, and NULL for one without where its key or any build key is NULL.
+    const bool not_in = join->type == SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI;
+    auto joined_types = logical_types(*node.schema);
+    if (not_in) { joined_types.push_back(sirius::logical_type::make(sirius::type_id::BOOLEAN)); }
     duckdb::LogicalDummyScan output(duckdb::TableIndex(0));
-    output.types = sirius::to_duckdb_vec(logical_types(*node.schema));
+    output.types = sirius::to_duckdb_vec(joined_types);
     duckdb::vector<sirius::join_condition> conditions;
     for (std::size_t i = 0; i < join->probe_keys.size(); ++i) {
       sirius::join_condition condition;
@@ -736,10 +741,13 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     auto filter_plan = publish_plan(*join, probe_filters, scans, build);
     build.filters.merge(build_filters);
     build.filters.merge(probe_filters);
+    // 5 is not a join type yet.
     constexpr std::array types{duckdb::JoinType::INNER,
                                duckdb::JoinType::SEMI,
                                duckdb::JoinType::LEFT,
-                               duckdb::JoinType::RIGHT_SEMI};
+                               duckdb::JoinType::RIGHT_SEMI,
+                               duckdb::JoinType::INVALID,
+                               duckdb::JoinType::MARK};
     // children[0] probes and children[1] builds: the sides stay as the plan states them.
     auto joined = planner::make_hash_join(
       output,
@@ -758,7 +766,25 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     for (auto* scan : scans) {
       scan->wait_for(*publisher);
     }
-    return partitioned;
+    if (!not_in) { return partitioned; }
+    // NOT IN keeps the probe rows whose mark is false, as DuckDB states it: a filter drops a
+    // row whose predicate is NULL, and the projection drops the mark.
+    const auto mark = static_cast<uint32_t>(node.schema->fields.size());
+    auto unmatched  = duckdb::make_uniq<op::sirius_physical_filter>(
+      joined_types,
+      std::make_unique<ast::node>(
+        ast::unary_op{ast::unary_op::kind::op_not,
+                      std::make_unique<ast::node>(ast::reference{mark, joined_types.back()})}),
+      0);
+    unmatched->children.push_back(std::move(partitioned));
+    duckdb::vector<std::unique_ptr<ast::node>> columns;
+    for (std::size_t i = 0; i < mark; ++i) {
+      columns.push_back(column(*node.schema, i));
+    }
+    auto projected = duckdb::make_uniq<op::sirius_physical_projection>(
+      logical_types(*node.schema), std::move(columns), 0);
+    projected->children.push_back(std::move(unmatched));
+    return projected;
   }
   const auto& aggregate = std::get<ir::aggregate>(node.value);
   return aggregate_operator(node, aggregate, node_operator(*aggregate.input, build), build);

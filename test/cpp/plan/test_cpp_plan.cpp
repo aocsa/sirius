@@ -735,6 +735,50 @@ TEST_CASE("A C++ right semi join and a cast state the suppliers of TPC-H query 2
   CHECK(filtering.error().message == "A right semi join builds no runtime filter");
 }
 
+TEST_CASE("A C++ null-aware left anti join states the NOT IN of TPC-H query 16", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field partsupp_fields[] = {{"ps_suppkey", DataType::int64, true},
+                             {"p_brand", DataType::string, true}};
+  Field supplier_fields[] = {{"s_suppkey", DataType::int64, true},
+                             {"s_comment", DataType::string, true}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto partsupp =
+    PlanNode::scan_parquet_splits("partsupp", splits, Schema::create(partsupp_fields).value())
+      .value();
+  auto supplier =
+    PlanNode::scan_parquet_splits("supplier", splits, Schema::create(supplier_fields).value())
+      .value();
+  auto complaints =
+    supplier.filter(supplier.column(1).value().like("%Customer%Complaints%").value()).value();
+
+  // The rows whose supplier is NOT IN the complaints: the probe's columns only.
+  std::size_t key[] = {0};
+  auto kept = partsupp.hash_join(complaints, key, key, JoinType::null_aware_left_anti).value();
+  REQUIRE(kept.schema().size() == 2);
+  CHECK(kept.schema().field(0).value().name == "ps_suppkey");
+  CHECK(kept.schema().field(1).value().name == "p_brand");
+  CHECK(Plan::from_root(kept).value().describe().value() ==
+        "e1 = $1\n"
+        "e0 = e1 LIKE \"%Customer%Complaints%\"\n"
+        "HashJoin null_aware_left_anti [ps_suppkey] = build [s_suppkey]\n"
+        "├─ Scan partsupp [ps_suppkey, p_brand]  shards=explicit_splits\n"
+        "└─ Filter(e0)\n"
+        "   └─ Scan supplier [s_suppkey, s_comment]  shards=explicit_splits\n");
+
+  // It has one key and builds no runtime filter.
+  std::size_t both[] = {0, 1};
+  auto paired        = partsupp.hash_join(complaints, both, both, JoinType::null_aware_left_anti);
+  REQUIRE_FALSE(paired.has_value());
+  CHECK(paired.error().code == ErrorCode::invalid_argument);
+  CHECK(paired.error().message == "A null-aware left anti join has one key");
+  RuntimeFilter built[] = {{5, 0}};
+  auto filtering = partsupp.hash_join(complaints, key, key, JoinType::null_aware_left_anti, built);
+  REQUIRE_FALSE(filtering.has_value());
+  CHECK(filtering.error().code == ErrorCode::invalid_argument);
+  CHECK(filtering.error().message == "A null-aware left anti join builds no runtime filter");
+}
+
 TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_plan][plan]")
 {
   using namespace sirius;

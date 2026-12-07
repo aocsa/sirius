@@ -2299,6 +2299,129 @@ std::vector<std::vector<duckdb::Value>> q15_expected()
     "ORDER BY s_suppkey"));
 }
 
+// ---- Query 16: the number of suppliers without a complaint that supply the parts of some
+// ---- sizes, by brand, type and size. The constants are those of the recorded plan.
+
+constexpr std::uint32_t kSuppliedPartFilter = 0;
+
+/// The parts of query 16, as (p_partkey, p_brand, p_type, p_size): not of one brand, their type
+/// NOT LIKE a pattern, and their size, an Int32, one of 8.
+sirius::PlanNode q16_part(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"p_partkey", DataType::int64, true},
+                     {"p_brand", DataType::string, true},
+                     {"p_type", DataType::string, true},
+                     {"p_size", DataType::int32, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("part", splits, Schema::create(columns).value()).value();
+  std::optional<Expression> sizes;
+  for (std::int32_t size : {38, 2, 8, 31, 44, 5, 14, 24}) {
+    auto const equal = scan.column(3)
+                         .value()
+                         .compare(Comparison::equal, Expression::literal_int32(size).value())
+                         .value();
+    sizes = sizes ? sizes->or_(equal).value() : equal;
+  }
+  return scan
+    .filter(scan.column(1)
+              .value()
+              .compare(Comparison::not_equal, Expression::literal_string("Brand#21").value())
+              .value()
+              .and_(scan.column(2).value().like("MEDIUM PLATED%").value().not_().value())
+              .value()
+              .and_(*sizes)
+              .value())
+    .value();
+}
+
+/// The keys of the suppliers with a complaint, as (s_suppkey).
+sirius::PlanNode q16_complaints(std::vector<sirius::ScanSplit> splits)
+{
+  using namespace sirius;
+  Field columns[] = {{"s_comment", DataType::string, true}, {"s_suppkey", DataType::int64, true}};
+  auto scan =
+    PlanNode::scan_parquet_splits("supplier", splits, Schema::create(columns).value()).value();
+  auto rows = scan.filter(scan.column(0).value().like("%Customer%Complaints%").value()).value();
+  NamedExpression key[] = {{"s_suppkey", rows.column(1).value()}};
+  return rows.project(key).value();
+}
+
+/// The distinct (ps_suppkey, p_brand, p_type, p_size) of one worker's rows, as a partial
+/// aggregate without measures: partsupp, scanned by the join's own worker under a runtime
+/// filter of the part key, probes a hash table of @p parts, and its rows are cut to the
+/// suppliers that are NOT IN @p complaints by a null-aware left anti join.
+sirius::PlanNode q16_partial(std::vector<sirius::ScanSplit> splits,
+                             const sirius::PlanNode& parts,
+                             const sirius::PlanNode& complaints)
+{
+  using namespace sirius;
+  Field columns[] = {{"ps_partkey", DataType::int64, true}, {"ps_suppkey", DataType::int64, true}};
+  RuntimeFilter applied[] = {{kSuppliedPartFilter, 0}};
+  auto scan =
+    PlanNode::scan_parquet_splits("partsupp", splits, Schema::create(columns).value(), applied)
+      .value();
+  auto rows                = scan.filter(scan.column(0).value().is_not_null().value()).value();
+  std::size_t key[]        = {0};
+  RuntimeFilter built[]    = {{kSuppliedPartFilter, 0}};
+  auto joined              = rows.hash_join(parts, key, key, JoinType::inner, built).value();
+  NamedExpression supply[] = {{"ps_suppkey", joined.column(1).value()},
+                              {"p_brand", joined.column(3).value()},
+                              {"p_type", joined.column(4).value()},
+                              {"p_size", joined.column(5).value()}};
+  auto kept                = joined.project(supply)
+                .value()
+                .hash_join(complaints, key, key, JoinType::null_aware_left_anti)
+                .value();
+  NamedExpression row[] = {{"ps_suppkey", kept.column(0).value()},
+                           {"p_brand", kept.column(1).value()},
+                           {"p_type", kept.column(2).value()},
+                           {"p_size", kept.column(3).value()}};
+  std::size_t keys[]    = {0, 1, 2, 3};
+  return kept.project(row).value().aggregate(AggregatePhase::partial, keys, {}).value();
+}
+
+/// Rows of (p_brand, p_type, p_size, supplier_cnt) by the count, the largest first, and the
+/// three keys, NULLs first, as the frontend's order is.
+sirius::PlanNode q16_sorted(const sirius::PlanNode& rows)
+{
+  sirius::SortKey keys[] = {{3, true, false}, {0, false, true}, {1, false, true}, {2, false, true}};
+  return rows.sort(keys).value();
+}
+
+/// The number of suppliers by brand, type and size, sorted: the distinct keys of @p states, as
+/// a final aggregate without measures, under a one-phase count of the supplier key.
+sirius::PlanNode q16_counts(const sirius::PlanNode& states)
+{
+  using namespace sirius;
+  std::size_t all[]  = {0, 1, 2, 3};
+  std::size_t keys[] = {1, 2, 3};
+  Measure count[]    = {{AggregateFunction::count, 0, "supplier_cnt"}};
+  return q16_sorted(states.aggregate(AggregatePhase::final, all, {})
+                      .value()
+                      .aggregate(AggregatePhase::single, keys, count)
+                      .value());
+}
+
+/// The query as the benchmark states it, with the constants of the recorded plan. The keys
+/// after the count make the order of the rows one.
+std::vector<std::vector<duckdb::Value>> q16_expected()
+{
+  auto con  = cpu_connection();
+  auto rows = rows_of(*con.Query(
+    "SELECT p_brand, p_type, p_size, count(DISTINCT ps_suppkey) AS supplier_cnt FROM "
+    "read_parquet('" +
+    tpch().partsupp() + "'), read_parquet('" + tpch().part() +
+    "') WHERE p_partkey = ps_partkey AND p_brand <> 'Brand#21' AND "
+    "p_type NOT LIKE 'MEDIUM PLATED%' AND p_size IN (38, 2, 8, 31, 44, 5, 14, 24) AND "
+    "ps_suppkey NOT IN (SELECT s_suppkey FROM read_parquet('" +
+    tpch().suppliers() +
+    "') WHERE s_comment LIKE '%Customer%Complaints%') "
+    "GROUP BY p_brand, p_type, p_size ORDER BY supplier_cnt DESC, p_brand, p_type, p_size"));
+  REQUIRE(rows.size() == 2797);
+  return rows;
+}
+
 // ---- Query 17: a seventh of the price of the lines of a brand's parts in one container whose
 // ---- quantity is less than a fifth of their part's average.
 
@@ -5882,6 +6005,104 @@ TEST_CASE("TPC-H query 20 as stages on 4 workers returns DuckDB's rows", "[plan]
              q20_expected());
 }
 
+TEST_CASE("TPC-H query 16 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The stages a StarRocks frontend plans for it: 4 scans of the parts and 4 of the keys of the
+  // suppliers with a complaint, each broadcast to 4 workers that each scan partsupp, whose rows
+  // probe the parts and are cut to the suppliers that are NOT IN the complaints by a null-aware
+  // left anti join; their distinct supplier, brand, type and size, as a partial aggregate
+  // without measures, are hashed on the brand, the type and the size to 4 workers that have the
+  // final distinct keys under a one-phase count of the suppliers by the three, and sort,
+  // gathered to the root, which sorts again.
+  auto const part_scans     = WorkerSet::create("part", 4).value();
+  auto const supplier_scans = WorkerSet::create("supplier", 4).value();
+  auto const joins          = WorkerSet::create("join", 4).value();
+  auto const counts         = WorkerSet::create("count", 4).value();
+  auto const root           = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> parts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q16_part({share_of(tpch().part(), worker, 4)});
+    parts           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             part_scans.at(worker),
+                             rows.exchange_sink(2, Exchange::broadcast(joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  // Every supplier is read once: supplier is 4 files.
+  std::optional<Schema> complaints;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q16_complaints({share_of(tpch().supplier(worker), 0, 1)});
+    complaints      = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             supplier_scans.at(worker),
+                             rows.exchange_sink(7, Exchange::broadcast(joins), "S3").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const partial =
+      q16_partial({share_of(tpch().partsupp(), worker, 4)},
+                  PlanNode::exchange_source(2, *parts, part_scans, "S1").value(),
+                  PlanNode::exchange_source(7, *complaints, supplier_scans, "S2").value());
+    states = partial.schema();
+    stages.push_back({Plan::create_instance(
+                        "S3",
+                        joins.at(worker),
+                        partial.exchange_sink(11, Exchange::hash({1, 2, 3}, counts), "S4").value())
+                        .value(),
+                      worker,
+                      true});
+  }
+  std::optional<Schema> counted;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const sorted = q16_counts(PlanNode::exchange_source(11, *states, joins, "S3").value());
+    counted           = sorted.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S4", counts.at(worker), sorted.exchange_sink(15, Exchange::gather(root), "S5").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q16_sorted(PlanNode::exchange_source(15, *counted, counts, "S4").value());
+  stages.push_back(
+    {Plan::create_instance("S5", root.at(0), result.output("result").value()).value(), 2, true});
+
+  REQUIRE(stages.size() == 17);
+  auto const join_text = stages[8].plan.describe().value();
+  INFO(join_text);
+  CHECK(
+    join_text.contains("      └─ HashJoin null_aware_left_anti [ps_suppkey] = build [s_suppkey]\n"
+                       "         ├─ Project ["));
+  CHECK(join_text.contains(
+    "         │  └─ HashJoin inner [ps_partkey] = build [p_partkey] builds=[rf0:p_partkey]\n"));
+  CHECK(join_text.contains("         └─ ExchangeSource x7 <- S2 senders=[supplier#0..3]\n"));
+  auto const count_text = stages[12].plan.describe().value();
+  INFO(count_text);
+  CHECK(count_text.contains(
+    "   └─ Aggregate single keys=[p_brand, p_type, p_size] measures=[count(ps_suppkey)]\n"
+    "      └─ Aggregate final keys=[ps_suppkey, p_brand, p_type, p_size] measures=[]\n"
+    "         └─ ExchangeSource x11 <- S3 senders=[join#0..3]\n"));
+
+  check_rows(run_stages(stages,
+                        4,
+                        {{"part", {0, 1, 2, 3}},
+                         {"supplier", {0, 1, 2, 3}},
+                         {"join", {0, 1, 2, 3}},
+                         {"count", {0, 1, 2, 3}},
+                         {"root", {2}}},
+                        161),
+             q16_expected());
+}
+
 TEST_CASE("a lowered year of a date is an Int64 that is grouped by and sorted by",
           "[plan][tpch_plan]")
 {
@@ -6333,6 +6554,147 @@ TEST_CASE(
       {{"orders", {0, 1, 2, 3}}, {"customer", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {0}}},
       203),
     expected);
+}
+
+TEST_CASE(
+  "a lowered null-aware left anti join returns DuckDB's NOT IN rows, and none of a NULL key",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The first 300 customers that have no order: a third of them. No key of the test's data is
+  // NULL, so a CASE makes the key of the first 30 customers a NULL, or the customer of one
+  // order.
+  Field customer_columns[] = {{"c_custkey", DataType::int64, true},
+                              {"c_name", DataType::string, true}};
+  Field order_columns[]    = {{"o_custkey", DataType::int64, true},
+                              {"o_orderkey", DataType::int64, true}};
+  auto const int64 = [](std::int64_t value) { return Expression::literal_int64(value).value(); };
+  auto const none  = Expression::literal_null(DataType::int64).value();
+  auto const customers = [&](std::vector<ScanSplit> splits, bool null_keys) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_columns).value())
+        .value();
+    auto const rows =
+      scan.filter(scan.column(0).value().compare(Comparison::less_equal, int64(300)).value())
+        .value();
+    auto const key        = rows.column(0).value();
+    NamedExpression row[] = {
+      {"c_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(30)).value().choose(none, key).value()
+                 : key},
+      {"c_name", rows.column(1).value()}};
+    return rows.project(row).value();
+  };
+  enum class build { whole, with_null, empty };
+  auto const orders = [&](std::vector<ScanSplit> splits, build kind) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_columns).value())
+        .value();
+    auto const rows =
+      kind == build::empty
+        ? scan.filter(scan.column(0).value().compare(Comparison::less, int64(0)).value()).value()
+        : scan;
+    auto const key        = rows.column(0).value();
+    auto const first      = rows.column(1).value().compare(Comparison::equal, int64(1)).value();
+    NamedExpression row[] = {
+      {"o_custkey", kind == build::with_null ? first.choose(none, key).value() : key}};
+    return rows.project(row).value();
+  };
+  std::size_t key[] = {0};
+  SortKey order[]   = {{1}};
+  auto const joined = [&](const PlanNode& probe, const PlanNode& build) {
+    return probe.hash_join(build, key, key, JoinType::null_aware_left_anti)
+      .value()
+      .sort(order)
+      .value();
+  };
+
+  struct rule {
+    bool null_probe_keys;
+    build kind;
+    std::size_t rows;
+    std::size_t null_keys;
+    std::uint64_t query;
+  };
+  // No NULL: the customers without an order. A probe key that is NULL: its row is not
+  // returned, 10 of them a customer without an order. A build key that is NULL: no row is
+  // returned. No build row: every probe row is, also those whose key is NULL.
+  for (auto const& [null_probe_keys, kind, count, null_keys, query] :
+       {rule{false, build::whole, 100, 0, 162},
+        rule{true, build::whole, 90, 0, 164},
+        rule{false, build::with_null, 0, 0, 166},
+        rule{true, build::empty, 300, 30, 168}}) {
+    INFO("NULL probe keys " << null_probe_keys << ", build " << static_cast<int>(kind));
+    auto con            = cpu_connection();
+    auto const expected = rows_of(*con.Query(
+      std::string("SELECT k, c_name FROM (SELECT ") +
+      (null_probe_keys ? "CASE WHEN c_custkey <= 30 THEN NULL ELSE c_custkey END" : "c_custkey") +
+      " AS k, c_name FROM read_parquet('" + tpch().customer() +
+      "') WHERE c_custkey <= 300) WHERE k NOT IN (SELECT " +
+      (kind == build::with_null ? "CASE WHEN o_orderkey = 1 THEN NULL ELSE o_custkey END"
+                                : "o_custkey") +
+      " FROM read_parquet('" + tpch().orders() + "')" +
+      (kind == build::empty ? " WHERE o_custkey < 0" : "") + ") ORDER BY c_name"));
+    REQUIRE(expected.size() == count);
+    REQUIRE(static_cast<std::size_t>(std::count_if(
+              expected.begin(), expected.end(), [](auto const& row) { return row[0].IsNull(); })) ==
+            null_keys);
+
+    // On one worker, whose join builds from a scan.
+    auto const one = WorkerSet::create("all", 1).value();
+    std::vector<stage> single;
+    single.push_back(
+      {Plan::create_instance("S1",
+                             one.at(0),
+                             joined(customers({share_of(tpch().customer(), 0, 1)}, null_probe_keys),
+                                    orders({share_of(tpch().orders(), 0, 1)}, kind))
+                               .output("result")
+                               .value())
+         .value(),
+       0,
+       false});
+    check_rows(run_stages(single, 1, {}, query), expected);
+
+    // On 4 workers, as a broadcast join: 4 scans of orders, each broadcast to 4 joins that each
+    // scan customer and sort, gathered to the root, which sorts again. Each join has every
+    // build row, so each knows of the one NULL key.
+    auto const order_scans = WorkerSet::create("orders", 4).value();
+    auto const joins       = WorkerSet::create("join", 4).value();
+    auto const root        = WorkerSet::create("root", 1).value();
+    std::vector<stage> stages;
+    std::optional<Schema> built;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = orders({share_of(tpch().orders(), worker, 4)}, kind);
+      built           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S1",
+                               order_scans.at(worker),
+                               rows.exchange_sink(1, Exchange::broadcast(joins), "S2").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> sorted;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = joined(customers({share_of(tpch().customer(), worker, 4)}, null_probe_keys),
+                               PlanNode::exchange_source(1, *built, order_scans, "S1").value());
+      sorted          = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S2", joins.at(worker), rows.exchange_sink(2, Exchange::gather(root), "S3").value())
+           .value(),
+         worker,
+         true});
+    }
+    auto const result =
+      PlanNode::exchange_source(2, *sorted, joins, "S2").value().sort(order).value();
+    stages.push_back(
+      {Plan::create_instance("S3", root.at(0), result.output("result").value()).value(), 0, true});
+    check_rows(
+      run_stages(
+        stages, 4, {{"orders", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {0}}}, query + 1),
+      expected);
+  }
 }
 
 TEST_CASE("a lowered Int32 column is compared with a literal, grouped by and sorted by",
