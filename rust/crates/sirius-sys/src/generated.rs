@@ -970,7 +970,7 @@ unsafe extern "C" {
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
     /** Join two inputs on equal keys with a hash table of the second input, the build side; the
- first input, the probe side, is matched against it. probe_keys[i] and build_keys[i] are
+ first input, the probe side, is matched against it. `probe_keys[i]` and `build_keys[i]` are
  zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
 
  SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
@@ -1043,7 +1043,7 @@ unsafe extern "C" {
     ) -> sirius_status;
     /** Count the rows of the first input, the probe side, that match each key of the second, the
  build side: a hash join with a hash table of the build side that returns no pair.
- probe_keys[0] and build_keys[0] are zero-based columns of one type, and key_count is 1. The
+ `probe_keys[0]` and `build_keys[0]` are zero-based columns of one type, and key_count is 1. The
  output is the build key column, then count_name, an Int64 that is never NULL: for each value
  of the build key, NULL among them, the number of pairs of a build row and a probe row whose
  keys are equal and not NULL, which is 0 where no probe row matches. Where the build keys are
