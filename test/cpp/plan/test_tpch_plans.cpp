@@ -11,6 +11,7 @@
 #include "exchange/fragment_edges.hpp"
 #include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -211,12 +213,14 @@ void run_receiver(streaming_fragment& fragment,
 }
 
 /// Runs @p stages, which are in dependency order and end with the stage that has the query's
-/// output, on @p world loopback workers, and returns the rows of that output.
+/// output, on @p world loopback workers, and returns the rows of that output. @p built, if
+/// given, sees the operators of each stage as the lowering made them.
 std::vector<std::vector<duckdb::Value>> run_stages(
   const std::vector<stage>& stages,
   worker_t world,
   const std::map<std::string, std::vector<worker_t>>& worker_ranks,
-  std::uint64_t query)
+  std::uint64_t query,
+  const std::function<void(sirius::op::sirius_physical_operator&)>& built = {})
 {
   auto con        = engine_connection();
   auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -232,8 +236,16 @@ std::vector<std::vector<duckdb::Value>> run_stages(
       bindings.worker_ranks = worker_ranks;
       bindings.service      = ranks.all[stage.rank].service;
       bindings.query        = query;
-      fragments.push_back(std::make_unique<streaming_fragment>(
-        *con.context, lower_instance_plan(*stage.plan.c_plan(), bindings).spec));
+      auto spec             = lower_instance_plan(*stage.plan.c_plan(), bindings).spec;
+      if (built) {
+        spec.operators = [operators = std::move(spec.operators),
+                          &built](duckdb::ClientContext& context) {
+          auto body = operators(context);
+          built(*body);
+          return body;
+        };
+      }
+      fragments.push_back(std::make_unique<streaming_fragment>(*con.context, std::move(spec)));
     }
     // A receiver is built before its senders, so its source is attached before their first
     // batch. They run in dependency order: each stage is admitted on its own.
@@ -272,8 +284,11 @@ std::vector<T> operator_types(const sirius::op::sirius_physical_operator& root)
 constexpr std::int32_t k1994 = 8766;  // 1994-01-01
 constexpr std::int32_t k1995 = 9131;  // 1995-01-01
 
-/// The sum of query 6 over @p splits of lineitem, in @p phase.
-sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::AggregatePhase phase)
+/// The sum of query 6 over @p splits of lineitem, in @p phase. Its predicate is a filter above
+/// the scan, or with @p in_scan the scan's own.
+sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits,
+                        sirius::AggregatePhase phase,
+                        bool in_scan = false)
 {
   using namespace sirius;
   Field columns[] = {{"l_extendedprice", DataType::float64, true},
@@ -296,7 +311,7 @@ sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::Aggregate
                 .value()
                 .and_(scan.column(2).value().compare(Comparison::less, number(24)).value())
                 .value();
-  auto rows                 = scan.filter(kept).value();
+  auto rows = in_scan ? scan.scan_predicate(kept).value() : scan.filter(kept).value();
   NamedExpression revenue[] = {
     {"revenue", rows.column(0).value().multiply(rows.column(1).value()).value()}};
   Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
@@ -304,9 +319,9 @@ sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::Aggregate
 }
 
 /// What every scan worker of query 6 computes: the partial sum of its share of lineitem.
-sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits)
+sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits, bool in_scan = false)
 {
-  return q6_sum(std::move(splits), sirius::AggregatePhase::partial);
+  return q6_sum(std::move(splits), sirius::AggregatePhase::partial, in_scan);
 }
 
 sirius::PlanNode q6_final(const sirius::PlanNode& states)
@@ -3505,12 +3520,12 @@ std::vector<std::vector<duckdb::Value>> q22_expected()
 constexpr std::uint32_t kPartFilter = 1;
 
 /// lineitem as (l_partkey, l_extendedprice): the rows whose part key the filter can match.
-sirius::PlanNode filtered_lineitem(std::vector<sirius::ScanSplit> splits)
+sirius::PlanNode filtered_lineitem(std::vector<sirius::ScanSplit> splits, std::uint32_t flags = 0)
 {
   using namespace sirius;
   Field columns[]         = {{"l_partkey", DataType::int64, true},
                              {"l_extendedprice", DataType::float64, true}};
-  RuntimeFilter filters[] = {{kPartFilter, 0}};
+  RuntimeFilter filters[] = {{kPartFilter, 0, flags}};
   return PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value(), filters)
     .value();
 }
@@ -3572,7 +3587,8 @@ void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
     REQUIRE(actual[row].size() == expected[row].size());
     for (std::size_t column = 0; column < expected[row].size(); ++column) {
       INFO("row " << row << " column " << column);
-      if (expected[row][column].type().id() == duckdb::LogicalTypeId::DOUBLE) {
+      if (expected[row][column].type().id() == duckdb::LogicalTypeId::DOUBLE &&
+          !expected[row][column].IsNull()) {
         CHECK(actual[row][column].GetValue<double>() ==
               Catch::Approx(expected[row][column].GetValue<double>()).epsilon(1e-9));
       } else {
@@ -3670,6 +3686,262 @@ TEST_CASE("a lowered stage of TPC-H query 6 has the operators its plan names", "
     CHECK(lower_instance_plan(*merged.c_plan(), bindings).spec.inputs.contains(1));
   }
   con.Rollback();
+}
+
+TEST_CASE("TPC-H query 6 with its predicate in the scan returns the row of the filter form",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  auto const scans = WorkerSet::create("scan", 4).value();
+  auto const root  = WorkerSet::create("root", 1).value();
+  // The stages of query 6 on 4 workers, with the predicate above each scan or in it.
+  auto stages_of = [&](bool in_scan) {
+    std::vector<stage> stages;
+    std::optional<Schema> states;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const partial = q6_partial({share_of(tpch().lineitem(), worker, 4)}, in_scan);
+      states             = partial.schema();
+      auto const sink    = partial.exchange_sink(1, Exchange::gather(root), "S2").value();
+      stages.push_back(
+        {Plan::create_instance("S1", scans.at(worker), sink).value(), worker, false});
+    }
+    auto const merged =
+      q6_final(PlanNode::exchange_source(1, *states, scans, "S1").value()).output("result").value();
+    stages.push_back({Plan::create_instance("S2", root.at(0), merged).value(), 2, true});
+    return stages;
+  };
+  auto const filtered = stages_of(false);
+  auto const pruned   = stages_of(true);
+
+  auto const text = pruned[0].plan.describe().value();
+  INFO(text);
+  CHECK(text.contains(
+    "      └─ Scan lineitem [l_extendedprice, l_discount, l_quantity, l_shipdate]  "
+    "shards=explicit_splits where=[l_shipdate >= date '1994-01-01' AND "
+    "l_shipdate < date '1995-01-01' AND l_discount >= 0.05 AND l_discount <= 0.07 AND "
+    "l_quantity < 24]\n"));
+  CHECK_FALSE(text.contains("Filter("));
+
+  auto con = engine_connection();
+  {
+    loopback_workers ranks(
+      4,
+      *con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state")
+         ->get_memory_manager()
+         .get_memory_space(cucascade::memory::Tier::GPU, 0));
+    instance_bindings bindings;
+    bindings.worker_ranks = {{"scan", {0, 1, 2, 3}}, {"root", {1}}};
+    bindings.service      = ranks.all[0].service;
+    bindings.query        = 65;
+    con.BeginTransaction();
+    {
+      // The scan drops the rows itself: no FILTER is over it.
+      auto const body =
+        lower_instance_plan(*pruned[0].plan.c_plan(), bindings).spec.operators(*con.context);
+      CHECK(operator_types(*body) ==
+            std::vector{T::UNGROUPED_AGGREGATE, T::PROJECTION, T::GPU_SCAN});
+    }
+    con.Rollback();
+  }
+
+  const std::map<std::string, std::vector<worker_t>> worker_ranks{{"scan", {0, 1, 2, 3}},
+                                                                  {"root", {2}}};
+  auto const expected = run_stages(filtered, 4, worker_ranks, 66);
+  REQUIRE(expected.size() == 1);
+  CHECK(expected[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+  check_rows(run_stages(pruned, 4, worker_ranks, 67), expected);
+
+  // On one worker, with the whole file in one split.
+  auto const whole = q6_final(q6_partial({share_of(tpch().lineitem(), 0, 1)}, true));
+  std::vector<stage> one;
+  one.push_back({Plan::create_instance(
+                   "S1", WorkerSet::create("all", 1).value().at(0), whole.output("result").value())
+                   .value(),
+                 0,
+                 false});
+  check_rows(run_stages(one, 1, {}, 68), expected);
+}
+
+TEST_CASE("a lowered scan predicate keeps the rows that a filter above the scan keeps",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Five row groups. Every column is in the order of the rows, so the statistics of a row group
+  // rule it out for most of the predicates below, and each column but id is NULL in one row of
+  // seven.
+  auto const path    = (tpch().directory / "scan_predicate.parquet").string();
+  auto con           = cpu_connection();
+  auto const written = con.Query(
+    "COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE i * 2 END AS k, "
+    "CASE WHEN i % 7 = 1 THEN NULL ELSE (i // 100)::INTEGER END AS n, "
+    "CASE WHEN i % 7 = 2 THEN NULL ELSE (i / 4)::DOUBLE END AS x, "
+    "CASE WHEN i % 7 = 3 THEN NULL ELSE DATE '1994-01-01' + (i // 30)::INTEGER END AS d, "
+    "CASE WHEN i % 7 = 4 THEN NULL ELSE 'v' || lpad((i // 100)::VARCHAR, 3, '0') END AS s "
+    "FROM range(10000) t(i)) TO '" +
+    path + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+  INFO(written->GetError());
+  REQUIRE_FALSE(written->HasError());
+  REQUIRE(rows_of(*con.Query("SELECT count(DISTINCT row_group_id) FROM parquet_metadata('" + path +
+                             "')"))[0][0]
+            .GetValue<std::int64_t>() == 5);
+
+  Field columns[] = {{"id", DataType::int64, true},
+                     {"k", DataType::int64, true},
+                     {"n", DataType::int32, true},
+                     {"x", DataType::float64, true},
+                     {"d", DataType::date, true},
+                     {"s", DataType::string, true}};
+  // Two byte ranges of the one file: each owns the row groups that start in it.
+  std::vector<ScanSplit> splits{share_of(path, 0, 2), share_of(path, 1, 2)};
+  auto const scan =
+    PlanNode::scan_parquet_splits("rows", splits, Schema::create(columns).value()).value();
+  auto const all      = WorkerSet::create("all", 1).value();
+  std::uint64_t query = 600;
+  // The rows of predicate, stated in the scan and as a filter above it, are DuckDB's of where.
+  auto check = [&](const Expression& predicate, const std::string& where) {
+    INFO(where);
+    auto const expected = rows_of(
+      *con.Query("SELECT * FROM read_parquet('" + path + "') WHERE " + where + " ORDER BY id"));
+    SortKey by_id[] = {{0, false}};
+    for (auto const& rows :
+         {scan.scan_predicate(predicate).value(), scan.filter(predicate).value()}) {
+      std::vector<stage> stages;
+      stages.push_back(
+        {Plan::create_instance("S1", all.at(0), rows.sort(by_id).value().output("result").value())
+           .value(),
+         0,
+         false});
+      check_rows(run_stages(stages, 1, {}, query++), expected);
+    }
+  };
+
+  struct literal_of {
+    std::size_t column;
+    Expression literal;
+    std::string sql;
+  };
+  const literal_of literals[] = {
+    {1, Expression::literal_int64(10000).value(), "k %s 10000"},
+    {2, Expression::literal_int32(50).value(), "n %s 50"},
+    {3, Expression::literal_float64(1250.25).value(), "x %s 1250.25::DOUBLE"},
+    {4, Expression::literal_date(k1994 + 166).value(), "d %s DATE '1994-01-01' + 166"},
+    {5, Expression::literal_string("v050").value(), "s %s 'v050'"}};
+  const std::pair<Comparison, const char*> comparisons[] = {{Comparison::equal, "="},
+                                                            {Comparison::not_equal, "!="},
+                                                            {Comparison::less, "<"},
+                                                            {Comparison::less_equal, "<="},
+                                                            {Comparison::greater, ">"},
+                                                            {Comparison::greater_equal, ">="}};
+  for (const auto& [column, literal, sql] : literals) {
+    for (const auto& [comparison, symbol] : comparisons) {
+      check(scan.column(column).value().compare(comparison, literal).value(),
+            duckdb::StringUtil::Replace(sql, "%s", symbol));
+    }
+  }
+
+  // An IN list is equalities of one column joined by OR.
+  auto in = [&](std::size_t column, const std::vector<Expression>& values) {
+    auto const reference = scan.column(column).value();
+    auto list            = reference.compare(Comparison::equal, values[0]).value();
+    for (std::size_t i = 1; i < values.size(); ++i) {
+      list = list.or_(reference.compare(Comparison::equal, values[i]).value()).value();
+    }
+    return list;
+  };
+  check(in(1,
+           {Expression::literal_int64(2).value(),
+            Expression::literal_int64(10000).value(),
+            Expression::literal_int64(19998).value()}),
+        "k IN (2, 10000, 19998)");
+  check(in(2, {Expression::literal_int32(0).value(), Expression::literal_int32(99).value()}),
+        "n IN (0, 99)");
+  check(
+    in(3,
+       {Expression::literal_float64(0.25).value(), Expression::literal_float64(1250.25).value()}),
+    "x IN (0.25::DOUBLE, 1250.25::DOUBLE)");
+  check(
+    in(4, {Expression::literal_date(k1994).value(), Expression::literal_date(k1994 + 166).value()}),
+    "d IN (DATE '1994-01-01', DATE '1994-01-01' + 166)");
+  check(in(5,
+           {Expression::literal_string("v000").value(),
+            Expression::literal_string("v050").value(),
+            Expression::literal_string("v099").value()}),
+        "s IN ('v000', 'v050', 'v099')");
+
+  // Terms joined by AND: two of one column, one with its literal on the left, and an IN list.
+  auto const n = scan.column(2).value();
+  check(Expression::literal_int32(40)
+          .value()
+          .compare(Comparison::less_equal, n)
+          .value()
+          .and_(n.compare(Comparison::less, Expression::literal_int32(60).value()).value())
+          .value()
+          .and_(scan.column(5)
+                  .value()
+                  .compare(Comparison::not_equal, Expression::literal_string("v055").value())
+                  .value())
+          .value()
+          .and_(in(4,
+                   {Expression::literal_date(k1994 + 140).value(),
+                    Expression::literal_date(k1994 + 166).value(),
+                    Expression::literal_date(k1994 + 185).value()}))
+          .value(),
+        "40 <= n AND n < 60 AND s != 'v055' AND "
+        "d IN (DATE '1994-01-01' + 140, DATE '1994-01-01' + 166, DATE '1994-01-01' + 185)");
+}
+
+TEST_CASE("a scan with a predicate applies the runtime filter that the join above it builds",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  Field columns[]         = {{"l_partkey", DataType::int64, true},
+                             {"l_extendedprice", DataType::float64, true},
+                             {"l_shipdate", DataType::date, true}};
+  RuntimeFilter filters[] = {{kPartFilter, 0}};
+  auto const scan =
+    PlanNode::scan_parquet_splits(
+      "lineitem", {{share_of(tpch().lineitem(), 0, 1)}}, Schema::create(columns).value(), filters)
+      .value();
+  auto const recent =
+    scan
+      .scan_predicate(scan.column(2)
+                        .value()
+                        .compare(Comparison::greater_equal, Expression::literal_date(k1995).value())
+                        .value())
+      .value();
+  auto const whole =
+    filtered_final(filtered_partial(recent, small_parts({share_of(tpch().part(), 0, 1)})));
+  std::vector<stage> stages;
+  stages.push_back(
+    {Plan::create_instance(
+       "S1", WorkerSet::create("all", 1).value().at(0), whole.output("result").value())
+       .value(),
+     0,
+     false});
+
+  auto con = engine_connection();
+  con.BeginTransaction();
+  {
+    // The endpoint applies the join's filter to the rows the scan's predicate kept.
+    auto const body = lower_instance_plan(*stages[0].plan.c_plan(), instance_bindings{})
+                        .spec.operators(*con.context);
+    CHECK(operator_types(*body) == std::vector{T::MERGE_AGGREGATE,
+                                               T::UNGROUPED_AGGREGATE,
+                                               T::HASH_JOIN,
+                                               T::CONCAT,
+                                               T::PARTITION,
+                                               T::DYNAMIC_FILTER,
+                                               T::GPU_SCAN});
+  }
+  con.Rollback();
+
+  auto cpu            = cpu_connection();
+  auto const expected = rows_of(*cpu.Query(
+    "SELECT count(*), sum(l_extendedprice) FROM read_parquet('" + tpch().lineitem() +
+    "'), read_parquet('" + tpch().part() +
+    "') WHERE l_partkey = p_partkey AND p_size = 1 AND l_shipdate >= DATE '1995-01-01'"));
+  REQUIRE(expected[0][0].GetValue<std::int64_t>() > 0);
+  check_rows(run_stages(stages, 1, {}, 69), expected);
 }
 
 TEST_CASE("TPC-H query 1 as a plan on one worker returns DuckDB's rows", "[plan][tpch_plan]")
@@ -5332,6 +5604,89 @@ TEST_CASE("TPC-H query 17 as stages on 4 workers returns DuckDB's row", "[plan][
                          {"root", {1}}},
                         172),
              expected);
+}
+
+TEST_CASE("TPC-H query 17 on 4 workers reads the lines of its parts from one exchange twice",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // lineitem is scanned and joined with the brand's parts one time, and its lines are hashed on
+  // the part key. Each of the 4 joins reads that exchange twice: for the averages by part, which
+  // it has whole, and for the lines it joins with them.
+  auto const part_scans = WorkerSet::create("part", 4).value();
+  auto const line_joins = WorkerSet::create("lineitem", 4).value();
+  auto const joins      = WorkerSet::create("join", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> parts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_part({share_of(tpch().part(), worker, 4)}, false);
+    parts           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             part_scans.at(worker),
+                             rows.exchange_sink(3, Exchange::broadcast(line_joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_lineitem({share_of(tpch().lineitem(), worker, 4)},
+                                   PlanNode::exchange_source(3, *parts, part_scans, "S1").value());
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             line_joins.at(worker),
+                             rows.exchange_sink(6, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::size_t key[] = {0};
+  Measure average[] = {{AggregateFunction::avg, 1, "avg_quantity"}};
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const read = [&] {
+      return PlanNode::exchange_source(6, *lines, line_joins, "S2", true).value();
+    };
+    auto const partial =
+      q17_partial(read(), read().aggregate(AggregatePhase::partial, key, average).value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S3", joins.at(worker), partial.exchange_sink(20, Exchange::gather(root), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q17_final(PlanNode::exchange_source(20, *states, joins, "S3").value());
+  stages.push_back(
+    {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 1, true});
+
+  REQUIRE(stages.size() == 13);
+  auto const join_text = stages[8].plan.describe().value();
+  INFO(join_text);
+  CHECK(
+    join_text.contains("            ├─ ExchangeSource x6 <- S2 senders=[lineitem#0..3] shared\n"));
+  CHECK(join_text.contains(
+    "                  └─ Aggregate partial keys=[l_partkey] measures=[avg(l_quantity)]\n"
+    "                     └─ ExchangeSource x6 <- S2 senders=[lineitem#0..3] shared\n"));
+  // One scan of lineitem per worker.
+  CHECK(std::ranges::count_if(stages, [](const stage& one) {
+          return one.plan.describe().value().contains("Scan lineitem");
+        }) == 4);
+
+  auto const expected = q17_expected();
+  REQUIRE(expected.size() == 1);
+  REQUIRE_FALSE(expected[0][0].IsNull());
+  check_rows(
+    run_stages(
+      stages,
+      4,
+      {{"part", {0, 1, 2, 3}}, {"lineitem", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {1}}},
+      173),
+    expected);
 }
 
 TEST_CASE("TPC-H query 9 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
@@ -7278,6 +7633,520 @@ TEST_CASE("a lowered right anti join returns DuckDB's rows: each build row that 
 }
 
 TEST_CASE(
+  "a lowered right outer join returns DuckDB's rows, with the build rows that have no match "
+  "and those of a NULL key",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The first 300 customers, each with each of its orders. A third of them have no order: each
+  // is one row, with NULLs for the order's columns. No key of the test's data is NULL, so a
+  // CASE makes the key of the first 30 customers a NULL, and the customer of the orders of the
+  // first 60. With the orders of one customer only, every other customer is such a row, and
+  // the joins that this customer's key is not hashed to read no order.
+  Field order_columns[]    = {{"o_custkey", DataType::int64, true},
+                              {"o_orderkey", DataType::int64, true}};
+  Field customer_columns[] = {{"c_custkey", DataType::int64, true},
+                              {"c_name", DataType::string, true}};
+  auto const int64  = [](std::int64_t value) { return Expression::literal_int64(value).value(); };
+  auto const none   = Expression::literal_null(DataType::int64).value();
+  auto const orders = [&](std::vector<ScanSplit> splits,
+                          bool null_keys,
+                          std::optional<std::int64_t> of) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_columns).value())
+        .value();
+    auto const rows =
+      of
+        ? scan.filter(scan.column(0).value().compare(Comparison::equal, int64(*of)).value()).value()
+        : scan;
+    auto const key        = rows.column(0).value();
+    NamedExpression row[] = {
+      {"o_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(60)).value().choose(none, key).value()
+                 : key},
+      {"o_orderkey", rows.column(1).value()}};
+    return rows.project(row).value();
+  };
+  auto const customers = [&](std::vector<ScanSplit> splits, bool null_keys) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_columns).value())
+        .value();
+    auto const rows =
+      scan.filter(scan.column(0).value().compare(Comparison::less_equal, int64(300)).value())
+        .value();
+    auto const key        = rows.column(0).value();
+    NamedExpression row[] = {
+      {"c_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(30)).value().choose(none, key).value()
+                 : key},
+      {"c_name", rows.column(1).value()}};
+    return rows.project(row).value();
+  };
+  std::size_t key[] = {0};
+  SortKey order[]   = {{3}, {1}};
+  auto const joined = [&](const PlanNode& probe, const PlanNode& build) {
+    return probe.hash_join(build, key, key, JoinType::right_outer).value().sort(order).value();
+  };
+
+  struct rule {
+    bool null_keys;
+    std::optional<std::int64_t> of;
+    std::size_t unmatched;
+    std::size_t null_build_keys;
+    std::uint64_t query;
+  };
+  // No NULL: the 100 customers without an order are a row each. NULL keys: a customer whose
+  // key is NULL matches no order, and an order whose customer is NULL is not a row, so the 30
+  // customers after the first 30 have no match either, 20 of them customers with an order. The
+  // orders of one customer: the other 299 have no match.
+  for (auto const& [null_keys, of, unmatched, null_build_keys, query] :
+       {rule{false, {}, 100, 0, 135}, rule{true, {}, 140, 30, 137}, rule{false, 1, 299, 0, 139}}) {
+    INFO("NULL keys " << null_keys << ", orders of one customer " << of.has_value());
+    auto con            = cpu_connection();
+    auto const expected = rows_of(*con.Query(
+      std::string("SELECT o, o_orderkey, k, c_name FROM (SELECT ") +
+      (null_keys ? "CASE WHEN o_custkey <= 60 THEN NULL ELSE o_custkey END" : "o_custkey") +
+      " AS o, o_orderkey FROM read_parquet('" + tpch().orders() + "')" +
+      (of ? " WHERE o_custkey = " + std::to_string(*of) : "") + ") RIGHT JOIN (SELECT " +
+      (null_keys ? "CASE WHEN c_custkey <= 30 THEN NULL ELSE c_custkey END" : "c_custkey") +
+      " AS k, c_name FROM read_parquet('" + tpch().customer() +
+      "') WHERE c_custkey <= 300) ON o = k ORDER BY c_name, o_orderkey"));
+    REQUIRE(
+      static_cast<std::size_t>(std::count_if(expected.begin(), expected.end(), [](auto const& row) {
+        return row[0].IsNull() && row[1].IsNull();
+      })) == unmatched);
+    REQUIRE(static_cast<std::size_t>(std::count_if(
+              expected.begin(), expected.end(), [](auto const& row) { return row[2].IsNull(); })) ==
+            null_build_keys);
+    REQUIRE(expected.size() > unmatched);
+
+    // On one worker, whose join builds from a scan.
+    auto const one = WorkerSet::create("all", 1).value();
+    std::vector<stage> single;
+    single.push_back(
+      {Plan::create_instance("S1",
+                             one.at(0),
+                             joined(orders({share_of(tpch().orders(), 0, 1)}, null_keys, of),
+                                    customers({share_of(tpch().customer(), 0, 1)}, null_keys))
+                               .output("result")
+                               .value())
+         .value(),
+       0,
+       false});
+    check_rows(run_stages(single, 1, {}, query), expected);
+
+    // On 4 workers, as a shuffle join: both inputs are hashed on the customer key to 4 joins
+    // that sort, gathered to the root, which sorts again.
+    auto const order_scans    = WorkerSet::create("orders", 4).value();
+    auto const customer_scans = WorkerSet::create("customer", 4).value();
+    auto const joins          = WorkerSet::create("join", 4).value();
+    auto const root           = WorkerSet::create("root", 1).value();
+    std::vector<stage> stages;
+    std::optional<Schema> probe;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = orders({share_of(tpch().orders(), worker, 4)}, null_keys, of);
+      probe           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S1",
+                               order_scans.at(worker),
+                               rows.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> build;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = customers({share_of(tpch().customer(), worker, 4)}, null_keys);
+      build           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S2",
+                               customer_scans.at(worker),
+                               rows.exchange_sink(2, Exchange::hash({0}, joins), "S3").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> sorted;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = joined(PlanNode::exchange_source(1, *probe, order_scans, "S1").value(),
+                               PlanNode::exchange_source(2, *build, customer_scans, "S2").value());
+      sorted          = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S3", joins.at(worker), rows.exchange_sink(3, Exchange::gather(root), "S4").value())
+           .value(),
+         worker,
+         true});
+    }
+    auto const result =
+      PlanNode::exchange_source(3, *sorted, joins, "S3").value().sort(order).value();
+    stages.push_back(
+      {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 0, true});
+    check_rows(run_stages(stages,
+                          4,
+                          {{"orders", {0, 1, 2, 3}},
+                           {"customer", {0, 1, 2, 3}},
+                           {"join", {0, 1, 2, 3}},
+                           {"root", {0}}},
+                          query + 1),
+               expected);
+  }
+}
+
+TEST_CASE(
+  "a lowered count join returns DuckDB's count by build key over a left join, with a 0 for the "
+  "keys without a match and for the NULL key",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The first 300 customers, each key with the number of its orders. A third of them have no
+  // order: their count is 0. No key of the test's data is NULL, so a CASE makes the key of the
+  // first 30 customers a NULL, and the customer of the orders of the first 60: the NULL keys
+  // are one row, whose count is 0. With the orders of one customer only, the joins that this
+  // customer's key is not hashed to read no order, and with those of customer 0, which no
+  // order has, no join reads one.
+  Field order_columns[]    = {{"o_custkey", DataType::int64, true}};
+  Field customer_columns[] = {{"c_name", DataType::string, true},
+                              {"c_custkey", DataType::int64, true}};
+  auto const int64  = [](std::int64_t value) { return Expression::literal_int64(value).value(); };
+  auto const none   = Expression::literal_null(DataType::int64).value();
+  auto const orders = [&](std::vector<ScanSplit> splits,
+                          bool null_keys,
+                          std::optional<std::int64_t> of) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_columns).value())
+        .value();
+    auto const rows =
+      of
+        ? scan.filter(scan.column(0).value().compare(Comparison::equal, int64(*of)).value()).value()
+        : scan;
+    auto const key        = rows.column(0).value();
+    NamedExpression row[] = {
+      {"o_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(60)).value().choose(none, key).value()
+                 : key}};
+    return rows.project(row).value();
+  };
+  auto const customers = [&](std::vector<ScanSplit> splits, bool null_keys) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_columns).value())
+        .value();
+    auto const rows =
+      scan.filter(scan.column(1).value().compare(Comparison::less_equal, int64(300)).value())
+        .value();
+    auto const key        = rows.column(1).value();
+    NamedExpression row[] = {
+      {"c_name", rows.column(0).value()},
+      {"c_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(30)).value().choose(none, key).value()
+                 : key}};
+    return rows.project(row).value();
+  };
+  std::size_t order_key[] = {0}, customer_key[] = {1};
+  SortKey order[]    = {{0}};
+  auto const counted = [&](const PlanNode& probe, const PlanNode& build) {
+    return probe.hash_join_count(build, order_key, customer_key, "c_count")
+      .value()
+      .sort(order)
+      .value();
+  };
+
+  struct rule {
+    bool null_keys;
+    std::optional<std::int64_t> of;
+    std::size_t keys;
+    std::size_t without_match;
+    std::uint64_t query;
+  };
+  // No NULL: the 100 customers without an order count 0. NULL keys: the 30 customers of a NULL
+  // key are one row, and the 30 after them count 0 as well, since the customer of their orders
+  // is NULL. The orders of one customer: the other 299 count 0. No order: all 300 do.
+  for (auto const& [null_keys, of, keys, without_match, query] : {rule{false, {}, 300, 100, 240},
+                                                                  rule{true, {}, 271, 111, 242},
+                                                                  rule{false, 1, 300, 299, 244},
+                                                                  rule{false, 0, 300, 300, 246}}) {
+    INFO("NULL keys " << null_keys << ", orders of customer " << (of ? *of : -1));
+    auto con            = cpu_connection();
+    auto const expected = rows_of(*con.Query(
+      std::string("SELECT k, count(o) FROM (SELECT ") +
+      (null_keys ? "CASE WHEN c_custkey <= 30 THEN NULL ELSE c_custkey END" : "c_custkey") +
+      " AS k FROM read_parquet('" + tpch().customer() +
+      "') WHERE c_custkey <= 300) LEFT JOIN (SELECT " +
+      (null_keys ? "CASE WHEN o_custkey <= 60 THEN NULL ELSE o_custkey END" : "o_custkey") +
+      " AS o FROM read_parquet('" + tpch().orders() + "')" +
+      (of ? " WHERE o_custkey = " + std::to_string(*of) : "") +
+      ") ON o = k GROUP BY k ORDER BY k"));
+    REQUIRE(expected.size() == keys);
+    REQUIRE(
+      static_cast<std::size_t>(std::count_if(expected.begin(), expected.end(), [](auto const& row) {
+        return row[1].template GetValue<std::int64_t>() == 0;
+      })) == without_match);
+    REQUIRE(static_cast<std::size_t>(std::count_if(
+              expected.begin(), expected.end(), [](auto const& row) { return row[0].IsNull(); })) ==
+            (null_keys ? 1 : 0));
+
+    // On one worker, whose join builds from a scan.
+    auto const one = WorkerSet::create("all", 1).value();
+    std::vector<stage> single;
+    single.push_back(
+      {Plan::create_instance("S1",
+                             one.at(0),
+                             counted(orders({share_of(tpch().orders(), 0, 1)}, null_keys, of),
+                                     customers({share_of(tpch().customer(), 0, 1)}, null_keys))
+                               .output("result")
+                               .value())
+         .value(),
+       0,
+       false});
+    check_rows(run_stages(single, 1, {}, query), expected);
+
+    // On 4 workers, as a shuffle join: both inputs are hashed on the customer key to 4 joins
+    // that sort, gathered to the root, which sorts again.
+    auto const order_scans    = WorkerSet::create("orders", 4).value();
+    auto const customer_scans = WorkerSet::create("customer", 4).value();
+    auto const joins          = WorkerSet::create("join", 4).value();
+    auto const root           = WorkerSet::create("root", 1).value();
+    std::vector<stage> stages;
+    std::optional<Schema> probe;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = orders({share_of(tpch().orders(), worker, 4)}, null_keys, of);
+      probe           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S1",
+                               order_scans.at(worker),
+                               rows.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> build;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = customers({share_of(tpch().customer(), worker, 4)}, null_keys);
+      build           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S2",
+                               customer_scans.at(worker),
+                               rows.exchange_sink(2, Exchange::hash({1}, joins), "S3").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> sorted;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = counted(PlanNode::exchange_source(1, *probe, order_scans, "S1").value(),
+                                PlanNode::exchange_source(2, *build, customer_scans, "S2").value());
+      sorted          = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S3", joins.at(worker), rows.exchange_sink(3, Exchange::gather(root), "S4").value())
+           .value(),
+         worker,
+         true});
+    }
+    auto const result =
+      PlanNode::exchange_source(3, *sorted, joins, "S3").value().sort(order).value();
+    stages.push_back(
+      {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 0, true});
+    check_rows(run_stages(stages,
+                          4,
+                          {{"orders", {0, 1, 2, 3}},
+                           {"customer", {0, 1, 2, 3}},
+                           {"join", {0, 1, 2, 3}},
+                           {"root", {0}}},
+                          query + 1),
+               expected);
+  }
+}
+
+TEST_CASE(
+  "a lowered partial aggregate that states the HAVING drops the groups it has whole, and the "
+  "final aggregate and the filter return DuckDB's rows",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The orders of more than 250 items, as query 18 finds its large orders. lineitem is in 4
+  // files of a quarter of the order keys each, in several row groups: no order is in two files.
+  // `sorted` has the lines in key order, so an order inside the key range of a row group is
+  // whole there, and an order at the end of one goes on in the next, which is another scan
+  // batch, and on 4 workers that each read a share of every file, another worker. In `mixed`
+  // the lines are in the order of their parts: every row group has keys of the whole file.
+  auto con = cpu_connection();
+  struct layout {
+    std::string name;
+    std::string order;
+    bool whole_groups;
+    std::uint64_t query;
+  };
+  auto const expected = rows_of(
+    *con.Query("SELECT l_orderkey, sum(l_quantity) FROM read_parquet('" + tpch().lineitem() +
+               "') GROUP BY l_orderkey HAVING sum(l_quantity) > 250 ORDER BY l_orderkey"));
+  REQUIRE(expected.size() > 100);
+
+  Field columns[]   = {{"l_orderkey", DataType::int64, true},
+                       {"l_quantity", DataType::float64, true}};
+  std::size_t key[] = {0};
+  Measure sum[]     = {{AggregateFunction::sum, 1, "sum_qty"}};
+  SortKey order[]   = {{0}};
+  auto const large  = [](const PlanNode& rows) {
+    return rows.column(1)
+      .value()
+      .compare(Comparison::greater, Expression::literal_float64(250).value())
+      .value();
+  };
+  auto const partial = [&](std::vector<ScanSplit> splits) {
+    auto const states =
+      PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value())
+        .value()
+        .aggregate(AggregatePhase::partial, key, sum)
+        .value();
+    return states.having(large(states)).value();
+  };
+  auto const merged = [&](const PlanNode& states) {
+    auto const sums = states.aggregate(AggregatePhase::final, key, sum).value();
+    return sums.filter(large(sums)).value().sort(order).value();
+  };
+
+  for (auto const& [name, order_by, whole_groups, query] :
+       {layout{"sorted", "l_orderkey", true, 241},
+        layout{"mixed", "l_partkey, l_orderkey", false, 243}}) {
+    INFO("lineitem " << name);
+    std::vector<std::string> files;
+    std::string list;
+    for (int file = 0; file < 4; ++file) {
+      files.push_back(
+        (tpch().directory / ("having_" + name + "_" + std::to_string(file) + ".parquet")).string());
+      list += (file ? ", '" : "'") + files.back() + "'";
+      auto const copied =
+        con.Query("COPY (SELECT l_orderkey, l_quantity FROM read_parquet('" + tpch().lineitem() +
+                  "') WHERE l_orderkey > " + std::to_string(file * 150000) +
+                  " AND l_orderkey <= " + std::to_string((file + 1) * 150000) + " ORDER BY " +
+                  order_by + ") TO '" + files.back() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
+      INFO(copied->GetError());
+      REQUIRE_FALSE(copied->HasError());
+    }
+    // Row groups of a file whose key ranges meet at their ends: an order in two of them.
+    if (whole_groups) {
+      auto const shared_ends = rows_of(*con.Query(
+        "SELECT count(*) FROM (SELECT stats_max_value AS last, lead(stats_min_value) OVER "
+        "(PARTITION BY file_name ORDER BY row_group_id) AS next FROM parquet_metadata([" +
+        list + "]) WHERE path_in_schema = 'l_orderkey') WHERE last = next"));
+      REQUIRE(shared_ends.at(0).at(0).GetValue<std::int64_t>() > 0);
+    }
+
+    // The HAVING of each partial aggregate that the lowering gave one.
+    std::vector<std::shared_ptr<const sirius::op::complete_group_having>> stated;
+    std::function<void(sirius::op::sirius_physical_operator&)> const collect =
+      [&](sirius::op::sirius_physical_operator& node) {
+        if (node.type == T::HASH_GROUP_BY) {
+          auto const& having =
+            node.Cast<sirius::op::sirius_physical_grouped_aggregate>().complete_groups;
+          if (having) { stated.push_back(having); }
+        }
+        for (auto& child : node.children) {
+          collect(*child);
+        }
+      };
+    auto const check_dropped = [&](std::size_t partials) {
+      if (!whole_groups) {
+        CHECK(stated.empty());
+        return;
+      }
+      REQUIRE(stated.size() == partials);
+      std::uint64_t seen = 0;
+      std::uint64_t kept = 0;
+      for (auto const& having : stated) {
+        CHECK(having->key == 0);
+        seen += having->groups_seen.load();
+        kept += having->groups_kept.load();
+      }
+      CHECK(kept >= expected.size());
+      CHECK(kept < seen / 10);
+      stated.clear();
+    };
+
+    // On one worker: the partial aggregate over every file, hashed to the final aggregate.
+    {
+      auto const scans  = WorkerSet::create("scan", 1).value();
+      auto const finals = WorkerSet::create("final", 1).value();
+      std::vector<ScanSplit> splits;
+      for (auto const& file : files) {
+        splits.push_back(share_of(file, 0, 1));
+      }
+      auto const states = partial(splits);
+      std::vector<stage> stages;
+      stages.push_back(
+        {Plan::create_instance(
+           "S1", scans.at(0), states.exchange_sink(1, Exchange::hash({0}, finals), "S2").value())
+           .value(),
+         0,
+         false});
+      stages.push_back({Plan::create_instance(
+                          "S2",
+                          finals.at(0),
+                          merged(PlanNode::exchange_source(1, states.schema(), scans, "S1").value())
+                            .output("result")
+                            .value())
+                          .value(),
+                        0,
+                        true});
+      check_rows(run_stages(stages, 1, {{"scan", {0}}, {"final", {0}}}, query, collect), expected);
+      check_dropped(1);
+    }
+
+    // On 4 workers, each with a share of every file: hashed on the key to 4 final aggregates
+    // that filter and sort, gathered to the root, which sorts again.
+    auto const scans  = WorkerSet::create("scan", 4).value();
+    auto const finals = WorkerSet::create("final", 4).value();
+    auto const root   = WorkerSet::create("root", 1).value();
+    std::vector<stage> stages;
+    std::optional<Schema> states;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      std::vector<ScanSplit> splits;
+      for (auto const& file : files) {
+        splits.push_back(share_of(file, worker, 4));
+      }
+      auto const rows = partial(splits);
+      states          = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S1", scans.at(worker), rows.exchange_sink(1, Exchange::hash({0}, finals), "S2").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> sums;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = merged(PlanNode::exchange_source(1, *states, scans, "S1").value());
+      sums            = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S2", finals.at(worker), rows.exchange_sink(2, Exchange::gather(root), "S3").value())
+           .value(),
+         worker,
+         true});
+    }
+    stages.push_back({Plan::create_instance("S3",
+                                            root.at(0),
+                                            PlanNode::exchange_source(2, *sums, finals, "S2")
+                                              .value()
+                                              .sort(order)
+                                              .value()
+                                              .output("result")
+                                              .value())
+                        .value(),
+                      0,
+                      true});
+    check_rows(run_stages(stages,
+                          4,
+                          {{"scan", {0, 1, 2, 3}}, {"final", {0, 1, 2, 3}}, {"root", {0}}},
+                          query + 1,
+                          collect),
+               expected);
+    check_dropped(4);
+  }
+}
+
+TEST_CASE(
   "a lowered null-aware left anti join returns DuckDB's NOT IN rows, and none of a NULL key",
   "[plan][tpch_plan]")
 {
@@ -7992,4 +8861,238 @@ TEST_CASE("two stages of one worker each build a runtime filter of the same id",
                             tpch().lineitem() + "'), read_parquet('" + tpch().part() +
                             "') WHERE l_partkey = p_partkey AND p_size = 1)");
   check_rows(rows, rows_of(*expected));
+}
+
+TEST_CASE("a scan applies the runtime filter that a join of the stage it sends to builds",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // S1 scans lineitem under a filter of the query and sends the rows. They probe the join of
+  // S2, which builds the filter from the small parts it scans itself.
+  auto const lines         = WorkerSet::create("lines", 1).value();
+  auto const root          = WorkerSet::create("root", 1).value();
+  std::size_t key[]        = {0};
+  RuntimeFilter of_query[] = {{kPartFilter, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  Measure measures[]       = {{AggregateFunction::count_star, 0, "lines"},
+                              {AggregateFunction::sum, 1, "price"}};
+  auto const scan =
+    filtered_lineitem({share_of(tpch().lineitem(), 0, 1)}, SIRIUS_RUNTIME_FILTER_QUERY);
+  auto const s1 = Plan::create_instance(
+                    "S1", lines.at(0), scan.exchange_sink(1, Exchange::gather(root), "S2").value())
+                    .value();
+  auto const s2 =
+    Plan::create_instance(
+      "S2",
+      root.at(0),
+      PlanNode::exchange_source(1, scan.schema(), lines, "S1")
+        .value()
+        .hash_join(
+          small_parts({share_of(tpch().part(), 0, 1)}), key, key, JoinType::inner, of_query)
+        .value()
+        .aggregate(AggregatePhase::single, {}, measures)
+        .value()
+        .output("result")
+        .value())
+      .value();
+  auto const text = s2.describe().value();
+  INFO(text);
+  CHECK(
+    text.contains("HashJoin inner [l_partkey] = build [p_partkey] builds=[rf1@query:p_partkey]"));
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"lines", {0}}, {"root", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 234;
+
+  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
+  auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  std::vector<std::vector<duckdb::Value>> rows;
+  con.BeginTransaction();
+  {
+    streaming_fragment fragment(*con.context,
+                                sirius::plan::lower_worker_plans(stages, bindings).spec);
+    fragment.build();
+    run_receiver(fragment, *ranks.all[0].service, bindings.query);
+    rows = rows_of(*fragment.take_result());
+  }
+  con.Rollback();
+  auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  CHECK(after.publications_finished - before.publications_finished == 1);
+  CHECK(after.filters_pushed - before.filters_pushed >= 1);
+  check_rows(rows, filtered_expected());
+}
+
+TEST_CASE("a join merges the runtime filter it builds from a hashed build input",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // S1 scans lineitem under a filter of the query and S2 the small parts, each hashed on the
+  // part key to S3. Its join builds the filter from what the exchange brings and merges it
+  // across the workers of its stage, which here is the one.
+  auto const scans         = WorkerSet::create("scans", 1).value();
+  auto const joins         = WorkerSet::create("joins", 1).value();
+  std::size_t key[]        = {0};
+  RuntimeFilter of_query[] = {{kPartFilter, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  Measure measures[]       = {{AggregateFunction::count_star, 0, "lines"},
+                              {AggregateFunction::sum, 1, "price"}};
+  auto const lines =
+    filtered_lineitem({share_of(tpch().lineitem(), 0, 1)}, SIRIUS_RUNTIME_FILTER_QUERY);
+  auto const parts = small_parts({share_of(tpch().part(), 0, 1)});
+  auto const s1 =
+    Plan::create_instance(
+      "S1", scans.at(0), lines.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+      .value();
+  auto const s2 =
+    Plan::create_instance(
+      "S2", scans.at(0), parts.exchange_sink(2, Exchange::hash({0}, joins), "S3").value())
+      .value();
+  auto const s3 = Plan::create_instance(
+                    "S3",
+                    joins.at(0),
+                    PlanNode::exchange_source(1, lines.schema(), scans, "S1")
+                      .value()
+                      .hash_join(PlanNode::exchange_source(2, parts.schema(), scans, "S2").value(),
+                                 key,
+                                 key,
+                                 JoinType::inner,
+                                 of_query,
+                                 FilterMerge{40, 1000})
+                      .value()
+                      .aggregate(AggregatePhase::single, {}, measures)
+                      .value()
+                      .output("result")
+                      .value())
+                    .value();
+  auto const text = s3.describe().value();
+  INFO(text);
+  CHECK(text.contains("builds=[rf1@query:p_partkey] merge=x40 rows=1000\n"));
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"scans", {0}}, {"joins", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 235;
+
+  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan(), s3.c_plan()};
+  auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  std::vector<std::vector<duckdb::Value>> rows;
+  con.BeginTransaction();
+  {
+    streaming_fragment fragment(*con.context,
+                                sirius::plan::lower_worker_plans(stages, bindings).spec);
+    fragment.build();
+    run_receiver(fragment, *ranks.all[0].service, bindings.query);
+    rows = rows_of(*fragment.take_result());
+  }
+  con.Rollback();
+  auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  CHECK(after.publications_finished - before.publications_finished == 1);
+  CHECK(after.filters_pushed - before.filters_pushed >= 1);
+  check_rows(rows, filtered_expected());
+}
+
+TEST_CASE("two exchange sources that share an exchange each read its rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Query 17 on one worker. S1 joins lineitem with the brand's parts and hashes the lines on the
+  // part key. S2 reads them for the partial averages by part, and S3 reads them again and joins
+  // them with the final averages. The lines are stated one time and shared, or two times.
+  auto const scans    = WorkerSet::create("scans", 1).value();
+  auto const joins    = WorkerSet::create("joins", 1).value();
+  std::size_t key[]   = {0};
+  Measure average[]   = {{AggregateFunction::avg, 1, "avg_quantity"}};
+  auto const lines    = q17_lineitem({share_of(tpch().lineitem(), 0, 1)},
+                                  q17_part({share_of(tpch().part(), 0, 1)}, false));
+  auto const line_set = [&](std::uint32_t exchange) {
+    return Plan::create_instance(
+             "S1",
+             scans.at(0),
+             lines.exchange_sink(exchange, Exchange::hash({0}, joins), "S3").value())
+      .value();
+  };
+  auto const read = [&](std::uint32_t exchange, bool shared) {
+    return PlanNode::exchange_source(exchange, lines.schema(), scans, "S1", shared).value();
+  };
+  auto const averages = [&](const PlanNode& rows) {
+    return Plan::create_instance("S2",
+                                 joins.at(0),
+                                 rows.aggregate(AggregatePhase::partial, key, average)
+                                   .value()
+                                   .exchange_sink(14, Exchange::hash({0}, joins), "S3")
+                                   .value())
+      .value();
+  };
+  auto const result = [&](const PlanNode& rows, const Schema& states) {
+    return Plan::create_instance(
+             "S3",
+             joins.at(0),
+             q17_final(
+               q17_partial(rows, PlanNode::exchange_source(14, states, joins, "S2").value()))
+               .output("result")
+               .value())
+      .value();
+  };
+  auto const s1     = line_set(6);
+  auto const again  = line_set(7);
+  auto const s2     = averages(read(6, true));
+  auto const states = s2.root().input().value().schema();
+  auto const s3     = result(read(6, true), states);
+  auto const text   = s3.describe().value();
+  INFO(text);
+  CHECK(text.contains("ExchangeSource x6 <- S1 senders=[scans#0] shared\n"));
+  auto const twice_s2 = averages(read(7, false));
+  auto const twice_s3 = result(read(6, false), states);
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"scans", {0}}, {"joins", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 236;
+  /// Runs @p stages as the one fragment of the worker, whose operators have @p scans of
+  /// lineitem and of part together.
+  auto const run = [&](std::vector<const sirius_plan*> stages, std::size_t scans) {
+    ++bindings.query;
+    auto spec      = sirius::plan::lower_worker_plans(stages, bindings).spec;
+    spec.operators = [operators = std::move(spec.operators),
+                      scans](duckdb::ClientContext& context) {
+      auto body         = operators(context);
+      std::size_t found = 0;
+      std::vector<const sirius::op::sirius_physical_operator*> left{body.get()};
+      while (!left.empty()) {
+        auto const* node = left.back();
+        left.pop_back();
+        if (node->type == T::GPU_SCAN) { ++found; }
+        for (auto const& child : node->children) {
+          left.push_back(child.get());
+        }
+      }
+      CHECK(found == scans);
+      return body;
+    };
+    std::vector<std::vector<duckdb::Value>> rows;
+    con.BeginTransaction();
+    {
+      streaming_fragment fragment(*con.context, std::move(spec));
+      fragment.build();
+      run_receiver(fragment, *ranks.all[0].service, bindings.query);
+      rows = rows_of(*fragment.take_result());
+    }
+    con.Rollback();
+    return rows;
+  };
+  auto const expected = q17_expected();
+  REQUIRE(expected.size() == 1);
+  REQUIRE_FALSE(expected[0][0].IsNull());
+  check_rows(run({s1.c_plan(), s2.c_plan(), s3.c_plan()}, 2), expected);
+  check_rows(run({s1.c_plan(), again.c_plan(), twice_s2.c_plan(), twice_s3.c_plan()}, 4), expected);
 }

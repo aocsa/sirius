@@ -110,11 +110,18 @@ struct split {
 struct runtime_filter {
   uint32_t id;
   size_t column;  // of a scan's schema, or a position in a join's key lists
+  uint32_t flags;
+};
+struct scan_term {
+  size_t column;  // of the scan's schema
+  sirius_comparison operation;
+  std::vector<owner<sirius_expression>> literals;  // more than one: an IN list, with `equal`
 };
 struct parquet_split_scan {
   std::string table;
   std::vector<split> splits;
   std::vector<runtime_filter> filters;
+  std::vector<scan_term> predicate;  // joined by AND
 };
 struct filter {
   owner<sirius_plan_node> input;
@@ -138,6 +145,10 @@ struct top_n {
   std::vector<sort_key> keys;
   uint64_t limit;
 };
+struct filter_merge {
+  uint32_t exchange_id;
+  uint64_t build_rows;
+};
 struct hash_join {
   owner<sirius_plan_node> probe;
   owner<sirius_plan_node> build;
@@ -145,6 +156,9 @@ struct hash_join {
   std::vector<size_t> build_keys;
   sirius_join_type type;
   std::vector<runtime_filter> filters;
+  std::optional<filter_merge> merge = std::nullopt;
+  /// sirius_plan_hash_join_count(): the output is the build key and its count of matches.
+  bool count = false;
 };
 struct nested_loop_join {
   owner<sirius_plan_node> probe;
@@ -159,6 +173,7 @@ struct aggregate {
   sirius_aggregate_phase phase;
   std::vector<size_t> keys;
   std::vector<measure> measures;
+  owner<sirius_expression> having = nullptr;  // over the output; sirius_plan_aggregate_having()
 };
 struct exchange_sink {
   owner<sirius_plan_node> input;
@@ -171,7 +186,8 @@ struct exchange_sink {
 struct exchange_source {
   uint32_t exchange_id;
   owner<sirius_worker_set> senders;
-  std::string stage;  // the stage that sends
+  std::string stage;    // the stage that sends
+  bool shared = false;  // more than one source of the worker's stages reads the exchange
 };
 struct output {
   owner<sirius_plan_node> input;

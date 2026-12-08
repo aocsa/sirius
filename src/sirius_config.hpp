@@ -414,6 +414,10 @@ struct operator_params {
   /// Enable DENSE_COUNT_JOIN planning for eligible aggregates.
   bool enable_dense_count_join = config::DEFAULT_ENABLE_DENSE_COUNT_JOIN;
 
+  /// Size RIGHT hash joins from their build side so a build that fits runs BUILD_PROBE, streaming
+  /// the probe instead of folding each probe partition whole.
+  bool stream_right_joins = true;
+
   /// Compute a decorrelated subquery's MIN/MAX/AVG per key from the outer rows its delim CTE
   /// materializes rather than by rescanning the subquery's tables, when those rows are provably the
   /// same. See `reuse_delim_rows_for_subquery_aggregates`.
@@ -442,6 +446,9 @@ struct operator_params {
   /// Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also
   /// reads, and keep the outer rows that have a group. See `answer_exists_from_aggregate`.
   bool enable_exists_from_aggregate = config::DEFAULT_ENABLE_EXISTS_FROM_AGGREGATE;
+  /// Distributed execution: apply a HAVING above a grouped aggregate's merge to the partial
+  /// groups that the Parquet footers prove already whole (see op::complete_group_having).
+  bool enable_complete_group_having = true;
 
   /// Engine-owned histogram budget; 0 = derive from GPU tier capacity. A key range that
   /// does not fit declines the fusion, leaving the ordinary join + aggregate.

@@ -27,6 +27,7 @@
 #include "planner/sirius_plan_partial_aggregate_pushdown.hpp"
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
+#include "transparent/narrow_outer_join_counts.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 
 #include <duckdb/common/enums/statement_type.hpp>
@@ -579,6 +580,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     ctx->record_exists_minmax_rewrites(exists_rewrites);
     ctx->record_equal_join_shares(shared_joins);
     ctx->record_partial_aggregate_pushdowns(pushed_aggregates);
+    narrow_outer_join_counts(*copy, input.optimizer.binder);
     conn_state->set_captured_plan(std::move(copy));
   } catch (duckdb::NotImplementedException& e) {
     // Plan not serializable — skip GPU. Logged because a silent skip here is

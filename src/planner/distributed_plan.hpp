@@ -20,8 +20,11 @@
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+#include <cudf/io/parquet_schema.hpp>
+
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -46,6 +49,7 @@ class ClientContext;
 
 namespace sirius::op {
 class sirius_physical_exchange_sink;
+class sirius_physical_grouped_aggregate;
 class sirius_physical_hash_join;
 class sirius_physical_sort_sample;
 class sirius_physical_table_scan;
@@ -53,6 +57,10 @@ class sirius_physical_table_scan;
 
 namespace sirius::op::scan {
 class parquet_ingestible_table_info;
+}
+
+namespace sirius::ast {
+struct node;
 }
 
 namespace sirius {
@@ -63,6 +71,9 @@ namespace sirius::planner {
 
 struct connector;
 
+using parquet_footer_reader =
+  std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::string const& path)>;
+
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
  * @p service, each over its own share of the scanned files.
@@ -70,6 +81,10 @@ struct connector;
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
+ *
+ * A HAVING over a grouped aggregate whose group key a Parquet scan reads also drops, before the
+ * exchange, the partial groups already whole and failing it, when @p footers shows that no key
+ * strictly inside a row group's key range is in another row group (see complete_group_having).
  *
  * Every worker must plan the same query: before returning, this blocks until every worker of
  * @p service has planned it, comparing the plans' shapes in an all-gather.
@@ -83,6 +98,7 @@ struct connector;
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param footers Reads a Parquet file's footer; may be empty.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker planned a different shape, on every
@@ -93,7 +109,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      cucascade::memory::memory_space& gpu,
                      std::uint64_t query,
                      exec::query_lifecycle_registry& lifecycle,
-                     std::uint64_t sort_sample_bytes = 0);
+                     std::uint64_t sort_sample_bytes = 0,
+                     parquet_footer_reader footers   = {});
 
 /// Bytes `[start, start + length)` of file `file` (an index into the table's files).
 struct file_byte_range {
@@ -169,6 +186,20 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
 void install_filter_merge(op::sirius_physical_hash_join& join,
                           std::shared_ptr<op::cross_worker_filter_merge> merge,
                           std::size_t bloom_keys);
+
+/// Gives @p partial a complete_group_having of @p predicate, a HAVING over its output, for its
+/// output column @p key, a group key that it reads unchanged as column @p column of the Parquet
+/// files @p files. It is for a caller that knows what distribute_plan() all-gathers: that no
+/// group of @p partial is in two files of the scan, on any worker. The rest of the condition is
+/// checked here as it is there: an integer key, aggregates whose partial is their merged value,
+/// and in each of @p files row groups whose key ranges meet at most at their ends.
+/// @return Whether @p partial got it.
+bool install_complete_group_having(op::sirius_physical_grouped_aggregate& partial,
+                                   sirius::ast::node const& predicate,
+                                   std::size_t key,
+                                   std::vector<std::string> const& files,
+                                   std::string const& column,
+                                   parquet_footer_reader const& footers);
 
 /// Has @p sample take its boundaries from every worker's sample, all-gathered on @p stream, and
 /// give the range exchange's boundaries to @p sink, the EXCHANGE_SINK after it, in whose order

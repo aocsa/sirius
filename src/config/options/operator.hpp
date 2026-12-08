@@ -235,6 +235,11 @@ struct operator_options : block_base<operator_options> {
                                                   .fallback(defaults().enable_dense_count_join)
                                                   .describe("fused count-over-outer-join operator")
                                                   .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits")
+      .build();
   config_option<bool> enable_delim_aggregate_reuse =
     option<bool>("enable_delim_aggregate_reuse")
       .fallback(defaults().enable_delim_aggregate_reuse)
@@ -290,6 +295,11 @@ struct operator_options : block_base<operator_options> {
     option<bool>("enable_exists_from_aggregate")
       .fallback(defaults().enable_exists_from_aggregate)
       .describe("drop a correlated EXISTS covered by an aggregate subquery")
+      .build();
+  config_option<bool> enable_complete_group_having =
+    option<bool>("enable_complete_group_having")
+      .fallback(defaults().enable_complete_group_having)
+      .describe("distributed: drop partial groups proven whole that fail the HAVING")
       .build();
   /// Uncached footers the footer-statistics pass reads for one scan: -1 no limit, 0 cached only.
   config_option<std::int64_t> parquet_footer_statistics_max_remote_reads =
@@ -377,6 +387,7 @@ struct operator_options : block_base<operator_options> {
       enable_compressed_materialization,
       enable_dictionary_carrier,
       enable_dense_count_join,
+      stream_right_joins,
       enable_delim_aggregate_reuse,
       enable_equal_join_sharing,
       pin_table_prove_unique_keys,
@@ -388,6 +399,7 @@ struct operator_options : block_base<operator_options> {
       enable_partial_aggregate_below_join,
       enable_subquery_key_carry,
       enable_exists_from_aggregate,
+      enable_complete_group_having,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,

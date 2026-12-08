@@ -704,6 +704,7 @@ try {
   ops.enable_compressed_materialization        = op.enable_compressed_materialization.get();
   ops.enable_dictionary_carrier                = op.enable_dictionary_carrier.get();
   ops.enable_dense_count_join                  = op.enable_dense_count_join.get();
+  ops.stream_right_joins                       = op.stream_right_joins.get();
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
   ops.enable_equal_join_sharing                = op.enable_equal_join_sharing.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
@@ -717,6 +718,7 @@ try {
   ops.enable_partial_aggregate_below_join   = op.enable_partial_aggregate_below_join.get();
   ops.enable_subquery_key_carry             = op.enable_subquery_key_carry.get();
   ops.enable_exists_from_aggregate          = op.enable_exists_from_aggregate.get();
+  ops.enable_complete_group_having          = op.enable_complete_group_having.get();
   ops.parquet_footer_statistics_max_remote_reads =
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =

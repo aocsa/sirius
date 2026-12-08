@@ -121,14 +121,23 @@ typedef struct sirius_scan_split {
   uint64_t offset;
   uint64_t length;
 } sirius_scan_split;
-/** One end of a runtime filter inside one instance plan. id is chosen by the host and names the
- * filter. On a scan, column is a zero-based column of the scan's schema. On a hash join, column
- * is a zero-based position in its key lists: the filter holds the build input's values of that
- * key. Factories copy the descriptors.
+/** Bits of sirius_runtime_filter.flags. */
+enum {
+  /** The id names one filter of the query. The hash join that builds it and a scan that applies
+   * it can be in different stages of one worker: the scan's stage sends, through one or more
+   * exchanges, into the join's probe input. Both ends set the bit. */
+  SIRIUS_RUNTIME_FILTER_QUERY = 1
+};
+/** One end of a runtime filter. id is chosen by the host and names the filter: a filter of one
+ * instance plan, or with SIRIUS_RUNTIME_FILTER_QUERY in flags a filter of the query. On a scan,
+ * column is a zero-based column of the scan's schema. On a hash join, column is a zero-based
+ * position in its key lists: the filter holds the build input's values of that key. flags is
+ * zero or bits of the list above. Factories copy the descriptors.
  */
 typedef struct sirius_runtime_filter {
   uint32_t id;
   size_t column;
+  uint32_t flags;
 } sirius_runtime_filter;
 /** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
  * nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
@@ -138,10 +147,11 @@ typedef struct sirius_runtime_filter {
  *
  * filters are the runtime filters the scan applies, each at a column in range and with an id
  * the scan names once. For each of them the scan keeps only the rows whose column can match a
- * build key of the hash join that builds filter id in the same instance plan. A filter can let
- * extra rows through, as the join still decides, and never drops a row that matches. The scan
- * produces no row before every one of those joins has its build input complete. filters may be
- * NULL when filter_count is zero.
+ * build key of the hash join that builds filter id: one in the same instance plan, or for a
+ * filter of the query one that this scan's stage sends into. A filter can let extra rows
+ * through, as the join still decides, and never drops a row that matches. The scan produces no
+ * row before every one of those joins has its build input complete. filters may be NULL when
+ * filter_count is zero.
  * @code{.c}
  * sirius_scan_split split = {"data.parquet", 12, 0, 4096};
  * sirius_runtime_filter filter = {7, 0};
@@ -160,6 +170,24 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
                                                             sirius_plan_node** out_node,
                                                             sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** Describe a split scan that applies predicate itself: it reads no row group that the file's
+ * statistics rule out and returns only the rows for which predicate is true. scan is a node of
+ * sirius_plan_scan_parquet_splits() without a predicate; the result is a scan of the same
+ * splits, schema and runtime filters, and the expressions above it are scoped to the result.
+ * predicate is Boolean, scoped to scan, and is one term or terms joined by AND. A term compares
+ * one column with one literal of the column's type, on either side, by any sirius_comparison;
+ * or it is equalities of one column with literals, joined by OR (an IN list). Literals are not
+ * NULL. Column types: Int64, Int32, Float64, Date, String. Anything else is refused: state it
+ * as a sirius_plan_filter() over the scan. scan, predicate, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *pruned = NULL;
+ * sirius_status status = sirius_plan_scan_predicate(scan, predicate, &pruned, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_scan_predicate(const sirius_plan_node* scan,
+                                                       const sirius_expression* predicate,
+                                                       sirius_plan_node** out_node,
+                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Create a reference scoped to input at a zero-based column position. Its type and
  * nullability come from the schema. input and out_expression must not be NULL.
  * @code{.c}
@@ -490,6 +518,35 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** State the HAVING of the query on a partial aggregate. The result is partial with one more
+ * property: it may leave out a group for which predicate is not TRUE, where it has every row of
+ * the group in one batch of its input. Its input, keys, measures and schema are those of
+ * partial, a SIRIUS_AGGREGATE_PARTIAL aggregate with at least one key and no HAVING. predicate
+ * is Boolean and reads the columns of partial, as sirius_expression_column(partial, ...) names
+ * them, or none.
+ *
+ * With it the host states that no group of the aggregate has rows in two files of the split scan
+ * it reads, over the splits of every worker of its stage. The engine knows a group whole where
+ * an Int64 or Int32 key, which the aggregate reads from that scan through filters and columns
+ * that a project node passes on, lies inside the key range of one row group and the row groups
+ * of each file hold key ranges that meet at most at their ends; it reads that from the footers.
+ * Any other group stays, and so does every group where a measure's state is not its value: an
+ * average, or a sum of an Int64 column. The plan still merges the states in a final aggregate
+ * and filters them by the predicate.
+ * @code{.c}
+ * sirius_expression *sum = NULL, *limit = NULL, *large = NULL;
+ * sirius_expression_column(partial, 1, &sum, NULL);
+ * sirius_expression_literal_float64(300, &limit, NULL);
+ * sirius_expression_compare(sum, SIRIUS_COMPARISON_GREATER, limit, &large, NULL);
+ * sirius_plan_node *kept = NULL;
+ * sirius_status status = sirius_plan_aggregate_having(partial, large, &kept, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_aggregate_having(const sirius_plan_node* partial,
+                                                         const sirius_expression* predicate,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Create a worker set. name is nonempty UTF-8 without NUL and is copied; size is at least 1.
  * out_set must not be NULL.
  * @code{.c}
@@ -558,6 +615,29 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** sirius_plan_exchange_source() for an exchange that more than one exchange source reads. Each
+ * of them reads every row that the exchange brings its worker, one time, and the rows cross the
+ * exchange one time. The sources are in one stage, or in stages that the same workers run: the
+ * workers the exchange's sink sends to. Every source of the exchange is made by this call, with
+ * the same columns and senders. No runtime filter of the query crosses the exchange: a scan
+ * whose stage sends into it applies only the filters that joins below it build. The node's kind
+ * is SIRIUS_NODE_EXCHANGE_SOURCE.
+ * @code{.c}
+ * sirius_plan_node *rows = NULL, *again = NULL;
+ * sirius_status status =
+ *   sirius_plan_exchange_source_shared(2, state, leaves, "S1", 2, &rows, NULL);
+ * if (status == SIRIUS_SUCCESS)
+ *   status = sirius_plan_exchange_source_shared(2, state, leaves, "S1", 2, &again, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_source_shared(uint32_t exchange_id,
+                                                               const sirius_schema* schema,
+                                                               const sirius_worker_set* senders,
+                                                               const char* stage,
+                                                               size_t stage_size,
+                                                               sirius_plan_node** out_node,
+                                                               sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of the rows a hash join returns. */
 typedef uint32_t sirius_join_type;
 enum {
@@ -566,11 +646,13 @@ enum {
   SIRIUS_JOIN_LEFT_OUTER           = 3,
   SIRIUS_JOIN_RIGHT_SEMI           = 4,
   SIRIUS_JOIN_RIGHT_ANTI           = 5,
-  SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI = 6
+  SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI = 6,
+  SIRIUS_JOIN_RIGHT_OUTER          = 7
 };
 /** Join two inputs on equal keys with a hash table of the second input, the build side; the
- * first input, the probe side, is matched against it. probe_keys[i] and build_keys[i] are
- * zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
+ * first input, the probe side, is matched against it. A probe key and the build key at the same
+ * index are zero-based columns of one type, and key_count is at least 1. The two sides are not
+ * swapped.
  *
  * SIRIUS_JOIN_INNER returns the pairs of rows whose keys are equal and not NULL: the output is
  * the probe's columns, then the build's, and their names are unique together.
@@ -585,14 +667,19 @@ enum {
  * no match in the build input, but no row at all if a build key is NULL, and no probe row whose
  * key is NULL unless the build input is empty. Its output is the probe's columns only and
  * key_count is 1. A NULL build key counts where the join sees it, so each worker of a stage
- * reads the whole build input, as a broadcast gives it. Any other type is refused.
+ * reads the whole build input, as a broadcast gives it. SIRIUS_JOIN_RIGHT_OUTER returns each
+ * build row with each of its matches, and one time with NULL probe columns if it has none: the
+ * output is the inner join's, with the probe's columns nullable, and the first input still
+ * probes. Any other type is refused.
  *
  * filters are the runtime filters the join builds, for the scans of its probe input that name
  * the same ids (sirius_plan_scan_parquet_splits()). column is less than key_count, and the join
  * names an id once. An inner and a left semi join build filters; a left outer join keeps the
- * probe rows without a match, so it builds none, and a right semi, a right anti and a
- * null-aware left anti join build none either: for the four filter_count is zero. filters may
- * be NULL when filter_count is zero.
+ * probe rows without a match, so it builds none, and a right semi, a right anti, a
+ * null-aware left anti and a right outer join build none either: for the five filter_count is
+ * zero. filters may be NULL when filter_count is zero. Each worker builds a filter from the
+ * build input it reads: where an exchange hashed that input across the workers, state the
+ * join with sirius_plan_hash_join_merged().
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;
@@ -610,6 +697,72 @@ SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                                   size_t filter_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** How a hash join merges the runtime filters it builds across the workers of its stage: each
+ * worker builds a filter of one size from its share of the build input, and every worker's
+ * scans apply the union. It is for a build input that an exchange hashed across the workers,
+ * where a worker's own filter lacks the keys of the others. exchange_id is the first of n
+ * exchange numbers the merge takes, n being the number of key positions the join's filters
+ * name; no exchange of the query and no other merge uses them. build_rows is the number of rows
+ * of the build input over all workers, which sizes the filters; every worker states the same
+ * merge.
+ */
+typedef struct sirius_runtime_filter_merge {
+  uint32_t exchange_id;
+  uint64_t build_rows;
+} sirius_runtime_filter_merge;
+/** sirius_plan_hash_join() whose runtime filters are merged across the workers of its stage, as
+ * merge states. With merge NULL it is sirius_plan_hash_join(). Otherwise filter_count and
+ * merge->build_rows are at least 1.
+ * @code{.c}
+ * size_t order_key = 0, line_key = 0;
+ * sirius_runtime_filter filter = {7, 0, SIRIUS_RUNTIME_FILTER_QUERY};
+ * sirius_runtime_filter_merge merge = {40, 1500000000};
+ * sirius_plan_node *joined = NULL;
+ * sirius_status status = sirius_plan_hash_join_merged(
+ *   lines, orders, SIRIUS_JOIN_INNER, &line_key, &order_key, 1, &filter, 1, &merge, &joined, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join_merged(const sirius_plan_node* probe,
+                                                         const sirius_plan_node* build,
+                                                         sirius_join_type type,
+                                                         const size_t* probe_keys,
+                                                         const size_t* build_keys,
+                                                         size_t key_count,
+                                                         const sirius_runtime_filter* filters,
+                                                         size_t filter_count,
+                                                         const sirius_runtime_filter_merge* merge,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** Count the rows of the first input, the probe side, that match each key of the second, the
+ * build side: a hash join with a hash table of the build side that returns no pair.
+ * probe_keys and build_keys each name one zero-based column of one type; key_count is 1. The
+ * output is the build key column, then count_name, an Int64 that is never NULL: for each value
+ * of the build key, NULL among them, the number of pairs of a build row and a probe row whose
+ * keys are equal and not NULL, which is 0 where no probe row matches. Where the build keys are
+ * distinct that is each build row's key with the number of probe rows that match it. A key
+ * that several build rows have may be in more than one row of the output, whose counts add up
+ * to that number. It is the count of the probe key by the build key over a
+ * SIRIUS_JOIN_RIGHT_OUTER join, from the join alone. The two sides are not swapped, and the
+ * join builds no runtime filter. A worker counts the rows it reads: on a stage of several
+ * workers an exchange hashes both inputs on the key. count_name is nonempty UTF-8 without NUL,
+ * is copied, and is not the name of the key column. probe, build and out_node must not be NULL.
+ * @code{.c}
+ * size_t order_customer = 0, customer_key = 0;
+ * sirius_plan_node *counts = NULL;
+ * sirius_status status = sirius_plan_hash_join_count(
+ *   orders, customers, &order_customer, &customer_key, 1, "c_count", 7, &counts, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join_count(const sirius_plan_node* probe,
+                                                        const sirius_plan_node* build,
+                                                        const size_t* probe_keys,
+                                                        const size_t* build_keys,
+                                                        size_t key_count,
+                                                        const char* count_name,
+                                                        size_t count_name_size,
+                                                        sirius_plan_node** out_node,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Pair each row of the first input, the probe side, with each row of the second, the build
  * side: an inner nested-loop join without a condition. The output is the probe's columns, then
  * the build's, and their names are unique together. The two sides are not swapped. A condition

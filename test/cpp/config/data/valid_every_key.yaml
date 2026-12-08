@@ -190,6 +190,7 @@ sirius:
     enable_compressed_materialization: false
     enable_dictionary_carrier: true
     enable_dense_count_join: false
+    stream_right_joins: false
     enable_delim_aggregate_reuse: false
     enable_equal_join_sharing: false
     pin_table_prove_unique_keys: false
@@ -198,6 +199,7 @@ sirius:
     enable_partial_aggregate_below_join: false
     enable_subquery_key_carry: true
     enable_exists_from_aggregate: true
+    enable_complete_group_having: false
     parquet_footer_statistics_max_remote_reads: 64
     parquet_footer_statistics_max_local_reads: -1
     admission_bytes_per_gpu: 4GiB

@@ -1,17 +1,24 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 
 // Runs the stages of one query that a StarRocks frontend planned, one worker per process and GPU
-// over NIXL. stages_from_fragments.py turns the frontend's recorded fragments into stage files;
-// each process builds the plans of its own compute node's stages with the plan API, lowers them
-// to one fragment (lower_worker_plans) and runs it. The process that has the query's output
-// writes the rows to result.tsv in the stage folder.
+// over NIXL. stages_from_fragments.py turns the frontend's recorded fragments into stage files,
+// and stages_from_description.py writes them from a plan stated by hand; each process builds the
+// plans of its own compute node's stages with the plan API, lowers them to one fragment
+// (lower_worker_plans) and runs it. The process that has the query's output writes the rows to
+// result.tsv in the stage folder.
 //
 //   SIRIUS_STAGE_DIR=<folder with query.json> TEST='[recorded_stages_nixl]' <launcher> 4
+//
+// [stage_check] builds and lowers the stages of every worker of such a folder in one process,
+// without an exchange, the data or a run:
+//
+//   SIRIUS_STAGE_DIR=<folder with query.json> sirius_unittest '[stage_check]'
 
 #include "exchange/exchange_service.hpp"
 #include "exchange/fragment_edges.hpp"
 #include "exchange/transport.hpp"
 #include "exec/streaming_fragment.hpp"
+#include "log/sink.hpp"
 #include "plan/lower_instance_plan.hpp"
 #include "sirius_context.hpp"
 #include "yyjson.hpp"
@@ -34,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -201,13 +209,23 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
 }
 
 /// The runtime filters of a scan or a join, whose @p column is "column" or "key"; none where
-/// the node has no "runtime_filters".
+/// the node has no "runtime_filters". A filter's "scope" is "stage", as without one, or "query".
 std::vector<sirius::RuntimeFilter> runtime_filters(yyjson_val* n, const char* column)
 {
   std::vector<sirius::RuntimeFilter> filters;
   if (yyjson_obj_get(n, "runtime_filters") == nullptr) { return filters; }
   for (auto* filter : list(n, "runtime_filters")) {
-    filters.push_back({static_cast<std::uint32_t>(number(filter, "id")), number(filter, column)});
+    std::uint32_t flags = 0;
+    if (yyjson_obj_get(filter, "scope") != nullptr) {
+      auto const scope = text(filter, "scope");
+      if (scope == "query") {
+        flags = SIRIUS_RUNTIME_FILTER_QUERY;
+      } else if (scope != "stage") {
+        fail("unknown runtime filter scope '" + scope + "'");
+      }
+    }
+    filters.push_back(
+      {static_cast<std::uint32_t>(number(filter, "id")), number(filter, column), flags});
   }
   return filters;
 }
@@ -223,31 +241,44 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     for (auto* split : list(n, "splits")) {
       splits.push_back({text(split, "path"), number(split, "offset"), number(split, "length")});
     }
-    return ok(PlanNode::scan_parquet_splits(
+    auto const scan = ok(PlanNode::scan_parquet_splits(
       text(n, "table"), splits, schema_of(n), runtime_filters(n, "column")));
+    auto* predicate = yyjson_obj_get(n, "predicate");
+    return predicate ? ok(scan.scan_predicate(expression(predicate, scan))) : scan;
   }
   if (op == "exchange_source") {
+    auto* shared = yyjson_obj_get(n, "shared");
     return ok(PlanNode::exchange_source(static_cast<std::uint32_t>(number(n, "exchange")),
                                         schema_of(n),
                                         sets.at(text(n, "sender_set")),
-                                        text(n, "sender_stage")));
+                                        text(n, "sender_stage"),
+                                        shared != nullptr && yyjson_get_bool(shared)));
   }
   if (op == "join") {
     auto const probe      = node(member(n, "probe"), sets);
     auto const build      = node(member(n, "build"), sets);
     auto const probe_keys = positions(n, "probe_keys");
     auto const build_keys = positions(n, "build_keys");
+    if (text(n, "type") == "count") {
+      return ok(probe.hash_join_count(build, probe_keys, build_keys, text(n, "count")));
+    }
     static const std::map<std::string, JoinType> types{
       {"inner", JoinType::inner},
       {"left_semi", JoinType::left_semi},
       {"left_outer", JoinType::left_outer},
       {"right_semi", JoinType::right_semi},
       {"right_anti", JoinType::right_anti},
-      {"null_aware_left_anti", JoinType::null_aware_left_anti}};
+      {"null_aware_left_anti", JoinType::null_aware_left_anti},
+      {"right_outer", JoinType::right_outer}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
-    return ok(
-      probe.hash_join(build, probe_keys, build_keys, type->second, runtime_filters(n, "key")));
+    std::optional<FilterMerge> merge;
+    if (auto* merged = yyjson_obj_get(n, "filter_merge")) {
+      merge = FilterMerge{static_cast<std::uint32_t>(number(merged, "exchange")),
+                          number(merged, "build_rows")};
+    }
+    return ok(probe.hash_join(
+      build, probe_keys, build_keys, type->second, runtime_filters(n, "key"), merge));
   }
   if (op == "nested_loop_join") {
     return ok(node(member(n, "probe"), sets).nested_loop_join(node(member(n, "build"), sets)));
@@ -280,7 +311,12 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
                                                               {"single", AggregatePhase::single}};
     auto const phase = phases.at(text(n, "phase"));
     auto const keys  = positions(n, "keys");
-    return ok(input.aggregate(phase, keys, measures));
+    auto const rows  = ok(input.aggregate(phase, keys, measures));
+    // A partial aggregate's "having" reads the aggregate's own columns.
+    if (auto* having = yyjson_obj_get(n, "having")) {
+      return ok(rows.having(expression(having, rows)));
+    }
+    return rows;
   }
   if (op == "sort" || op == "top_n") {
     std::vector<SortKey> keys;
@@ -319,6 +355,31 @@ sirius::Plan stage_plan(const std::filesystem::path& path, const worker_sets& se
     ok(body.exchange_sink(static_cast<std::uint32_t>(number(terminal, "exchange")),
                           routing,
                           text(terminal, "receiver_stage")))));
+}
+
+/// The worker sets of query.json, and in @p bindings the process of each worker of each set.
+worker_sets worker_sets_of(yyjson_val* query_json, sirius::plan::instance_bindings& bindings)
+{
+  worker_sets sets;
+  auto* set_list = member(query_json, "worker_sets");
+  std::size_t index;
+  std::size_t count;
+  yyjson_val* name;
+  yyjson_val* members;
+  yyjson_obj_foreach(set_list, index, count, name, members)
+  {
+    std::string const set_name{yyjson_get_str(name), yyjson_get_len(name)};
+    auto& ranks = bindings.worker_ranks[set_name];
+    std::size_t at;
+    std::size_t size;
+    yyjson_val* cn;
+    yyjson_arr_foreach(members, at, size, cn)
+    {
+      ranks.push_back(static_cast<worker_t>(yyjson_get_uint(cn)));
+    }
+    sets.emplace(set_name, ok(sirius::WorkerSet::create(set_name, ranks.size())));
+  }
+  return sets;
 }
 
 duckdb::Connection engine_connection()
@@ -385,28 +446,8 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
   document query_file(dir / "query.json");
   auto* query_json = query_file.root();
   auto const query = number(query_json, "query");
-  worker_sets sets;
   sirius::plan::instance_bindings bindings;
-  {
-    auto* set_list = member(query_json, "worker_sets");
-    std::size_t index;
-    std::size_t count;
-    yyjson_val* name;
-    yyjson_val* members;
-    yyjson_obj_foreach(set_list, index, count, name, members)
-    {
-      std::string const set_name{yyjson_get_str(name), yyjson_get_len(name)};
-      auto& ranks = bindings.worker_ranks[set_name];
-      std::size_t at;
-      std::size_t size;
-      yyjson_val* cn;
-      yyjson_arr_foreach(members, at, size, cn)
-      {
-        ranks.push_back(static_cast<worker_t>(yyjson_get_uint(cn)));
-      }
-      sets.emplace(set_name, ok(sirius::WorkerSet::create(set_name, ranks.size())));
-    }
-  }
+  auto const sets = worker_sets_of(query_json, bindings);
   // In the order of the stage list, which has senders before receivers: lower_worker_plans()
   // needs that order where the stages are chains that do not feed one another on this worker.
   std::vector<sirius::Plan> plans;
@@ -489,4 +530,46 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
   // thread, so the ends closed above have left before this worker does; otherwise a peer can
   // wait for an end that was still queued.
   sirius_ctx->shutdown_exchange();
+  // Logs what this worker sent and received for the query, where its fragment has not. The
+  // process leaves before the log's next timed flush.
+  service->forget(query);
+  (void)sirius::log::get_sink()->flush();
+}
+
+TEST_CASE("the stage files of a folder build and lower without a run", "[.][stage_check]")
+{
+  auto const* dir_text = std::getenv("SIRIUS_STAGE_DIR");
+  REQUIRE(dir_text != nullptr);
+  std::filesystem::path const dir{dir_text};
+  document query_file(dir / "query.json");
+  auto* query_json = query_file.root();
+  sirius::plan::instance_bindings bindings;
+  auto const sets = worker_sets_of(query_json, bindings);
+  bindings.query  = number(query_json, "query");
+
+  // As the runner builds them: each worker's stages in the order of the stage list.
+  std::map<worker_t, std::vector<sirius::Plan>> plans;
+  for (auto* stage : list(query_json, "stages")) {
+    auto const file = text(stage, "file");
+    try {
+      plans[static_cast<worker_t>(number(stage, "cn"))].push_back(stage_plan(dir / file, sets));
+    } catch (const std::exception& error) {
+      FAIL(file << ": " << error.what());
+    }
+  }
+  REQUIRE_FALSE(plans.empty());
+  // The bindings have no exchange service, and the spec's operator source is not called: it
+  // needs the engine, and a fragment to declare the exchange sources. So what the lowering
+  // refuses only when it builds operators (lower_instance_plan.hpp) is not seen here.
+  for (auto const& [worker, stages] : plans) {
+    std::vector<const sirius_plan*> mine;
+    for (auto const& plan : stages) {
+      mine.push_back(plan.c_plan());
+    }
+    try {
+      (void)sirius::plan::lower_worker_plans(mine, bindings);
+    } catch (const std::exception& error) {
+      FAIL("the stages of worker " << worker << ": " << error.what());
+    }
+  }
 }

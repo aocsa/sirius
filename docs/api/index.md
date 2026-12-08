@@ -89,13 +89,27 @@ ExchangeSink x4 gather -> S3 [frag0#0]
    └─ ExchangeSource x2 <- S1 senders=[frag2#0..3]
 ```
 
+More than one source can read one exchange, in one stage or in stages that the same workers
+run: each is made with `PlanNode::exchange_source(..., true)`, describes with ` shared` at its
+end, and reads every row the exchange brings its worker. The rows cross the exchange one time.
+
 A stage that has every row of each group, as one whose input is hashed on the keys has, can
 state the aggregation in one phase from the raw rows: `AggregatePhase::single`. An aggregate
-with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
+with keys and no measure gives the distinct keys, in any phase. `PlanNode::having()` states the
+query's HAVING on a partial aggregate over a split scan, where the host knows that no group is in
+two files: the aggregate then drops the groups that it has whole in one row group and that fail
+the predicate, and the final aggregate and a filter still follow. A measure is a count of rows, a
 sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
 greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts the values of
 such a column that are not NULL: over a `choose()` whose other choice is
 `Expression::literal_null()`, the rows that meet a condition.
+
+`PlanNode::scan_predicate()` gives a split scan a predicate that the scan applies itself: it
+reads no row group that the file's statistics rule out and returns only the rows for which the
+predicate is true, so no filter node is over it. The predicate is terms joined by `and_()`. A
+term compares one column with a literal of its type, or is an IN list: equalities of one column
+with literals, joined by `or_()`. The columns are Int64, Int32, Float64, Date or String. Any
+other condition is refused there and stays a `filter()` above the scan.
 
 `PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
 table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that
@@ -111,7 +125,11 @@ the probe's columns only, but no row at all if a build key is NULL, and no probe
 is NULL unless the build side has no row. It has one key, and each worker of its stage reads
 the whole build side, as a broadcast gives it. With `JoinType::right_anti` it is a right anti
 join: each build row that has no match in the probe side, with the build's columns only; the
-node still probes. `Expression::substring()` gives the characters of a String expression from a
+node still probes. With `JoinType::right_outer` it is a right outer join: each build row with
+each of its matches, or one time with NULL probe columns if it has none; the probe's columns are
+nullable in its output, and the node still probes. `PlanNode::hash_join_count()` is a hash join
+that counts: each key of the build side with the number of rows of the node that match it, 0
+where there is none, and no pair of rows. `Expression::substring()` gives the characters of a String expression from a
 start, where the first character is 1, for a length: the first two of a phone number are its
 country code.
 
@@ -124,9 +142,15 @@ gives it, and the join builds no runtime filter.
 
 An inner or a left semi join can build runtime filters for the scans of its probe side in the
 same instance plan; a left outer join, which keeps the probe rows without a match, builds none,
-and neither does a right semi, a right anti or a null-aware left anti join. A
+and neither does a right semi, a right anti, a null-aware left anti, a right outer or a count
+join. A
 `RuntimeFilter` is an id the host chooses and a column: on `hash_join()` a position in the key
-lists, on `PlanNode::scan_parquet_splits()` a column of the scan. The scan keeps only the rows
+lists, on `PlanNode::scan_parquet_splits()` a column of the scan. With
+`SIRIUS_RUNTIME_FILTER_QUERY` in the `flags` of both ends the id names a filter of the query, and
+the scan can be in another stage of the same worker, one that sends, through one or more
+exchanges, into the join's probe side. Where an exchange hashed the join's build side across the
+workers of its stage, each worker holds its share of the keys only: `hash_join()` then takes a
+`FilterMerge`, and every worker's scans apply the union of the filters the workers build. The scan keeps only the rows
 whose column can match a build key of the join that builds the filter of that id, and produces
 no row before that join has its build input complete. A filter can let extra rows through; the
 join still decides.
