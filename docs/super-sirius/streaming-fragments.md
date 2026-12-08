@@ -374,6 +374,20 @@ keep it apart from the workers of a worker set.
   does. Without such a source the stages are refused when the fragment is built. A host that
   lowers stage by stage (`lower_instance_plan()`) still gets a window per stage and must run
   the stages in dependency order.
+- **One exchange, more than one reader.** An exchange has one stream and a stream one receiver,
+  so the sources that share an exchange (`sirius_plan_exchange_source_shared()`) are all in one
+  fragment: in one stage, or in stages of one worker that `lower_worker_plans()` takes together.
+  The first read lowers the exchange's one `EXCHANGE_SOURCE`, with the worker's own sink under
+  it, and every read becomes a `CTE_SCAN`. The source is the definition (`children[0]`) of a
+  `CTE` at the top of the fragment's operators, whose `cte_scans` are those reads: the pipeline
+  `EXCHANGE_SOURCE -> CTE` hands each batch to every reader's port, and a reader starts when
+  that pipeline has finished. The exchange, the sink and the fragment are as for one reader,
+  and the rows cross the exchange one time. A definition that reads another shared exchange
+  has its `CTE` inside that one's. Every reader stage runs on every worker the exchange's sink
+  sends to; the lowering sees one worker and does not check it. No runtime filter of the query
+  crosses a shared exchange: the scan would drop the rows that one reader's join cannot match
+  for the other readers too. A shared source takes no stage that no stage of the worker reads,
+  which would hold every reader back, and such a stage under the definition is refused.
 - **Refused by name:** a single-file scan, and a final aggregate whose input is not its keys
   followed by one state per measure (the merge halves read by position).
 - **Invalid input:** a plan that is not an instance, a target set without a rank for each of its

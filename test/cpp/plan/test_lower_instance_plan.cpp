@@ -7,6 +7,7 @@
 #include "exec/streaming_fragment.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
@@ -1150,6 +1151,197 @@ TEST_CASE("a lowered join that states a merge merges its runtime filters across 
   auto const before = std::exchange(params.scan_task_batch_size, 65536);
   CHECK_THROWS_WITH(build(s1, s2, s3), ContainsSubstring("the Bloom budget of a GPU"));
   params.scan_task_batch_size = before;
+
+  bindings.service.reset();
+}
+
+TEST_CASE("exchange sources that share an exchange lower to one source under a CTE and its scans",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit line_splits[]  = {{data + "/lineitem.parquet", 0, 100}};
+  ScanSplit order_splits[] = {{data + "/orders.parquet", 0, 100}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, true}};
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, true}};
+  Field date_fields[]      = {{"l_shipdate", DataType::date, true}};
+  auto const line_columns  = Schema::create(line_fields).value();
+  auto const order_columns = Schema::create(order_fields).value();
+  auto const all           = WorkerSet::create("all", 1).value();
+  auto const away          = WorkerSet::create("away", 1).value();
+  std::size_t key[]        = {0};
+  RuntimeFilter of_query[] = {{7, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+
+  // The stages of the one rank. S1 scans lineitem and hashes it on the order key through
+  // exchange 1. S2 reads exchange 1 for its distinct keys, which it sends on exchange 2. S3
+  // reads exchange 1 again and keeps the rows with a key of exchange 2.
+  auto const lines = [&](std::span<const RuntimeFilter> filters) {
+    return PlanNode::scan_parquet_splits("lineitem", line_splits, line_columns, filters).value();
+  };
+  auto const sender = [&](const PlanNode& body) {
+    return Plan::create_instance(
+             "S1", all.at(0), body.exchange_sink(1, Exchange::hash({0}, all), "S3").value())
+      .value();
+  };
+  auto const read = [&](bool shared, const Schema& columns) {
+    return PlanNode::exchange_source(1, columns, all, "S1", shared).value();
+  };
+  auto const distinct = [&](const PlanNode& rows) {
+    return Plan::create_instance("S2",
+                                 all.at(0),
+                                 rows.aggregate(AggregatePhase::single, key, {})
+                                   .value()
+                                   .exchange_sink(2, Exchange::hash({0}, all), "S3")
+                                   .value())
+      .value();
+  };
+  auto const kept = [&](const PlanNode& rows, std::span<const RuntimeFilter> filters) {
+    return Plan::create_instance(
+             "S3",
+             all.at(0),
+             rows
+               .hash_join(PlanNode::exchange_source(2, line_columns, all, "S2").value(),
+                          key,
+                          key,
+                          JoinType::left_semi,
+                          filters)
+               .value()
+               .output("result")
+               .value())
+      .value();
+  };
+  auto const s1 = sender(lines({}));
+  auto const s2 = distinct(read(true, line_columns));
+  auto const s3 = kept(read(true, line_columns), {});
+
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    2, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"all", {0}}, {"away", {1}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 50;
+  auto const build =
+    [&](std::vector<const sirius_plan*> stages,
+        const std::function<void(sirius::op::sirius_physical_operator&)>& check = {}) {
+      build_stages(con, bindings, stages, check);
+    };
+  /// The operators of @p type in @p root and under it.
+  std::function<std::size_t(const sirius::op::sirius_physical_operator&, T)> count_of =
+    [&](const sirius::op::sirius_physical_operator& root, T type) {
+      std::size_t count = root.type == type ? 1 : 0;
+      for (auto const& child : root.children) {
+        count += count_of(*child, type);
+      }
+      return count;
+    };
+
+  build({s1.c_plan(), s2.c_plan(), s3.c_plan()}, [&](auto& body) {
+    // The CTE is the top of the worker's tree. Its definition is the one source of exchange 1,
+    // with S1's sink under it, and its consumer is S3's join.
+    REQUIRE(body.type == T::CTE);
+    auto& cte = body.template Cast<sirius::op::sirius_physical_cte>();
+    CHECK(cte.table_index == 1);
+    REQUIRE(cte.children.size() == 2);
+    REQUIRE(cte.children[0]->type == T::EXCHANGE_SOURCE);
+    REQUIRE(cte.children[0]->children.size() == 1);
+    CHECK(cte.children[0]->children[0]->type == T::EXCHANGE_SINK);
+    CHECK(cte.children[0]->children[0]->children[0]->type == T::GPU_SCAN);
+    auto& join = *cte.children[1];
+    REQUIRE(join.type == T::HASH_JOIN);
+    CHECK(cte.types == join.types);
+    // S3's read is under the join's probe CONCAT and PARTITION. S2's is under the HASH_GROUP_BY
+    // of its distinct keys, behind the source of exchange 2 on the build side.
+    auto& probe = *join.children[0]->children[0]->children[0];
+    CHECK(probe.type == T::CTE_SCAN);
+    auto& source = *join.children[1]->children[0]->children[0];
+    REQUIRE(source.type == T::EXCHANGE_SOURCE);
+    REQUIRE(source.children[0]->type == T::EXCHANGE_SINK);
+    auto& merge = *source.children[0]->children[0];
+    REQUIRE(merge.type == T::MERGE_GROUP_BY);
+    REQUIRE(merge.children[0]->type == T::PARTITION);
+    auto& group = *merge.children[0]->children[0];
+    REQUIRE(group.type == T::HASH_GROUP_BY);
+    auto& keys = *group.children[0];
+    CHECK(keys.type == T::CTE_SCAN);
+    // The build input is lowered first, so its scan is the first the CTE feeds.
+    REQUIRE(cte.cte_scans.size() == 2);
+    CHECK(&cte.cte_scans[0].get() == &keys);
+    CHECK(&cte.cte_scans[1].get() == &probe);
+    // The rows are scanned and received one time.
+    CHECK(count_of(body, T::GPU_SCAN) == 1);
+    CHECK(count_of(body, T::CTE_SCAN) == 2);
+    CHECK(count_of(body, T::EXCHANGE_SOURCE) == 2);
+  });
+
+  // Every source of an exchange that more than one reads says so, with the same columns, and a
+  // source that says so is not the only one.
+  auto const refused = [&](std::vector<const sirius_plan*> stages, const std::string& message) {
+    CHECK_THROWS_AS(sirius::plan::lower_worker_plans(stages, bindings),
+                    sirius::invalid_input_exception);
+    CHECK_THROWS_WITH(sirius::plan::lower_worker_plans(stages, bindings),
+                      ContainsSubstring(message));
+  };
+  auto const unmarked = distinct(read(false, line_columns));
+  refused({s1.c_plan(), unmarked.c_plan(), s3.c_plan()},
+          "exchange 1 is read by 2 exchange sources of the worker, and not every one states it "
+          "shared");
+  refused({s1.c_plan(), unmarked.c_plan(), kept(read(false, line_columns), {}).c_plan()},
+          "two stages of the worker read exchange 1");
+  refused({s1.c_plan(), s3.c_plan()},
+          "exchange 1 is stated shared, and one exchange source of the worker's stages reads it");
+  CHECK_THROWS_WITH(
+    lower_instance_plan(*s3.c_plan(), bindings),
+    ContainsSubstring("exchange 1 is stated shared, and one exchange source of the worker's "
+                      "stages reads it"));
+  auto const dates = Plan::create_instance("S2",
+                                           all.at(0),
+                                           read(true, Schema::create(date_fields).value())
+                                             .exchange_sink(2, Exchange::hash({0}, all), "S3")
+                                             .value())
+                       .value();
+  refused({s1.c_plan(), dates.c_plan(), s3.c_plan()},
+          "the exchange sources of exchange 1, which is stated shared, do not have the same "
+          "column types and number of senders");
+
+  // When the fragment is built: a runtime filter of the query does not cross a shared
+  // exchange, since the scan would drop the rows for S2 as well.
+  CHECK_THROWS_WITH(
+    build({sender(lines(of_query)).c_plan(),
+           s2.c_plan(),
+           kept(read(true, line_columns), of_query).c_plan()}),
+    ContainsSubstring(
+      "runtime filter 7 of the query crosses exchange 1, which more than one exchange source "
+      "reads"));
+  // The stage that sends on the exchange is not one of its readers.
+  CHECK_THROWS_WITH(build({sender(read(true, line_columns)).c_plan(), s3.c_plan()}),
+                    ContainsSubstring("the stage that sends on exchange 1 reads it"));
+  // S0 sends to another rank only, and S1 reads exchange 5, which only other ranks send on:
+  // S0's sink would go under that source, and so under the shared one.
+  auto const s0 =
+    Plan::create_instance("S0",
+                          all.at(0),
+                          PlanNode::scan_parquet_splits("orders", order_splits, order_columns)
+                            .value()
+                            .exchange_sink(9, Exchange::gather(away), "S9")
+                            .value())
+      .value();
+  auto const fed =
+    sender(lines({})
+             .hash_join(PlanNode::exchange_source(5, order_columns, away, "S9").value(),
+                        key,
+                        key,
+                        JoinType::left_semi)
+             .value());
+  CHECK_THROWS_WITH(
+    build({s0.c_plan(), fed.c_plan(), s2.c_plan(), s3.c_plan()}),
+    ContainsSubstring("under exchange 1, which more than one exchange source reads, is a stage "
+                      "that no stage of this worker reads"));
 
   bindings.service.reset();
 }

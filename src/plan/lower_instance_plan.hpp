@@ -89,7 +89,10 @@ struct lowered_instance {
 ///   conditions whose first input probes and whose second builds, with the planner's PARTITION
 ///   and CONCAT under each side. A condition on its pairs is a filter above it.
 /// - An exchange source becomes an input of the fragment (stream id = exchange id) that ends
-///   after as many ranks as its sender set has workers.
+///   after as many ranks as its sender set has workers. Sources that share an exchange
+///   (sirius_plan_exchange_source_shared()) become one EXCHANGE_SOURCE, the definition of a CTE
+///   at the top of the fragment's operators, and a CTE_SCAN each: the exchange has one receiver,
+///   and the CTE hands each batch to every reader.
 /// - An exchange sink becomes the fragment's exchange output: a hash on its keys to the ranks of
 ///   its target set, or a gather to the rank of its one target. An output makes a result
 ///   fragment.
@@ -111,7 +114,9 @@ struct lowered_instance {
 /// filters it throws without an exchange service in @p bindings, where the join's stage has not
 /// as many workers as the exchange has ranks, where the Bloom budget of a GPU does not hold the
 /// smallest filters, and where a stage that no stage of this worker reads is under the join's
-/// build input.
+/// build input. For a shared exchange it throws where a runtime filter of the query crosses it,
+/// where the stage that sends on it reads it, and where a stage that no stage of this worker
+/// reads is under it.
 [[nodiscard]] lowered_instance lower_instance_plan(const sirius_plan& plan,
                                                    const instance_bindings& bindings);
 
@@ -131,9 +136,13 @@ struct lowered_instance {
 ///
 /// @throws what lower_instance_plan() throws for a stage.
 /// @throws sirius::invalid_input_exception on no stage, two stages with an output, two that send
-///         on one exchange or two that read one, stages that feed one another in a circle, and
-///         a filter merge whose exchange numbers are not below 2^20 or are another merge's or
-///         an exchange's that a stage of the worker reads or sends on.
+///         on one exchange or two that read one that is not shared, stages that feed one another
+///         in a circle, and a filter merge whose exchange numbers are not below 2^20 or are
+///         another merge's or an exchange's that a stage of the worker reads or sends on. Also
+///         on an exchange that more than one exchange source of the stages reads where not every
+///         one states it shared or they differ in column types or number of senders, and on one
+///         that is stated shared and read by one source: lower_instance_plan() so refuses a
+///         stage that reads a shared exchange one time, whose other reader it cannot see.
 /// @throws sirius::not_implemented_exception, when the fragment is built, on stages that do not
 ///         feed one another where no later stage has such an exchange source.
 [[nodiscard]] lowered_instance lower_worker_plans(std::span<const sirius_plan* const> plans,

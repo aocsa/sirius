@@ -17,6 +17,8 @@
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_physical_dynamic_filter.hpp"
+#include "op/sirius_physical_column_data_scan.hpp"
+#include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
@@ -322,6 +324,15 @@ std::pair<bool, uint32_t> filter_key(const ir::runtime_filter& filter)
   return {(filter.flags & SIRIUS_RUNTIME_FILTER_QUERY) != 0, filter.id};
 }
 
+/// An exchange that more than one exchange source of the worker's stages reads. Its one
+/// EXCHANGE_SOURCE becomes the definition of a CTE, and each read a CTE_SCAN of it.
+struct shared_exchange {
+  /// Null while it is lowered.
+  operator_ptr definition;
+  /// As sirius_physical_cte::cte_scans takes them.
+  duckdb::vector<duckdb::const_reference<op::sirius_physical_operator>> scans;
+};
+
 struct build_state {
   duckdb::ClientContext& context;
   duckdb::SiriusContext& sirius;
@@ -342,6 +353,10 @@ struct build_state {
   /// the stage being built and the query's filters of the stages that send into it, and under a
   /// join those of the input being built.
   filter_targets filters;
+  /// By exchange id.
+  std::map<uint32_t, shared_exchange> shared;
+  /// The shared exchanges in the order their definitions were completed.
+  std::vector<uint32_t> shared_done;
 };
 
 /// A stage's joins build every filter of the stage that its scans apply. A filter of the query
@@ -838,12 +853,16 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build);
 /// source gets no row from it and only keeps its pipeline open until the sink has finished.
 /// The stages are in dependency order, so what goes under a source is before the source's own
 /// stage, as a sink is before its reader.
-operator_ptr source_operator(uint32_t id, build_state& build)
+///
+/// A @p shared source feeds every reader of its exchange, so it takes no such stage, which
+/// would hold them all back, and no runtime filter of the query crosses it: a scan under it
+/// would drop the rows that one reader's join cannot match for the other readers too.
+operator_ptr source_operator(uint32_t id, build_state& build, bool shared)
 {
   auto source =
     exchange::make_fragment_source(build.context, *exec::catalog_for(build.context), id, 0);
   auto found = build.producers.find(id);
-  if (found == build.producers.end() && !build.unread.empty()) {
+  if (found == build.producers.end() && !build.unread.empty() && !shared) {
     found = build.producers.find(build.unread.back());
     build.unread.pop_back();
   }
@@ -866,6 +885,12 @@ operator_ptr source_operator(uint32_t id, build_state& build)
                                             " crosses exchange " + std::to_string(found->first) +
                                             ", which no stage of this worker reads");
     }
+    if (!build.filters.empty() && shared) {
+      throw sirius::invalid_input_exception("lower_worker_plans: runtime filter " +
+                                            std::to_string(build.filters.begin()->first.second) +
+                                            " of the query crosses exchange " + std::to_string(id) +
+                                            ", which more than one exchange source reads");
+    }
     build.filters.merge(receiver);
     source->children.push_back(exchange::make_fragment_sink(sender, std::move(body)));
   }
@@ -878,7 +903,32 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     return scan_operator(node, *scan, build);
   }
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
-    return source_operator(source->exchange_id, build);
+    auto const id = source->exchange_id;
+    if (!source->shared) { return source_operator(id, build, false); }
+    // The first read lowers the exchange's one source, and every read is a scan of the CTE
+    // that lower() makes of it.
+    auto const [shared, first] = build.shared.try_emplace(id);
+    if (first) {
+      auto const unread = build.unread.size();
+      auto definition   = source_operator(id, build, true);
+      // The merged-join check counts the stages taken under a build input, and would miss one
+      // taken by a definition that another reader met first.
+      if (build.unread.size() != unread) {
+        throw sirius::invalid_input_exception(
+          "lower_worker_plans: under exchange " + std::to_string(id) +
+          ", which more than one exchange source reads, is a stage that no stage of this "
+          "worker reads");
+      }
+      shared->second.definition = std::move(definition);
+      build.shared_done.push_back(id);
+    } else if (!shared->second.definition) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: the stage that sends on exchange " + std::to_string(id) + " reads it");
+    }
+    auto scan = duckdb::make_uniq<op::sirius_physical_column_data_scan>(
+      logical_types(*node.schema), op::SiriusPhysicalOperatorType::CTE_SCAN, 0, id);
+    shared->second.scans.push_back(*scan);
+    return scan;
   }
   if (auto filter = std::get_if<ir::filter>(&node.value)) {
     auto kept = duckdb::make_uniq<op::sirius_physical_filter>(
@@ -1090,14 +1140,36 @@ std::pair<const sirius_plan_node*, std::optional<exec::exchange_output>> stage_o
   return {std::get<ir::output>(plan.root->value).input.get(), std::nullopt};
 }
 
-/// The exchange ids that @p node and what is under it read.
-void sources_of(const sirius_plan_node& node, std::set<uint32_t>& ids)
+/// The exchange sources of one exchange in the worker's stages.
+struct exchange_reads {
+  std::size_t sources = 0;
+  /// Those that state the exchange shared.
+  std::size_t shared = 0;
+  /// Of the first one.
+  duckdb::vector<sirius::logical_type> types;
+  std::size_t senders = 0;
+};
+
+/// Adds the exchange sources of @p node and of what is under it to @p reads, by exchange id.
+void sources_of(const sirius_plan_node& node, std::map<uint32_t, exchange_reads>& reads)
 {
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
-    ids.insert(source->exchange_id);
+    auto& of   = reads[source->exchange_id];
+    auto types = logical_types(*node.schema);
+    if (of.sources == 0) {
+      of.types   = std::move(types);
+      of.senders = source->senders->size;
+    } else if (source->shared && (types != of.types || source->senders->size != of.senders)) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: the exchange sources of exchange " +
+        std::to_string(source->exchange_id) +
+        ", which is stated shared, do not have the same column types and number of senders");
+    }
+    ++of.sources;
+    if (source->shared) { ++of.shared; }
   }
-  if (auto* built = sirius_plan_node_build_input(&node)) { sources_of(*built, ids); }
-  if (auto* input = sirius_plan_node_input(&node)) { sources_of(*input, ids); }
+  if (auto* built = sirius_plan_node_build_input(&node)) { sources_of(*built, reads); }
+  if (auto* input = sirius_plan_node_input(&node)) { sources_of(*input, reads); }
 }
 
 /// Adds to @p numbers the exchange numbers that the filter merges of @p node and of what is
@@ -1133,7 +1205,7 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
   auto producers = std::make_shared<std::map<uint32_t, producer>>();
   // The exchanges the stages send on, in the order of the stages.
   std::vector<uint32_t> sent;
-  std::set<uint32_t> read;
+  std::map<uint32_t, exchange_reads> read;
   std::set<uint64_t> merges;
   std::shared_ptr<const sirius_plan_node> root;
   std::size_t root_workers = 0;
@@ -1143,12 +1215,14 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
     merge_numbers_of(*body, merges);
     std::map<exec::stream_id_t, exec::stream_input_spec> inputs;
     check_node(*body, bindings, inputs);
-    // merge() leaves behind what the spec already has.
+    // merge() leaves behind what the spec already has: the fragment has one input for an
+    // exchange, however many sources read it.
     lowered.spec.inputs.merge(inputs);
-    if (!inputs.empty()) {
-      throw sirius::invalid_input_exception(
-        "lower_worker_plans: two stages of the worker read exchange " +
-        std::to_string(inputs.begin()->first));
+    for (const auto& [id, input] : inputs) {
+      if (read.at(static_cast<uint32_t>(id)).shared == 0) {
+        throw sirius::invalid_input_exception(
+          "lower_worker_plans: two stages of the worker read exchange " + std::to_string(id));
+      }
     }
     auto owned         = std::shared_ptr<const sirius_plan_node>(ir::acquire(body));
     auto const workers = plan->instance->workers->size;
@@ -1168,6 +1242,21 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
         std::to_string(output->exchange_id));
     } else {
       sent.push_back(output->exchange_id);
+    }
+  }
+  // An exchange has one stream, and a stream one receiver: the sources that share an exchange
+  // are all in this fragment, and say so.
+  for (const auto& [id, reads] : read) {
+    if (reads.sources > 1 && reads.shared != reads.sources) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: exchange " + std::to_string(id) + " is read by " +
+        std::to_string(reads.sources) +
+        " exchange sources of the worker, and not every one states it shared");
+    }
+    if (reads.sources == 1 && reads.shared == 1) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: exchange " + std::to_string(id) +
+        " is stated shared, and one exchange source of the worker's stages reads it");
     }
   }
   // A merge's numbers are streams of the query, as the exchanges' are.
@@ -1213,6 +1302,21 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
       build_state build{context, *sirius, *producers, edges, unread, root_workers};
       auto tree = node_operator(*root, build);
       check_filters_built(build, true);
+      // The readers of a shared exchange can be in any stage of the worker, and the top is
+      // above them all. A definition that reads another shared exchange was completed after
+      // it, so its CTE goes inside that one's, where its scan of that one is registered.
+      for (auto id = build.shared_done.rbegin(); id != build.shared_done.rend(); ++id) {
+        auto& shared = build.shared.at(*id);
+        auto types   = tree->types;
+        auto cte     = duckdb::make_uniq<op::sirius_physical_cte>("exchange " + std::to_string(*id),
+                                                              *id,
+                                                              std::move(types),
+                                                              std::move(shared.definition),
+                                                              std::move(tree),
+                                                              0);
+        cte->cte_scans = std::move(shared.scans);
+        tree           = std::move(cte);
+      }
       if (!build.unread.empty()) {
         throw sirius::not_implemented_exception(
           "lower_worker_plans: stages of one worker that do not feed one another, and no "

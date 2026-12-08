@@ -8914,3 +8914,102 @@ TEST_CASE("a join merges the runtime filter it builds from a hashed build input"
   CHECK(after.filters_pushed - before.filters_pushed >= 1);
   check_rows(rows, filtered_expected());
 }
+
+TEST_CASE("two exchange sources that share an exchange each read its rows", "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Query 17 on one worker. S1 joins lineitem with the brand's parts and hashes the lines on the
+  // part key. S2 reads them for the partial averages by part, and S3 reads them again and joins
+  // them with the final averages. The lines are stated one time and shared, or two times.
+  auto const scans    = WorkerSet::create("scans", 1).value();
+  auto const joins    = WorkerSet::create("joins", 1).value();
+  std::size_t key[]   = {0};
+  Measure average[]   = {{AggregateFunction::avg, 1, "avg_quantity"}};
+  auto const lines    = q17_lineitem({share_of(tpch().lineitem(), 0, 1)},
+                                  q17_part({share_of(tpch().part(), 0, 1)}, false));
+  auto const line_set = [&](std::uint32_t exchange) {
+    return Plan::create_instance(
+             "S1",
+             scans.at(0),
+             lines.exchange_sink(exchange, Exchange::hash({0}, joins), "S3").value())
+      .value();
+  };
+  auto const read = [&](std::uint32_t exchange, bool shared) {
+    return PlanNode::exchange_source(exchange, lines.schema(), scans, "S1", shared).value();
+  };
+  auto const averages = [&](const PlanNode& rows) {
+    return Plan::create_instance("S2",
+                                 joins.at(0),
+                                 rows.aggregate(AggregatePhase::partial, key, average)
+                                   .value()
+                                   .exchange_sink(14, Exchange::hash({0}, joins), "S3")
+                                   .value())
+      .value();
+  };
+  auto const result = [&](const PlanNode& rows, const Schema& states) {
+    return Plan::create_instance(
+             "S3",
+             joins.at(0),
+             q17_final(
+               q17_partial(rows, PlanNode::exchange_source(14, states, joins, "S2").value()))
+               .output("result")
+               .value())
+      .value();
+  };
+  auto const s1     = line_set(6);
+  auto const again  = line_set(7);
+  auto const s2     = averages(read(6, true));
+  auto const states = s2.root().input().value().schema();
+  auto const s3     = result(read(6, true), states);
+  auto const text   = s3.describe().value();
+  INFO(text);
+  CHECK(text.contains("ExchangeSource x6 <- S1 senders=[scans#0] shared\n"));
+  auto const twice_s2 = averages(read(7, false));
+  auto const twice_s3 = result(read(6, false), states);
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"scans", {0}}, {"joins", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 236;
+  /// Runs @p stages as the one fragment of the worker, whose operators have @p scans of
+  /// lineitem and of part together.
+  auto const run = [&](std::vector<const sirius_plan*> stages, std::size_t scans) {
+    ++bindings.query;
+    auto spec      = sirius::plan::lower_worker_plans(stages, bindings).spec;
+    spec.operators = [operators = std::move(spec.operators),
+                      scans](duckdb::ClientContext& context) {
+      auto body         = operators(context);
+      std::size_t found = 0;
+      std::vector<const sirius::op::sirius_physical_operator*> left{body.get()};
+      while (!left.empty()) {
+        auto const* node = left.back();
+        left.pop_back();
+        if (node->type == T::GPU_SCAN) { ++found; }
+        for (auto const& child : node->children) {
+          left.push_back(child.get());
+        }
+      }
+      CHECK(found == scans);
+      return body;
+    };
+    std::vector<std::vector<duckdb::Value>> rows;
+    con.BeginTransaction();
+    {
+      streaming_fragment fragment(*con.context, std::move(spec));
+      fragment.build();
+      run_receiver(fragment, *ranks.all[0].service, bindings.query);
+      rows = rows_of(*fragment.take_result());
+    }
+    con.Rollback();
+    return rows;
+  };
+  auto const expected = q17_expected();
+  REQUIRE(expected.size() == 1);
+  REQUIRE_FALSE(expected[0][0].IsNull());
+  check_rows(run({s1.c_plan(), s2.c_plan(), s3.c_plan()}, 2), expected);
+  check_rows(run({s1.c_plan(), again.c_plan(), twice_s2.c_plan(), twice_s3.c_plan()}, 4), expected);
+}
