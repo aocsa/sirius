@@ -206,7 +206,8 @@ inner, left semi, left outer, right semi, right anti, null-aware left anti or ri
 whole of it in one phase (SIRIUS_AGGREGATE_SINGLE), with or without keys
 (sirius_plan_aggregate(): a count of rows or of the values of a column that are not NULL, sum, avg, min and max, or keys and no measure for the distinct keys; sirius_plan_aggregate_having() states the query's HAVING on a partial aggregate, which drops the groups that it has whole in one row group of its scan and that fail it), and the edges of one stage of a distributed query: a
 sirius_worker_set names the workers a stage runs on, sirius_plan_exchange_sink() and
-sirius_plan_exchange_source() are the two ends of an exchange, which share a number,
+sirius_plan_exchange_source() are the two ends of an exchange, which share a number
+(sirius_plan_exchange_source_shared() is one of two or more sources that read one exchange),
 sirius_plan_output() returns rows to the caller, and sirius_plan_create_instance() makes the
 plan one worker of a stage runs. Each plan is checked on its own; where the workers run and
 whether the two ends of an exchange agree belong to future preparation.

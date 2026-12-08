@@ -186,7 +186,8 @@ struct exchange_sink {
 struct exchange_source {
   uint32_t exchange_id;
   owner<sirius_worker_set> senders;
-  std::string stage;  // the stage that sends
+  std::string stage;    // the stage that sends
+  bool shared = false;  // more than one source of the worker's stages reads the exchange
 };
 struct output {
   owner<sirius_plan_node> input;

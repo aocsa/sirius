@@ -89,6 +89,10 @@ ExchangeSink x4 gather -> S3 [frag0#0]
    └─ ExchangeSource x2 <- S1 senders=[frag2#0..3]
 ```
 
+More than one source can read one exchange, in one stage or in stages that the same workers
+run: each is made with `PlanNode::exchange_source(..., true)`, describes with ` shared` at its
+end, and reads every row the exchange brings its worker. The rows cross the exchange one time.
+
 A stage that has every row of each group, as one whose input is hashed on the keys has, can
 state the aggregation in one phase from the raw rows: `AggregatePhase::single`. An aggregate
 with keys and no measure gives the distinct keys, in any phase. `PlanNode::having()` states the

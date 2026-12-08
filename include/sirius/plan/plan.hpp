@@ -941,26 +941,31 @@ class PlanNode {
 
   /// Start a stage with the rows of exchange `exchange_id`. The schema declares the columns
   /// that arrive, by position. The source ends once every worker of `senders` has ended the
-  /// exchange. `stage` is a display name of the stage that sends.
+  /// exchange. `stage` is a display name of the stage that sends. With `shared`, more than one
+  /// source reads the exchange, in one stage or in stages that the workers the exchange sends
+  /// to all run: each reads every row the exchange brings its worker, the rows cross the
+  /// exchange one time, every source of the exchange states `shared`, and no runtime filter of
+  /// the query crosses the exchange.
   /// @code{.cpp}
   /// auto source = sirius::PlanNode::exchange_source(2, partial->schema(), *leaves, "S1");
   /// if (!source) return std::unexpected(source.error());
   /// @endcode
-  [[nodiscard]] static std::expected<PlanNode, Error> exchange_source(
-    std::uint32_t exchange_id,
-    const Schema& schema,
-    const WorkerSet& senders,
-    std::string_view stage) noexcept
+  [[nodiscard]] static std::expected<PlanNode, Error> exchange_source(std::uint32_t exchange_id,
+                                                                      const Schema& schema,
+                                                                      const WorkerSet& senders,
+                                                                      std::string_view stage,
+                                                                      bool shared = false) noexcept
   {
     sirius_plan_node* result = nullptr;
     sirius_error* diagnostic = nullptr;
-    const auto status        = sirius_plan_exchange_source(exchange_id,
-                                                    schema.handle_,
-                                                    senders.handle_,
-                                                    stage.data(),
-                                                    stage.size(),
-                                                    &result,
-                                                    &diagnostic);
+    const auto status =
+      (shared ? sirius_plan_exchange_source_shared : sirius_plan_exchange_source)(exchange_id,
+                                                                                  schema.handle_,
+                                                                                  senders.handle_,
+                                                                                  stage.data(),
+                                                                                  stage.size(),
+                                                                                  &result,
+                                                                                  &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
   }

@@ -291,6 +291,10 @@ TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][
   auto source = PlanNode::exchange_source(2, final_aggregate.schema(), frag1, "S2").value();
   CHECK(source.kind() == PlanNodeKind::exchange_source);
   CHECK_FALSE(source.input().has_value());
+  auto shared = PlanNode::exchange_source(2, final_aggregate.schema(), frag1, "S2", true).value();
+  CHECK(shared.kind() == PlanNodeKind::exchange_source);
+  CHECK(Plan::from_root(shared.output("result").value()).value().describe().value() ==
+        "Output \"result\"\n└─ ExchangeSource x2 <- S2 senders=[frag1#0..1] shared\n");
   auto s3 = Plan::create_instance("S3", frag0.at(0), source.output("result").value()).value();
   CHECK(s3.root().kind() == PlanNodeKind::output);
 

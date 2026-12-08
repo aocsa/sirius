@@ -299,7 +299,8 @@ std::string node_text(const sirius_plan_node& node,
   }
   if (auto source = std::get_if<exchange_source>(&node.value)) {
     return "ExchangeSource x" + std::to_string(source->exchange_id) + " <- " +
-           absl::CHexEscape(source->stage) + " senders=[" + workers_text(*source->senders) + "]";
+           absl::CHexEscape(source->stage) + " senders=[" + workers_text(*source->senders) + "]" +
+           (source->shared ? " shared" : "");
   }
   if (auto result = std::get_if<output>(&node.value)) { return "Output " + quoted(result->name); }
   if (auto value = std::get_if<project>(&node.value)) {
@@ -1323,6 +1324,25 @@ sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
                                 input->depth + 1);
   });
 }
+namespace {
+sirius_status make_exchange_source(uint32_t exchange_id,
+                                   const sirius_schema* schema,
+                                   const sirius_worker_set* senders,
+                                   const char* stage,
+                                   size_t stage_size,
+                                   bool shared,
+                                   sirius_plan_node** out_node,
+                                   sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(schema && senders, "Source schema or senders are NULL");
+    auto label = bytes(stage, stage_size);
+    require(is_valid_utf8(label), "Stage name is not UTF-8");
+    return new sirius_plan_node(
+      acquire(schema), exchange_source{exchange_id, acquire(senders), std::move(label), shared}, 1);
+  });
+}
+}  // namespace
 sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                           const sirius_schema* schema,
                                           const sirius_worker_set* senders,
@@ -1331,13 +1351,19 @@ sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                           sirius_plan_node** out_node,
                                           sirius_error** out_error) noexcept
 {
-  return create(out_node, out_error, [&] {
-    require(schema && senders, "Source schema or senders are NULL");
-    auto label = bytes(stage, stage_size);
-    require(is_valid_utf8(label), "Stage name is not UTF-8");
-    return new sirius_plan_node(
-      acquire(schema), exchange_source{exchange_id, acquire(senders), std::move(label)}, 1);
-  });
+  return make_exchange_source(
+    exchange_id, schema, senders, stage, stage_size, false, out_node, out_error);
+}
+sirius_status sirius_plan_exchange_source_shared(uint32_t exchange_id,
+                                                 const sirius_schema* schema,
+                                                 const sirius_worker_set* senders,
+                                                 const char* stage,
+                                                 size_t stage_size,
+                                                 sirius_plan_node** out_node,
+                                                 sirius_error** out_error) noexcept
+{
+  return make_exchange_source(
+    exchange_id, schema, senders, stage, stage_size, true, out_node, out_error);
 }
 sirius_status sirius_plan_output(const sirius_plan_node* input,
                                  const char* name,

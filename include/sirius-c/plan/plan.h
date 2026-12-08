@@ -615,6 +615,29 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(uint32_t exchange_id,
                                                         size_t stage_size,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** sirius_plan_exchange_source() for an exchange that more than one exchange source reads. Each
+ * of them reads every row that the exchange brings its worker, one time, and the rows cross the
+ * exchange one time. The sources are in one stage, or in stages that the same workers run: the
+ * workers the exchange's sink sends to. Every source of the exchange is made by this call, with
+ * the same columns and senders. No runtime filter of the query crosses the exchange: a scan
+ * whose stage sends into it applies only the filters that joins below it build. The node's kind
+ * is SIRIUS_NODE_EXCHANGE_SOURCE.
+ * @code{.c}
+ * sirius_plan_node *rows = NULL, *again = NULL;
+ * sirius_status status =
+ *   sirius_plan_exchange_source_shared(2, state, leaves, "S1", 2, &rows, NULL);
+ * if (status == SIRIUS_SUCCESS)
+ *   status = sirius_plan_exchange_source_shared(2, state, leaves, "S1", 2, &again, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_source_shared(uint32_t exchange_id,
+                                                               const sirius_schema* schema,
+                                                               const sirius_worker_set* senders,
+                                                               const char* stage,
+                                                               size_t stage_size,
+                                                               sirius_plan_node** out_node,
+                                                               sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of the rows a hash join returns. */
 typedef uint32_t sirius_join_type;
 enum {

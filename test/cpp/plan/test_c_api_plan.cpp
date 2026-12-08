@@ -2303,6 +2303,15 @@ TEST_CASE("C instance plans print the stages of a three-stage aggregation", "[pu
         "└─ Aggregate final keys=[RainToday] measures=[count(*)]\n"
         "   └─ ExchangeSource x1 <- S1 senders=[frag2#0..3]\n");
 
+  // A source of an exchange that more than one source reads says so, and is a source as any.
+  auto shared = owned(sirius_plan_exchange_source_shared(
+    1, sirius_plan_node_schema(partial.get()), frag2.get(), "S1", 2, &out, nullptr));
+  CHECK(sirius_plan_node_get_kind(shared.get()) == SIRIUS_NODE_EXCHANGE_SOURCE);
+  CHECK(sirius_plan_node_input(shared.get()) == nullptr);
+  auto shared_result = owned(sirius_plan_output(shared.get(), "result", 6, &out, nullptr));
+  CHECK(std::string(sirius_plan_describe(plan(shared_result.get()).get())) ==
+        "Output \"result\"\n└─ ExchangeSource x1 <- S1 senders=[frag2#0..3] shared\n");
+
   // S3: what the two merges send, returned as the query's result.
   auto merges = owned(sirius_plan_exchange_source(
     2, sirius_plan_node_schema(final_aggregate.get()), frag1.get(), "S2", 2, &out, nullptr));
