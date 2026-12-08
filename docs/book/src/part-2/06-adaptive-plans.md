@@ -530,8 +530,30 @@ list such choices is [open question 19](../reference/open-questions.md#19-the-im
 Within one process, Sirius uses measured build size, the estimated probe-to-build ratio, the
 join type and per-GPU memory budgets to choose a layout. The default
 `max_broadcast_join_size` is 256 MiB. A different rule in the distributed planner uses estimates
-to select the exchange between ranks. These choices can happen at different times in the same
-query. [Local layout selection](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/op/sirius_physical_hash_join.cpp#L802-L837) · [Distributed rewrite](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#the-plan-rewrite)
+to select the exchange between workers. These choices can happen at different times in the same
+query. [Local layout selection](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/src/op/sirius_physical_hash_join.cpp#L851-L891) · [Distributed rewrite](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#the-plan-rewrite)
 
 In Q5 the front-end chooses one threshold, and the workers evaluate it against the measured
 size of the filtered orders. [Adaptivity in the engine](../part-5/04-adaptivity-in-the-engine.md)
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+Nothing of this chapter is implemented. The stack has no `Observe`, `Statistics`, `Decide`,
+decided exchange, decided partition count or `Choose`, and no resolved plan. Three things are
+near it:
+
+- **The host decides, and the lowering keeps the decision.** A broadcast or a hashed build is the
+  exchange mode the host wrote, and the two sides of a join are not swapped. Inside a worker the
+  engine still chooses its local layout.
+- **`Expression::choose` is another thing.** In the stack's C++ wrapper it is a CASE expression
+  (`sirius_expression_case`), not this chapter's `Relation::choose`.
+- **One run-time choice exists.** A partial aggregate that states the query's HAVING
+  (`sirius_plan_aggregate_having`) may drop a group early where it sees the whole group in one
+  batch. The final aggregate and the filter still follow, so the result is the same either way,
+  and an engine setting turns the early drop off
+  ([Node catalog](../reference/node-catalog.md#sirius_plan_aggregate_having)).

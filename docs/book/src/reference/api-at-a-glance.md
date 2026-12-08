@@ -1,8 +1,9 @@
 # API at a glance
 
 These are proposed C++ and Rust signatures for building and running a plan. The namespaces
-and imports follow the proposal. For the subset available upstream, see the
-[implementation notes](../introduction.md) and the [published headers](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include).
+and imports follow the proposal. Upstream `main` has merged a builder for a subset of them, in
+C, C++ and Rust, with other names and signatures in places. For that subset, see the
+[implementation notes](../introduction.md#what-exists-upstream) and the [published headers](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include).
 
 ```mermaid
 flowchart TB
@@ -17,6 +18,187 @@ flowchart TB
   G -->|"collect()"| J["Batches + report"]
   H -->|"wait()"| I["ExecutionReport"]
 ```
+
+## Implementation status
+
+This page lists the proposed API. Part of it exists. Each part is in one of these states:
+
+- **main**: merged in upstream `main` (at `3892b423`, 8 December 2026).
+- **stack**: in the typed-plan stack, not in main ([below](#the-typed-plan-stack)).
+- **planned**: in this book only.
+
+[Status of each part](#status-of-each-part) gives the state of every group of this page.
+
+The sections below keep the proposed signatures. Where a merged call has another name or
+signature, the next table gives both.
+
+### Book names and merged names
+
+Upstream merged the plan builder in C first ([#2500](https://github.com/sirius-db/sirius/pull/2500)),
+then as C++ wrappers ([#2663](https://github.com/sirius-db/sirius/pull/2663)) and a Rust crate
+([#2662](https://github.com/sirius-db/sirius/pull/2662)) over the C ABI. It covers one Parquet
+scan followed by filters, with Boolean and Int64 columns. The book's examples are not rewritten
+to these names.
+
+| Book | Merged C++ | Merged C | Merged Rust | Difference |
+|---|---|---|---|---|
+| `#include <sirius/sirius.hpp>` | `<sirius/plan/plan.hpp>`, `<sirius/schema.hpp>` | `<sirius-c/plan/plan.h>`, `<sirius-c/schema.h>` | `use sirius::{...}` | No umbrella header and no `sirius::prelude`. |
+| `Result<T>`, `SIRIUS_TRY` | `std::expected<T, Error>` | `sirius_status` and an optional `sirius_error` | `Result<T, PlanError>` | The alias and the macro are the book's. |
+| `ErrorCode::invalid_plan`, `unsupported`, `binding_mismatch` | `ErrorCode::invalid_argument` | `SIRIUS_INVALID_ARGUMENT` | `PlanError::InvalidArgument(String)` | One code for every construction error. `Error` has no `location` or `worker`, and there is no `PlanLocation`. |
+| `DataType::boolean()`, `DataType::int64()` | `enum class DataType { boolean, int64 }` | `SIRIUS_TYPE_BOOLEAN`, `SIRIUS_TYPE_INT64` | `DataType::Boolean`, `DataType::Int64` | An enumeration, not a class with factories. |
+| `Field::required(name, type)`, `Field::nullable(name, type)` | `Field{name, type, nullable}` | `sirius_field` | `Field { name, data_type, nullable }` | A plain aggregate. |
+| `Schema::create(std::vector<Field>)` | `Schema::create(std::span<const Field>)` | `sirius_schema_create` | `Schema::new(&[Field])` | Also rejects an empty field list. Rust uses `new`, not `try_new`. |
+| `schema.fields()` | `size()`, `field(index)` | `sirius_schema_field_count`, `sirius_schema_field` | `field_count()`, `field(index)` | `field` copies one field and can fail. |
+| `Relation` | `PlanNode` | `sirius_plan_node` | `PlanNode` | |
+| `Relation::scan(TableSource::parquet(name, files, schema), options)` | `PlanNode::scan_parquet(location, schema)` | `sirius_plan_scan_parquet` | `PlanNode::scan_parquet(location, &schema)` | One local file or one S3 object. No table name, file list, options or worker set. |
+| `relation.column(name)` | `node.column(index)` | `sirius_expression_column` | `node.column(index)` | A zero-based position, not a name. |
+| `Expression::literal(Value)` | `Expression::literal_int64(value)`, `literal_boolean(value)` | `sirius_expression_literal_int64`, `sirius_expression_literal_boolean` | `Expression::literal_int64`, `literal_boolean` | One factory per type, each fallible. No `Value` type. |
+| `eq`, `ne`, `lt`, `le`, `gt`, `ge` | `compare(Comparison op, rhs)` | `sirius_expression_compare` | `compare(op, &rhs)` | Booleans compare only with `equal` and `not_equal`. |
+| `expression.type()` | `type()`, `nullable()` | `sirius_expression_type`, `sirius_expression_nullable` | `data_type()`, `nullable()` | `nullable()` has no entry in the book's table. |
+| `relation.filter(predicate)` | `node.filter(predicate)` | `sirius_plan_filter` | `node.filter(&predicate)` | Same. |
+| `NodeKind`, `kind()` | `PlanNodeKind { parquet_scan, filter }`, `kind()` | `sirius_plan_node_kind`, `sirius_plan_node_get_kind` | `PlanNodeKind { ParquetScan, Filter }`, `kind()` | |
+| `children()` | `input()`, an optional node | `sirius_plan_node_input` | `input()` | One input per node. |
+| `Plan::from_root(root, output = "result")` | `Plan::from_root(root)` | `sirius_plan_from_root` | `Plan::from_root(&root)` | Takes the root as it is: no `Output` is added and only a null root is refused. |
+| `plan.terminals()` | `plan.root()` | `sirius_plan_root` | `plan.root()` | A plan has one root. |
+| `plan.explain(options)` | `plan.describe()` | `sirius_plan_describe` | `plan.describe()` | No options. C++ returns `std::expected<std::string, Error>`. |
+| `Context::create(config)` returns a move-only `Context` | `std::expected<std::unique_ptr<Context>, Error>` | `sirius_context_create` | none | The merged `Context` is neither copyable nor movable. |
+| Builder setters consume the builder and cannot fail | `ObjectStoreConfigBuilder::with_*` are `const` and fallible | `sirius_object_store_config_builder_with_*` | none | The context builder has no setter yet. |
+
+### Merged on main, with no counterpart in the design
+
+| Merged | C | C++ | Rust | What it does |
+|---|---|---|---|---|
+| Substrait import | `sirius_plan_from_substrait(data, size, &plan, &error)` | `Plan::from_substrait(std::span<const std::uint8_t>)` | `Plan::try_from_substrait(&[u8])` | Translates a serialized Substrait plan into a `Plan` through the public builder. No source is opened and no context is needed. It reads one `ReadRel` over a local Parquet file and `FilterRel` with comparison filters; the encoded plan is at most 16 MiB. A malformed or unsupported plan is `invalid_argument`. The design has a separate adapter with options instead ([Substrait](../part-4/05-plans-from-other-systems.md#substrait)). |
+| S3 scan locations | `sirius_plan_scan_parquet` | `PlanNode::scan_parquet` | `PlanNode::scan_parquet` | The location is a local path or `s3://bucket/key`, one literal object, stored as given. `?` and `#` are refused, and any other URI scheme is refused. A description prints an S3 location as `s3://<redacted>`. |
+| Object-store configuration | `sirius_object_store_config_builder_*`, `sirius_object_store_config` | `ObjectStoreConfigBuilder`, `ObjectStoreConfig` | none in the `sirius` crate | An immutable, validated set of the settings of one store: endpoint, region, access key, secret key, session token, CA bundle path, transport and signing mode. |
+| Object-store registry | `sirius_object_store_registry_create`, `sirius_object_store_registry_with_store` | `ObjectStoreRegistry`, `with_store(uri_prefix, config)` | none in the `sirius` crate | An immutable list of URI prefixes and their configurations. `with_store` returns a new registry. No engine API reads a registry yet ([open question 37](open-questions.md#37-remote-source-settings-and-credentials)). |
+
+[C plan header](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius-c/plan/plan.h) · [C++ plan header](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius/plan/plan.hpp) · [Rust plan builder](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/rust/crates/sirius-plan-builder/src/lib.rs) · [Object-store headers](https://github.com/sirius-db/sirius/tree/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius/object_store)
+
+### The typed-plan stack
+
+*In the typed-plan stack, not in main.* The stack is a series of branches on top of the merged
+builder (`stacked/tp-*`; this page describes `stacked/tp-recorded-stages` at `05742c35b`, and
+`stacked/tp-query-group` at `c94edfd80` for the query group). It adds 38 C calls to
+`<sirius-c/plan/plan.h>`, with C++ wrappers over them in `<sirius/plan/plan.hpp>`
+(`PlanNode::hash_join` goes through `sirius_plan_hash_join_merged`), four types, and
+an internal lowering of an instance plan to engine operators. It states all 22 TPC-H queries as
+stages on four workers. It is under review, its branches are about to be reordered, and a few C
+signatures may change: take the names below as the current ones, and the header as the
+reference for parameters.
+
+The stack follows the rules of the merged API: C first with a C++ wrapper for every call,
+immutable reference-counted handles, a status with an optional diagnostic, `std::expected`,
+construction without a context or I/O and with an explicit schema, scoped expressions, no
+implicit conversion, three-valued nulls, columns and keys by position, one error code. Where it
+differs from this book's design, the chapters of Part II say so under *Implemented today*:
+[the ownership rule](../part-2/01-everything-in-the-plan.md#implemented-today),
+[workers](../part-2/02-workers-and-distribution.md#implemented-today),
+[exchanges](../part-2/03-exchanges.md#implemented-today),
+[stages](../part-2/04-stages-and-bindings.md#implemented-today),
+[runtime filters](../part-2/05-runtime-filters.md#implemented-today),
+[adaptive plans](../part-2/06-adaptive-plans.md#implemented-today),
+[validation](../part-2/07-validation.md#implemented-today) and
+[StarRocks](../part-4/02-starrocks.md#implemented-today).
+
+Four more differences belong to no chapter:
+
+- **Rust.** Only the raw `sirius-sys` bindings are regenerated. The safe builder
+  (`sirius-plan-builder`) is unchanged, and its `PlanNodeKind` has the two members of main.
+- **Functions are calls.** LIKE, year and substring are entry points of their own; there is no
+  `Expression::call` and no `Registry`.
+- **A raw handle.** `Plan::c_plan()` returns the C handle. No C++ wrapper on main gives one out;
+  the Rust builder has a hidden `Plan::into_raw`.
+- **Comments.** Three C++ comments disagree with the C header (string comparisons, the types a
+  measure reads, the scope of a scan's filter), and the file comment of the C header still
+  describes the first subset. This page follows the C header.
+
+### Status of each part
+
+One row per group of this page. *C call* is the stack's or main's entry point; the C++ wrapper
+has the same name without the prefix unless the row says otherwise.
+
+| Section | Book | Status | C call | Difference from the design |
+|---|---|---|---|---|
+| [Errors](#errors) | Configuration and context codes, `invalid_argument`, `internal_error`, `allocation_failure` | main | `sirius_status` | |
+| | `invalid_plan`, `unsupported`, `binding_mismatch`, `transport`, `execution`, `source_mismatch`, `cancelled`, `runtime_unavailable`, `PlanLocation` | planned | | Main and the stack report every construction error as `invalid_argument`. The stack's lowering reports through C++ exceptions inside the engine. |
+| [Configuration](#configuration) | Default builder, `from_yaml`, `build` | main | `sirius_context_config_builder_*` | |
+| | `with_devices`, `with_memory`, `with_transport` | planned | | |
+| [Context](#context-and-endpoint) | `Context::create` | main | `sirius_context_create` | See [Book names and merged names](#book-names-and-merged-names). |
+| | `devices`, `device_endpoints`, `check`, `prepare`, `Endpoint` | planned | | |
+| [Types](#types-schemas-and-values) | `boolean`, `int64`, `Field`, `Schema::create` | main | `sirius_schema_create` | See [Book names and merged names](#book-names-and-merged-names). |
+| | `int32`, `float64`, `string` | stack | `SIRIUS_TYPE_INT32`, `SIRIUS_TYPE_FLOAT64`, `SIRIUS_TYPE_STRING` | Enumerators, as on main. |
+| | `date32` | stack | `SIRIUS_TYPE_DATE` | Named `date`: days since 1970-01-01. |
+| | Other integers, `float32`, `decimal`, `timestamp`, `list`, `struct_of`, state types, `Value`, `Schema::from_arrow` | planned | | Literals are one call per type. |
+| [Record batches](#record-batches-and-arrow), [Registry](#registry) | All | planned | | |
+| [Expressions](#expressions) | `column`, `literal` of Int64 and Boolean, the six comparisons, `type()` | main | `sirius_expression_column`, `sirius_expression_literal_int64`, `sirius_expression_literal_boolean`, `sirius_expression_compare` | See [Book names and merged names](#book-names-and-merged-names). In the stack Int32, Float64, Date and String also compare, strings by byte order. |
+| | `literal` of other types, `Value::null(type)` | stack | `sirius_expression_literal_int32`, `sirius_expression_literal_float64`, `sirius_expression_literal_date`, `sirius_expression_literal_string`, `sirius_expression_literal_null` | A date literal is a day count. A non-finite Float64 literal is refused. |
+| | `and_`, `or_`, `not_` | stack | `sirius_expression_logical`, `sirius_expression_not` | Same names in C++. |
+| | `add`, `sub`, `mul`, `div` | stack | `sirius_expression_arithmetic` | C++ `add`, `subtract`, `multiply`, `divide`. Int64 or Float64 operands; only Float64 divides. |
+| | `cast(type)` | stack | `sirius_expression_cast` | Only Int32 or Int64 to Float64. |
+| | `is_null()` | stack | `sirius_expression_is_null` | Also `sirius_expression_is_not_null`. |
+| | `Expression::call`, `call_in`, `determinism()` | planned | | The stack has `sirius_expression_like`, `sirius_expression_year`, `sirius_expression_substring` and `sirius_expression_case` instead ([below](#in-the-stack-with-no-entry-in-the-design)). |
+| | `named(name)` | stack | `sirius_named_expression` | A struct of an expression and a name; no `named()` method. |
+| | `SortKey::asc`, `SortKey::desc`, `nulls_first()` | stack | `sirius_sort_key` | A struct of a column position, a direction and the place of nulls. Nulls last by default. |
+| | `pass_through` | planned | | |
+| [Measures](#measures) | `count_star`, `count`, `sum`, `avg`, `min`, `max` | stack | `sirius_measure` | A struct of a function, an input column position and a name; the design's measure takes an expression. `sum`, `min` and `max` read Int64 or Float64, `avg` Float64. |
+| | `count_distinct`, `stddev_samp`, `Ranking`, [grouping sets](#grouping-sets) | planned | | |
+| [Worker sets](#worker-sets-and-sources) | `WorkerSet::create`, `at` | stack | `sirius_worker_set_create`, `sirius_worker_set_size` | `at` returns `Worker{set, index}`, which holds the set handle, not `WorkerRef` with a name. |
+| | `WorkerSet::local`, `unsized`, `name` | planned | | Every set in the stack is sized. |
+| | `Shards::splits`, `Split` | stack | `sirius_plan_scan_parquet_splits`, `sirius_scan_split` | A factory and a node kind of its own. A split is a path, an offset and a length, of a local file; the range is required. The scan also takes the runtime filters it applies. |
+| | Other `Shards`, `TableSource`, `DataFile`, `SplitManifest`, `ScanOptions` | planned | | |
+| [Leaves](#leaves) | `Relation::scan` | main | `sirius_plan_scan_parquet` | One file or S3 object. The stack's lowering does not run this scan. |
+| | `Relation::exchange_source` | stack | `sirius_plan_exchange_source` | Takes an id, a schema, a sender set and the display name of the sending stage; no `Exchange` argument. The id is a plain 32-bit number. |
+| | `Relation::input`, `Relation::values` | planned | | |
+| [Facts](#facts) | `schema()` | main | `sirius_plan_node_schema` | |
+| | `workers()`, `distribution()`, `determinism()`, `side_effects()` | planned | | No node of the stack carries a set or a distribution. |
+| [Relational](#relational) | `filter` | main | `sirius_plan_filter` | |
+| | `project` | stack | `sirius_plan_project` | |
+| | `aggregate`, `aggregate_partial`, `aggregate_final` | stack | `sirius_plan_aggregate` with `SIRIUS_AGGREGATE_SINGLE`, `SIRIUS_AGGREGATE_PARTIAL`, `SIRIUS_AGGREGATE_FINAL` | One call with a phase. The final phase takes keys and measures again, each measure with the position of its state. States are plain columns. |
+| | `aggregate_combine`, the grouping-set forms | planned | | |
+| | `join` | stack | `sirius_plan_hash_join`, `sirius_plan_nested_loop_join` | Two node kinds. See [Joins](#joins) below. |
+| | `sort` | stack | `sirius_plan_sort` | |
+| | `top_n(n, keys)` | stack | `sirius_plan_top_n` | C++ `top_n(keys, limit)`. |
+| | `top_n_per_key`, `limit`, the window forms, `union_all`, `repeat`, `choose` | planned | | `Expression::choose` in the stack is a CASE expression. |
+| [Terminals and runtime values](#distribution-terminals-and-runtime-values) | `exchange(Exchange)` | planned | | The stack has only the two halves. |
+| | `exchange_sink` | stack | `sirius_plan_exchange_sink` | Takes a 32-bit id, the routing and the display name of the receiving stage. |
+| | `output(name)` | stack | `sirius_plan_output` | |
+| | `build_runtime_filter`, `apply_runtime_filter` | planned as nodes | `sirius_runtime_filter` | In the stack a descriptor `{id, column, flags}` on a hash join and on a split scan. |
+| | `observe` | planned | | |
+| [Joins](#joins) | `JoinType` | stack | `SIRIUS_JOIN_INNER`, `SIRIUS_JOIN_LEFT_SEMI`, `SIRIUS_JOIN_LEFT_OUTER`, `SIRIUS_JOIN_RIGHT_SEMI`, `SIRIUS_JOIN_RIGHT_ANTI`, `SIRIUS_JOIN_RIGHT_OUTER`, `SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI` | C++ `left_outer` and `right_outer` for the design's `left` and `right`. No `full`, `left_anti` or `mark`. |
+| | `JoinOn`, `JoinKey::null_safe`, `JoinScope`, `JoinOptions`, `BuildSide` | planned | | Keys are two lists of positions. The second input always builds. A condition beyond the keys is a filter above the join. |
+| [Exchanges](#exchanges) | `Exchange::gather`, `hash`, `broadcast` | stack | `sirius_exchange` with `SIRIUS_EXCHANGE_GATHER`, `SIRIUS_EXCHANGE_HASH`, `SIRIUS_EXCHANGE_BROADCAST` | Keys by position. No `GatherOrder`, `Partitions`, `HashScheme` or `NullRouting`. |
+| | `range`, `round_robin`, `forward`, `decided_by`, `Durability` | planned | | |
+| [Runtime values](#runtime-values) | `RuntimeFilter` as a handle, `RuntimeFilterSpec`, `WaitPolicy`, `merge_to`, `value_sink`, `value_source`, `Statistics`, `Boundaries`, `Decision`, `Assignment` | planned | | The stack's `RuntimeFilter` is the descriptor above; its merge is `sirius_runtime_filter_merge` (C++ `FilterMerge`). |
+| [Plan](#plan) | `Plan::from_root`, `explain` | main | `sirius_plan_from_root`, `sirius_plan_describe` | See [Book names and merged names](#book-names-and-merged-names). |
+| | `Plan::create_instance` | stack | `sirius_plan_create_instance` | One terminal, a stage name, a worker set and a worker index; no value sinks. C++ `create_instance(stage, worker, terminal)`. |
+| | `form()` | stack | `sirius_plan_is_instance`, `sirius_plan_instance_worker` | C++ `Plan::worker()`, an optional index. |
+| | `Plan::create`, `fingerprint`, `worker_sets`, `inputs`, `stages`, `to_mermaid` | planned | | |
+| [Node view](#node-view) | `kind()`, `children()` | main | `sirius_plan_node_get_kind`, `sirius_plan_node_input` | The stack adds ten node kinds and `sirius_plan_node_build_input` for the second input of a join. |
+| [Rewrites](#rewrites) | All | planned | | A scan predicate is a builder call in the stack ([below](#in-the-stack-with-no-entry-in-the-design)). |
+| [Bindings, preparation and execution](#bindings-preparation-and-execution) | All | planned | | Internal in the stack: `sirius::plan::instance_bindings`, `lower_instance_plan`, `lower_worker_plans`, a streaming fragment with `build()` and `run()`, and on `stacked/tp-query-group` `start()`, `wait()` and a query group. |
+| [Velox adapter](#velox-adapter-siriusvelox) | All | planned | | |
+
+### In the stack, with no entry in the design
+
+The first six are statements of a plan that this book has no node for; the
+[node catalog](node-catalog.md#in-the-typed-plan-stack-with-no-node-here) describes each.
+
+| C call | C++ | What it states |
+|---|---|---|
+| `sirius_plan_scan_predicate` | `PlanNode::scan_predicate(predicate)` | A split scan that applies a predicate itself and returns only the matching rows. |
+| `sirius_plan_aggregate_having` | `PlanNode::having(predicate)` | The HAVING of the query on a partial aggregate, which may then drop a group early. |
+| `sirius_plan_hash_join_count` | `PlanNode::hash_join_count(...)` | A join that returns each build key with the number of probe rows that match it. |
+| `sirius_plan_hash_join_merged`, `sirius_runtime_filter_merge` | `PlanNode::hash_join(..., filters, FilterMerge)` | A hash join whose runtime filters are merged across the workers of its stage. |
+| `sirius_plan_exchange_source_shared` | `PlanNode::exchange_source(..., shared = true)` | An exchange that more than one source reads. |
+| `SIRIUS_RUNTIME_FILTER_QUERY` | `RuntimeFilter::flags` | A runtime filter whose join and scan are in different stages of one worker. |
+| `SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI` | `JoinType::null_aware_left_anti` | SQL's NOT IN, over a build input that every worker reads whole. The design states it as a `mark` join and a filter. |
+| `sirius_plan_nested_loop_join` | `PlanNode::nested_loop_join(build)` | An inner join without keys, as a node kind of its own. In the design a `Join` without key pairs. |
+| `sirius_expression_case` | `Expression::choose(then, otherwise)` | CASE with one condition. |
+| `sirius_expression_like`, `sirius_expression_year`, `sirius_expression_substring` | `like(pattern)`, `year()`, `substring(start, length)` | Functions as calls of their own. |
+| `sirius_expression_is_not_null` | `is_not_null()` | The design writes `is_null()` and `not_()`. |
+| `sirius_plan_node_build_input`, `sirius_worker_set_size`, `sirius_plan_is_instance`, `sirius_plan_instance_worker` | `build_input()`, `WorkerSet::size()`, `Plan::worker()` | Inspection. |
+| none | `Plan::c_plan()` | The raw C handle of a plan. |
 
 ## Shared conventions
 
@@ -98,8 +280,8 @@ enum of its layer, and `sirius::Error` wraps all five
 | `malformed_yaml` | `ConfigError::MalformedYaml` | The YAML did not parse. |
 | `invalid_configuration` | `ConfigError::InvalidConfiguration` | The configuration is not valid. |
 | `allocation_failure` | `AllocationFailure`, in every enum | |
-| `invalid_argument` | `ConfigError::InvalidPath` from `from_yaml`; `Unexpected` everywhere else | |
-| `internal_error` | `Unexpected`, in every enum | |
+| `invalid_argument` | `ConfigError::InvalidPath` from `from_yaml`; `Unexpected` everywhere else | The merged `PlanError` has a variant of its own, `InvalidArgument(String)`: it is the code of every plan construction error today. |
+| `internal_error` | `Unexpected`, in every enum | The merged `PlanError` maps it to `Internal(String)`. |
 | `context_initialization` | `ContextError::Initialization` | `Context::create` failed: hardware resolution or engine initialization. Also returned while an engine is alive in this process, including one kept alive only by prepared plans, executions or batches, one still shutting down, and an unavailable engine that a handle still holds ([How long a context lives](../part-1/03-context-and-session.md#how-long-a-context-lives)). |
 | `invalid_plan` | `PlanError::Invalid` | Construction or validation failed: structure, scope, type, distribution, or a name the registry does not know. |
 | `unsupported` | `PrepareError::Unsupported` | A valid plan this engine build cannot run (`check`, `prepare`), or that the bound devices cannot run (`prepare`), including an explicit property the engine cannot honor. Never replanned and never run elsewhere. |
@@ -137,6 +319,15 @@ enum ContextError {
 enum PlanError {
     Invalid { message: String, location: Option<PlanLocation> },
     AllocationFailure,
+    Unexpected { status: u32, message: String },
+}
+
+// Merged today, in the `sirius-plan-builder` crate. It has no `Invalid` and no location.
+#[non_exhaustive]
+enum PlanError {
+    InvalidArgument(String),
+    AllocationFailure(String),
+    Internal(String),
     Unexpected { status: u32, message: String },
 }
 

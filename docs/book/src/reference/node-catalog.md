@@ -9,34 +9,41 @@ properties and builder call. For how the current engine executes a stage, see
 The **Inputs** column gives each input's contract. **S** (streaming) means the node works batch by
 batch; **B** (blocking) means it needs the complete input on its worker before it produces output.
 
-| Node | Group | Inputs | Created by |
-|---|---|---|---|
-| [`Scan`](#scan) | leaf | none | `Relation::scan` |
-| [`Input`](#input) | leaf | none | `Relation::input` |
-| [`Values`](#values) | leaf | none | `Relation::values` |
-| [`ExchangeSource`](#exchangesource) | leaf | none | `rewrite::split`, `Relation::exchange_source` |
-| [`Output`](#output) | terminal | S | `Relation::output`, `Plan::from_root` |
-| [`ExchangeSink`](#exchangesink) | terminal | S | `rewrite::split`, `Relation::exchange_sink` |
-| [`ValueSink` / `ValueSource`](#valuesink-and-valuesource) | value terminal / value leaf | value | `rewrite::split`, `RuntimeFilter::value_sink`, `RuntimeFilter::value_source` |
-| [`Filter`](#filter) | relational | S | `Relation::filter` |
-| [`Project`](#project) | relational | S | `Relation::project` |
-| [`Aggregate`](#aggregate) | relational | S (single, partial), B per group (combine, final) | `aggregate`, `aggregate_sets`, `aggregate_partial`, `aggregate_partial_sets`, `aggregate_combine`, `aggregate_final` |
-| [`Join`](#join) | relational | probe S, build B (+ value for a co-partitioned `mark` with a plain key pair) | `Relation::join` |
-| [`Sort`](#sort) | relational | B | `Relation::sort` |
-| [`TopN`](#topn) | relational | B | `Relation::top_n`, `Relation::top_n_per_key` |
-| [`Limit`](#limit) | relational | S, or B when the input is sorted | `Relation::limit` |
-| [`Window`](#window) | relational | B | `window_whole`, `window_ranking`, `window_running` |
-| [`Union`](#union) | relational | k x S | `Relation::union_all` |
-| [`Repeat`](#repeat) | relational | S | `Relation::repeat` |
-| [`Choose`](#choose) | relational | k x S + value | `Relation::choose` |
-| [`Exchange`](#exchange) | distribution | S | `Relation::exchange` |
-| [`RuntimeFilterBuild`](#runtimefilterbuild) | runtime value | S | `Relation::build_runtime_filter` |
-| [`RuntimeFilterApply`](#runtimefilterapply) | runtime value | S + value | `Relation::apply_runtime_filter` |
-| [`ValueExchange`](#valueexchange) | runtime value | values | `RuntimeFilter::merge_to`, `Statistics::merge_to`, `Decision::merge_to`, `Assignment::merge_to` |
-| [`Observe`](#observe) | runtime value | S | `Relation::observe` |
-| [`ComputeBoundaries`](#computeboundaries) | runtime value | value | `Boundaries::from_sample` |
-| [`Decide`](#decide) | runtime value | value | `Decision::threshold`, `Decision::partition_count` |
-| [`AssignPartitions`](#assignpartitions) | runtime value | value | `Assignment::balanced` |
+The **Status** column says where a node exists: **main** is upstream `main` at `3892b423`,
+**stack** is the typed-plan stack, which is not in main, and **planned** is this book only
+([API at a glance](api-at-a-glance.md#implementation-status)). An entry below describes the
+proposed node; where the stack's node differs, the chapters of Part II say so under
+*Implemented today*. The stack also states six things that have no node here
+([below](#in-the-typed-plan-stack-with-no-node-here)).
+
+| Node | Group | Inputs | Created by | Status | Implemented as |
+|---|---|---|---|---|---|
+| [`Scan`](#scan) | leaf | none | `Relation::scan` | main, stack | Main: `sirius_plan_scan_parquet`, one local file or S3 object. Stack: `sirius_plan_scan_parquet_splits`, the `splits` shard kind, as a node kind of its own. |
+| [`Input`](#input) | leaf | none | `Relation::input` | planned |  |
+| [`Values`](#values) | leaf | none | `Relation::values` | planned |  |
+| [`ExchangeSource`](#exchangesource) | leaf | none | `rewrite::split`, `Relation::exchange_source` | stack | `sirius_plan_exchange_source`; no exchange description. |
+| [`Output`](#output) | terminal | S | `Relation::output`, `Plan::from_root` | stack | `sirius_plan_output`. |
+| [`ExchangeSink`](#exchangesink) | terminal | S | `rewrite::split`, `Relation::exchange_sink` | stack | `sirius_plan_exchange_sink`. |
+| [`ValueSink` / `ValueSource`](#valuesink-and-valuesource) | value terminal / value leaf | value | `rewrite::split`, `RuntimeFilter::value_sink`, `RuntimeFilter::value_source` | planned | The stack reaches other stages of one worker with `SIRIUS_RUNTIME_FILTER_QUERY`. |
+| [`Filter`](#filter) | relational | S | `Relation::filter` | main | `sirius_plan_filter`. |
+| [`Project`](#project) | relational | S | `Relation::project` | stack | `sirius_plan_project`. |
+| [`Aggregate`](#aggregate) | relational | S (single, partial), B per group (combine, final) | `aggregate`, `aggregate_sets`, `aggregate_partial`, `aggregate_partial_sets`, `aggregate_combine`, `aggregate_final` | stack | `sirius_plan_aggregate`: single, partial and final. Combine and grouping sets are planned. |
+| [`Join`](#join) | relational | probe S, build B (+ value for a co-partitioned `mark` with a plain key pair) | `Relation::join` | stack | `sirius_plan_hash_join` with key pairs; `sirius_plan_nested_loop_join` without, inner only, a node kind of its own. |
+| [`Sort`](#sort) | relational | B | `Relation::sort` | stack | `sirius_plan_sort`. |
+| [`TopN`](#topn) | relational | B | `Relation::top_n`, `Relation::top_n_per_key` | stack | `sirius_plan_top_n`; no per-key form. |
+| [`Limit`](#limit) | relational | S, or B when the input is sorted | `Relation::limit` | planned |  |
+| [`Window`](#window) | relational | B | `window_whole`, `window_ranking`, `window_running` | planned |  |
+| [`Union`](#union) | relational | k x S | `Relation::union_all` | planned |  |
+| [`Repeat`](#repeat) | relational | S | `Relation::repeat` | planned |  |
+| [`Choose`](#choose) | relational | k x S + value | `Relation::choose` | planned |  |
+| [`Exchange`](#exchange) | distribution | S | `Relation::exchange` | planned | The stack has only the sink and the source. |
+| [`RuntimeFilterBuild`](#runtimefilterbuild) | runtime value | S | `Relation::build_runtime_filter` | planned | In the stack a property of a hash join (`sirius_runtime_filter`). |
+| [`RuntimeFilterApply`](#runtimefilterapply) | runtime value | S + value | `Relation::apply_runtime_filter` | planned | In the stack a property of a split scan (`sirius_runtime_filter`). |
+| [`ValueExchange`](#valueexchange) | runtime value | values | `RuntimeFilter::merge_to`, `Statistics::merge_to`, `Decision::merge_to`, `Assignment::merge_to` | planned | In the stack `sirius_runtime_filter_merge` on a hash join. |
+| [`Observe`](#observe) | runtime value | S | `Relation::observe` | planned |  |
+| [`ComputeBoundaries`](#computeboundaries) | runtime value | value | `Boundaries::from_sample` | planned |  |
+| [`Decide`](#decide) | runtime value | value | `Decision::threshold`, `Decision::partition_count` | planned |  |
+| [`AssignPartitions`](#assignpartitions) | runtime value | value | `Assignment::balanced` | planned |  |
 
 ## Edges, facts and ids
 
@@ -917,3 +924,99 @@ and fails with `source_mismatch` ([Scan](#scan)).
 | # | Invariant | Why |
 |---|---|---|
 | V25 | Peers agree (see [Protocol facts](#protocol-facts)) at start. | Workers with different plans would route rows differently. |
+
+## In the typed-plan stack, with no node here
+
+*In the typed-plan stack, not in main.* The stack states six things that this catalog has no
+node for. Each is a call of `<sirius-c/plan/plan.h>` on `stacked/tp-recorded-stages`; the names
+and parameters may change while the stack is under review
+([API at a glance](api-at-a-glance.md#the-typed-plan-stack)).
+
+### `sirius_plan_scan_predicate`
+
+C++ `PlanNode::scan_predicate(predicate)`.
+
+- **States:** a split scan that applies a predicate itself. It reads no row group that the
+  file's statistics rule out and returns only the rows for which the predicate is true. The
+  result is a scan of the same splits, schema and runtime filters.
+- **Accepts:** terms joined by AND. A term compares one column with one literal of the column's
+  type, by any comparison, or is an IN list: equalities of one column with literals, joined by
+  OR. Literals are not null. Column types are Int64, Int32, Float64, Date and String. Anything
+  else is refused and stays a `Filter` over the scan.
+- **Nearest in the design:** the `pushed=` property of a [`Scan`](#scan), which
+  `rewrite::push_filters_into_scans` sets. That is a pruning hint, exact only while the `Filter`
+  above it is kept. Here the scan is exact and no `Filter` remains.
+
+### `sirius_plan_aggregate_having`
+
+C++ `PlanNode::having(predicate)`.
+
+- **States:** the HAVING of the query on a partial aggregate that has at least one key. The
+  result is that partial aggregate with one more property: it may leave out a group for which
+  the predicate is not true, where it has every row of the group in one batch of its input.
+- **Host obligation:** no group of the aggregate has rows in two files of the split scan it
+  reads, over the splits of every worker of its stage. Nothing checks it.
+- **What the engine does:** it knows a group whole where an Int64 or Int32 key lies inside the
+  key range of one row group and the row groups of each file hold key ranges that meet at most
+  at their ends, which it reads from the Parquet footers. Any other group stays, and so does
+  every group whose state is not its value: an average, or a sum of an Int64 column. The plan
+  still merges the states in a final aggregate and filters them by the predicate, so the result
+  does not depend on what was dropped.
+- **Nearest in the design:** none. It is a host-certified fact
+  ([open question 13](open-questions.md#13-hints-and-certified-properties)).
+
+### `sirius_plan_hash_join_count`
+
+C++ `PlanNode::hash_join_count(build, probe_keys, build_keys, count_name)`.
+
+- **States:** for each key of the second input, the build side, the number of rows of the first
+  input, the probe side, that match it. There is one key pair. The output is the build key
+  column and an Int64 count that is never null and is 0 where no probe row matches. It is the
+  count of the probe key by the build key over a right outer join, from the join alone.
+- **Host obligation:** on a stage of several workers an exchange hashed both inputs on the key.
+  Nothing checks it.
+- **Rules:** the two sides are not swapped, and the join builds no runtime filter.
+- **Nearest in the design:** a right outer [`Join`](#join) under an [`Aggregate`](#aggregate)
+  with a count.
+
+### `sirius_plan_hash_join_merged`
+
+With `sirius_runtime_filter_merge`. C++ `PlanNode::hash_join(..., filters, FilterMerge)`.
+
+- **States:** a hash join whose runtime filters are merged across the workers of its stage.
+  Each worker builds a Bloom filter of one size from its share of the build input, and every
+  worker's scans apply the union. It is for a build input that an exchange hashed across the
+  workers, where a worker's own filter lacks the keys of the others.
+- **The merge:** `exchange_id` is the first of the exchange numbers the merge takes, one for
+  each key position the join's filters name; no exchange of the query and no other merge uses
+  them. `build_rows` is the number of rows of the build input over all workers, which sizes the
+  filters. Every worker states the same merge.
+- **Nearest in the design:** [`RuntimeFilterBuild`](#runtimefilterbuild), a
+  [`ValueExchange`](#valueexchange) in mode `merge`, and `BloomGeometry::sized_by`. The design
+  observes the row count; here the host states it.
+
+### `sirius_plan_exchange_source_shared`
+
+C++ `PlanNode::exchange_source(..., shared = true)`.
+
+- **States:** an exchange source of an exchange that more than one source reads. Each of them
+  reads every row that the exchange brings its worker, one time, and the rows cross the exchange
+  one time.
+- **Rules:** the sources are in one stage, or in stages that the same workers run. Every source
+  of the exchange is made by this call, with the same columns and senders. No runtime filter of
+  the query crosses the exchange.
+- **What the engine does:** one exchange source that is the definition of a CTE, and one CTE
+  scan for each reader.
+- **Nearest in the design:** a shared node, printed `#A` and `Ref #A`
+  ([open question 10](open-questions.md#10-shared-subplans-and-multicast)).
+
+### `SIRIUS_RUNTIME_FILTER_QUERY`
+
+A bit of `sirius_runtime_filter.flags`. C++ `RuntimeFilter::flags`.
+
+- **States:** the filter id names one filter of the query, not of one instance plan. The hash
+  join that builds it and a scan that applies it can be in different stages of one worker: the
+  scan's stage sends, through one or more exchanges, into the join's probe input. Both ends set
+  the bit.
+- **Nearest in the design:** a [`ValueSink` and `ValueSource`](#valuesink-and-valuesource) pair.
+  Those can reach another worker set; this reaches other stages of the same worker only.

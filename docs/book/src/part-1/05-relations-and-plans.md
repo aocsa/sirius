@@ -92,8 +92,17 @@ Two rules govern URIs:
 Use absolute URIs when a plan spans processes. With a relative path, processes started in
 different directories compute the same fingerprint but open different files.
 
+The merged scan, `PlanNode::scan_parquet(location, schema)`, follows both rules for its one
+location. A name without a URI scheme is a local path. The only URI it accepts is
+`s3://bucket/key`, which names one literal object: percent sequences are not decoded, and a
+`?` or a `#` is refused. Any other scheme is an error, not a local path. The location is
+stored as given, and a plan description prints an S3 location as `s3://<redacted>`.
+
 Where the endpoint, region and credentials of a remote location live is
 [open question 37](../reference/open-questions.md#37-remote-source-settings-and-credentials).
+Upstream has since merged an object-store configuration and a registry that maps URI prefixes
+to configurations, in C and C++. A merged scan takes no credentials and no configuration
+reference, and no engine API reads a registry yet.
 
 ### The source check
 
@@ -317,6 +326,10 @@ Each relation factory already checked its own node: scopes, types, unique names.
 and its general form `Plan::create` (below) check the graph: it is acyclic, output and input names
 are unique, and every node's requirements on its input hold.
 [Validation](../part-2/07-validation.md#the-invariants) lists all the invariants.
+
+The merged `Plan::from_root` does less. It takes the root as it is, adds no `Output`, and
+checks only that the root is not null: each merged factory has already checked its own node,
+and a plan of one scan and filters has no rule that spans nodes.
 
 ## Fingerprints
 

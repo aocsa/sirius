@@ -44,7 +44,7 @@ nullable field with a `?` after its type, `name type?`
 ([Plan notation](../reference/plan-notation.md#body)).
 
 A `Schema` is an ordered list of fields. `Schema::create` rejects an empty name and a duplicate
-name.
+name. The merged `Schema::create` also rejects an empty field list.
 
 Sirius never guesses a schema: every table source and every input takes an explicit one. Here is
 the `lineitem` table of the running example, with every field required:
@@ -193,6 +193,9 @@ product has scale 4. Every expression knows its result type; ask with `type()` i
 Comparisons use `eq`, `ne`, `lt`, `le`, `gt` and `ge`. Each takes two operands of the same type
 and returns a boolean. Booleans combine with `and_`, `or_` and `not_` (`and`, `or` and `not` in
 Rust).
+
+The merged builders have one call for the six, `compare(op, rhs)`, and refuse the four ordering
+comparisons on Boolean operands: a Boolean supports only equality and inequality.
 
 Here are two predicates over `lineitem`:
 

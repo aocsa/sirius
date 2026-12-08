@@ -490,3 +490,39 @@ The consumer binds the carried rows as a
 between two tasks is a host-carried edge
 ([Bolt under Spark](../part-4/05-plans-from-other-systems.md#one-task-at-a-time-bolt-under-spark)),
 and so are the edges of [StarRocks's first step](../part-4/02-starrocks.md#getting-there).
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+The stack implements the path of
+[Open plans](#open-plans-authoring-stages-and-instances-directly) and nothing else of this
+chapter. `sirius_plan_create_instance` makes the plan that one worker of a set runs for one
+stage; its terminal is a `sirius_plan_exchange_sink` or a `sirius_plan_output`, and its leaves
+are `sirius_plan_exchange_source` nodes or split scans. `sirius_plan_is_instance` and
+`sirius_plan_instance_worker` read it back. Differences from this chapter:
+
+- **Stages are declared.** The host writes one plan per stage instance and gives display names:
+  the sink names the stage that receives, the source the stage that sends, and the instance plan
+  its own stage. Nothing is derived by cutting a joined plan: there is no joined or split form,
+  no `rewrite::split`, `rewrite::instance` or `rewrite::join_stages`, and no `stages()`.
+- **One terminal.** An instance plan has one root, so a stage has one sink or one output, and no
+  value sinks.
+- **Nothing is checked across stages.** The two ends of an exchange agree by exchange id alone.
+  There is no fingerprint, no edge signature and no handshake at start (V25).
+- **Bindings are internal.** `sirius::plan::instance_bindings` gives, for each worker set by name,
+  the rank of each worker, where a rank is the exchange service's number for a process, plus the
+  exchange service and the host's number for the query. There is no `Endpoint`, `ExecutionId`,
+  `Bindings` or `Context::prepare`. A sender set that puts two workers on one rank is refused;
+  this chapter lets one endpoint host several workers.
+- **Preparing and running are internal.** `lower_instance_plan` lowers one stage to a streaming
+  fragment, and `lower_worker_plans` lowers every stage that one worker runs as one fragment,
+  which the engine admits once. The fragment has `build()` and `run()`. On
+  `stacked/tp-query-group` it also has `start()` and `wait()`, and each stage can instead be a
+  fragment that joins a query group: the engine admits the group once and stops its members
+  together ([open question 15](../reference/open-questions.md#15-one-context-per-process)).
+- **No host-carried edges.** There is no `Input` and no `Values` node. The stack starts with
+  exchanges that Sirius carries between open instance plans.

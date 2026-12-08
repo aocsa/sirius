@@ -157,7 +157,9 @@ from those chapters are the authority.
 ## Terminology rules
 
 A *worker* in the proposed IR is a logical slot bound to one GPU. Upstream distributed execution
-also uses *rank* for a participating process. The window function `rank` ranks rows.
+called a participating process a *rank* when this book was written and calls it a *worker* now:
+one process with one GPU. Chapters that still say rank mean that process. The window function
+`rank` ranks rows.
 
 A *stage* is part of a Sirius plan. *Fragment* refers to a unit in a host such as StarRocks or
 Velox, or to the engine's `exec::streaming_fragment`. A host may translate one fragment into a

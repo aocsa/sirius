@@ -7,23 +7,31 @@ with the variables already in scope. C++ examples use the book's `SIRIUS_TRY` ma
 an error from the enclosing function. Rust uses `?`.
 
 The examples illustrate the proposed API. For the subset available on upstream
-`main`, see [What exists upstream](introduction.md#what-exists-upstream).
+`main`, see [What exists upstream](introduction.md#what-exists-upstream). Where upstream has
+merged a call under another name or signature,
+[Book names and merged names](reference/api-at-a-glance.md#book-names-and-merged-names) gives
+both.
 
 ### Getting Sirius
 
-The public C++ configuration and context headers live under `<sirius/context/>`. Use C++23
+The public C++ headers live under `<sirius/>`: configuration and context in
+`<sirius/context/>`, plan construction in `<sirius/plan/plan.hpp>` and `<sirius/schema.hpp>`,
+and object-store configuration in `<sirius/object_store/>`. Use C++23
 and link the CMake target `sirius::sirius`, or `sirius::sirius_static` for a static build.
 The safe Rust crate is `sirius`. Its `ContextConfigBuilder::new()` returns a
-`Result`. The umbrella header `<sirius/sirius.hpp>` and `sirius::prelude::*` in the
-walkthroughs are proposed conveniences. [Public C++ API](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/api/index.md) · [Rust configuration example](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/rust/crates/sirius/examples/config.rs)
+`Result`, and it re-exports the plan builder of the `sirius-plan-builder` crate. The umbrella
+header `<sirius/sirius.hpp>` and `sirius::prelude::*` in the
+walkthroughs are proposed conveniences; neither exists upstream. [Public C++ API](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/api/index.md) · [Rust configuration example](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/rust/crates/sirius/examples/config.rs) · [Rust plan example](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/rust/crates/sirius/examples/plan.rs)
 
 Integrations that share an engine in one process need to link the same shared library. Two
 independently linked static copies can each have their own process-wide state.
 
 ### Results and errors
 
-The proposed C++ API uses `std::expected<T, Error>`. Match on the error code. The message is
-for the reader, and an error may also identify the node, stage or worker involved.
+The C++ API uses `std::expected<T, Error>`, as the merged headers do; `Result<T>` in the
+examples is the book's alias for it. Match on the error code. The message is for the reader.
+In the proposal an error may also identify the node, stage or worker involved; the merged
+`Error` holds a code and a message.
 
 Rust examples that stay in one layer return that layer's error type, for example
 `Result<Relation, PlanError>`. Code that crosses layers uses `sirius::Result<T>`.
@@ -44,7 +52,7 @@ the examples.
 
 | C++ | Rust | Rule |
 |---|---|---|
-| `X::create(...)`, `Plan::create_instance(...)` | `X::try_new(...)`, `Plan::try_new_instance(...)` | The proposed plan and context constructors use `try_new`. |
+| `X::create(...)`, `Plan::create_instance(...)` | `X::try_new(...)`, `Plan::try_new_instance(...)` | The proposed plan and context constructors use `try_new`. The merged Rust builder has `Schema::new(...)`, which returns a `Result`, and `Plan::try_from_substrait`. |
 | `ContextConfigBuilder{}` | `ContextConfigBuilder::new()?` | Creating the builder allocates, and Rust returns a failed allocation as an error. |
 | `JoinScope::create(...)` | `JoinScope::new(...)` | It cannot fail. |
 | `X::defaults()` | `X::default()` | The `Default` trait. |
@@ -55,7 +63,7 @@ the examples.
 | `truncated()` | `is_truncated()` | A predicate starts with `is_`. |
 | `reader.next()` returns an optional batch | `BatchReader` is an `Iterator` | A `for` loop reads it. |
 | `Result<T>` with the one `Error` | `Result<T, PlanError>` and so on; `sirius::Result<T>` across layers | One error enum per layer; see [Results and errors](#results-and-errors). |
-| `ErrorCode::invalid_plan` | `PlanError::Invalid { .. }` | The variant is the code. |
+| `ErrorCode::invalid_plan` | `PlanError::Invalid { .. }` | The variant is the code. The merged builders report every construction error as `ErrorCode::invalid_argument` and `PlanError::InvalidArgument(String)`. |
 | `error.location`, `error.worker` | `error.location()`, `error.worker()` | A field in C++, a method in Rust. |
 | `ReadPoll` with an `Error` alternative | `Result<ReadPoll, ExecutionError>` | A failure is the `Err` of a `Result`. |
 | `WriteFailure`, `TryWriteResult` | `WriteError`, `Result<(), TryWriteError>` | A failure is the `Err` of a `Result`. |
@@ -243,7 +251,7 @@ void inspect_filter(const sirius_plan_node* scan, const sirius_expression* predi
 Zero means success. A nonzero status is authoritative even if allocating a diagnostic failed.
 The node retains the inputs it needs. The caller owns the returned reference and releases it
 after use. The same retain/release pattern applies to expressions and plans.
-[C plan header](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include/sirius-c/plan/plan.h)
+[C plan header](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius-c/plan/plan.h)
 
 The engine context has a separate lifetime contract. Releasing the last engine owner and
 reporting `runtime_unavailable` after a fatal device failure are part of the proposed
