@@ -37,10 +37,14 @@
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
 
+#include <duckdb/common/serializer/binary_serializer.hpp>
+#include <duckdb/common/serializer/memory_stream.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/bound_result_modifier.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
+#include <duckdb/planner/table_filter_set.hpp>
 
 #include <algorithm>
 #include <array>
@@ -353,6 +357,54 @@ void check_filters_built(const build_state& build, bool last)
               : ", which no hash join of its stage builds for its probe input"));
 }
 
+/// The predicate of @p scan as the filters DuckDB's optimizer gives a planned scan: one per
+/// column, at the column's position in the scan, which ANDs the column's terms.
+duckdb::unique_ptr<duckdb::TableFilterSet> table_filters(const sirius_plan_node& node,
+                                                         const ir::parquet_split_scan& scan)
+{
+  auto value = [](const sirius_expression& literal) {
+    if (auto number = std::get_if<int64_t>(&literal.value)) {
+      return duckdb::Value::BIGINT(*number);
+    }
+    if (auto number = std::get_if<int32_t>(&literal.value)) {
+      return duckdb::Value::INTEGER(*number);
+    }
+    if (auto number = std::get_if<double>(&literal.value)) {
+      return duckdb::Value::DOUBLE(*number);
+    }
+    if (auto day = std::get_if<ir::date>(&literal.value)) {
+      return duckdb::Value::DATE(duckdb::date_t(day->days));
+    }
+    return duckdb::Value(std::get<std::string>(literal.value));
+  };
+  auto filters = duckdb::make_uniq<duckdb::TableFilterSet>();
+  for (const auto& term : scan.predicate) {
+    duckdb::unique_ptr<duckdb::TableFilter> filter;
+    if (term.literals.size() == 1) {
+      // In the order of sirius_comparison.
+      constexpr std::array comparisons{duckdb::ExpressionType::COMPARE_EQUAL,
+                                       duckdb::ExpressionType::COMPARE_NOTEQUAL,
+                                       duckdb::ExpressionType::COMPARE_LESSTHAN,
+                                       duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO,
+                                       duckdb::ExpressionType::COMPARE_GREATERTHAN,
+                                       duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO};
+      filter = duckdb::ExpressionFilter::CreateComparisonFilter(comparisons[term.operation],
+                                                                value(*term.literals[0]));
+    } else {
+      duckdb::vector<duckdb::Value> values;
+      for (const auto& literal : term.literals) {
+        values.push_back(value(*literal));
+      }
+      auto column = duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+        sirius::to_duckdb(logical_type(node.schema->fields[term.column].type)), 0);
+      filter = duckdb::make_uniq<duckdb::ExpressionFilter>(
+        duckdb::ExpressionFilter::CreateInExpression(std::move(column), std::move(values)));
+    }
+    filters->PushFilter(duckdb::ProjectionIndex(term.column), std::move(filter));
+  }
+  return filters;
+}
+
 operator_ptr scan_operator(const sirius_plan_node& node,
                            const ir::parquet_split_scan& scan,
                            build_state& build)
@@ -385,6 +437,18 @@ operator_ptr scan_operator(const sirius_plan_node& node,
   // of the table function; this one states it from the plan's schema, with no bound read view.
   op::scan::column_requirements columns;
   columns.column_ids = info->column_ids;
+  // A scan with a predicate prunes its row groups and drops its rows by it, as a planned scan
+  // does with the filters the optimizer pushed into it. The contract states them the same way.
+  op::scan::predicate_contract predicates;
+  if (!scan.predicate.empty()) {
+    info->table_filters = table_filters(node, scan);
+    duckdb::MemoryStream buffer;
+    duckdb::BinarySerializer::Serialize(*info->table_filters, buffer);
+    predicates.static_filter_fingerprint.assign(reinterpret_cast<char const*>(buffer.GetData()),
+                                                buffer.GetPosition());
+    predicates.pushdown_mode = std::to_string(
+      static_cast<uint8_t>(op::scan::dynamic_filter_apply_mode::MEMBERSHIP_MASKS_ONLY));
+  }
   auto const contract =
     op::scan::allocate_scan_contract(*build.read_views,
                                      std::nullopt,
@@ -392,7 +456,7 @@ operator_ptr scan_operator(const sirius_plan_node& node,
                                      build.next_scan_node++,
                                      nullptr,
                                      std::move(columns),
-                                     {},
+                                     std::move(predicates),
                                      {op::scan::materializer_kind::parquet, "sirius.plan.v1"},
                                      sirius::to_duckdb_vec(info->returned_types));
   op::scan::certification_result supported;

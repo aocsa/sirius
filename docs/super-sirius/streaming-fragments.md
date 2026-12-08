@@ -276,7 +276,7 @@ An instance plan of the public plan API (`sirius_plan_create_instance()`,
 | Exchange source | An input with `exchange`: stream id and exchange id are the node's id, the sender count is its sender set's size |
 | Exchange sink | `exchange_output`: a hash on its keys to the ranks of its target set, a broadcast to all of them, or a gather to the rank of its one target |
 | Output | A result fragment |
-| Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges. With runtime filters, under a `DYNAMIC_FILTER` endpoint that shares its filter channel |
+| Split scan | `GPU_SCAN` of the splits' files, the schema's columns by name, and each file's byte ranges. With runtime filters, under a `DYNAMIC_FILTER` endpoint that shares its filter channel. A predicate (`sirius_plan_scan_predicate()`) is the scan's `table_filters`, one `ExpressionFilter` per column as DuckDB's optimizer gives a planned scan, so the scan prunes row groups by their statistics and drops the other rows after the decode, under no `FILTER` |
 | Partial aggregate | `HASH_GROUP_BY`, whose output is the states |
 | Final aggregate | `PARTITION` on the keys under `MERGE_GROUP_BY` of the states |
 | Aggregate with keys and no measure | The same operators with no aggregate, which give the distinct keys, as the planner lowers a `DISTINCT` |

@@ -3572,7 +3572,8 @@ void check_rows(const std::vector<std::vector<duckdb::Value>>& actual,
     REQUIRE(actual[row].size() == expected[row].size());
     for (std::size_t column = 0; column < expected[row].size(); ++column) {
       INFO("row " << row << " column " << column);
-      if (expected[row][column].type().id() == duckdb::LogicalTypeId::DOUBLE) {
+      if (expected[row][column].type().id() == duckdb::LogicalTypeId::DOUBLE &&
+          !expected[row][column].IsNull()) {
         CHECK(actual[row][column].GetValue<double>() ==
               Catch::Approx(expected[row][column].GetValue<double>()).epsilon(1e-9));
       } else {
@@ -3670,6 +3671,188 @@ TEST_CASE("a lowered stage of TPC-H query 6 has the operators its plan names", "
     CHECK(lower_instance_plan(*merged.c_plan(), bindings).spec.inputs.contains(1));
   }
   con.Rollback();
+}
+
+TEST_CASE("a lowered scan predicate keeps the rows that a filter above the scan keeps",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // Five row groups. Every column is in the order of the rows, so the statistics of a row group
+  // rule it out for most of the predicates below, and each column but id is NULL in one row of
+  // seven.
+  auto const path    = (tpch().directory / "scan_predicate.parquet").string();
+  auto con           = cpu_connection();
+  auto const written = con.Query(
+    "COPY (SELECT i AS id, CASE WHEN i % 7 = 0 THEN NULL ELSE i * 2 END AS k, "
+    "CASE WHEN i % 7 = 1 THEN NULL ELSE (i // 100)::INTEGER END AS n, "
+    "CASE WHEN i % 7 = 2 THEN NULL ELSE (i / 4)::DOUBLE END AS x, "
+    "CASE WHEN i % 7 = 3 THEN NULL ELSE DATE '1994-01-01' + (i // 30)::INTEGER END AS d, "
+    "CASE WHEN i % 7 = 4 THEN NULL ELSE 'v' || lpad((i // 100)::VARCHAR, 3, '0') END AS s "
+    "FROM range(10000) t(i)) TO '" +
+    path + "' (FORMAT parquet, ROW_GROUP_SIZE 2048)");
+  INFO(written->GetError());
+  REQUIRE_FALSE(written->HasError());
+  REQUIRE(rows_of(*con.Query("SELECT count(DISTINCT row_group_id) FROM parquet_metadata('" + path +
+                             "')"))[0][0]
+            .GetValue<std::int64_t>() == 5);
+
+  Field columns[] = {{"id", DataType::int64, true},
+                     {"k", DataType::int64, true},
+                     {"n", DataType::int32, true},
+                     {"x", DataType::float64, true},
+                     {"d", DataType::date, true},
+                     {"s", DataType::string, true}};
+  // Two byte ranges of the one file: each owns the row groups that start in it.
+  std::vector<ScanSplit> splits{share_of(path, 0, 2), share_of(path, 1, 2)};
+  auto const scan =
+    PlanNode::scan_parquet_splits("rows", splits, Schema::create(columns).value()).value();
+  auto const all      = WorkerSet::create("all", 1).value();
+  std::uint64_t query = 600;
+  // The rows of predicate, stated in the scan and as a filter above it, are DuckDB's of where.
+  auto check = [&](const Expression& predicate, const std::string& where) {
+    INFO(where);
+    auto const expected = rows_of(
+      *con.Query("SELECT * FROM read_parquet('" + path + "') WHERE " + where + " ORDER BY id"));
+    SortKey by_id[] = {{0, false}};
+    for (auto const& rows :
+         {scan.scan_predicate(predicate).value(), scan.filter(predicate).value()}) {
+      std::vector<stage> stages;
+      stages.push_back(
+        {Plan::create_instance("S1", all.at(0), rows.sort(by_id).value().output("result").value())
+           .value(),
+         0,
+         false});
+      check_rows(run_stages(stages, 1, {}, query++), expected);
+    }
+  };
+
+  struct literal_of {
+    std::size_t column;
+    Expression literal;
+    std::string sql;
+  };
+  const literal_of literals[] = {
+    {1, Expression::literal_int64(10000).value(), "k %s 10000"},
+    {2, Expression::literal_int32(50).value(), "n %s 50"},
+    {3, Expression::literal_float64(1250.25).value(), "x %s 1250.25::DOUBLE"},
+    {4, Expression::literal_date(k1994 + 166).value(), "d %s DATE '1994-01-01' + 166"},
+    {5, Expression::literal_string("v050").value(), "s %s 'v050'"}};
+  const std::pair<Comparison, const char*> comparisons[] = {{Comparison::equal, "="},
+                                                            {Comparison::not_equal, "!="},
+                                                            {Comparison::less, "<"},
+                                                            {Comparison::less_equal, "<="},
+                                                            {Comparison::greater, ">"},
+                                                            {Comparison::greater_equal, ">="}};
+  for (const auto& [column, literal, sql] : literals) {
+    for (const auto& [comparison, symbol] : comparisons) {
+      check(scan.column(column).value().compare(comparison, literal).value(),
+            duckdb::StringUtil::Replace(sql, "%s", symbol));
+    }
+  }
+
+  // An IN list is equalities of one column joined by OR.
+  auto in = [&](std::size_t column, const std::vector<Expression>& values) {
+    auto const reference = scan.column(column).value();
+    auto list            = reference.compare(Comparison::equal, values[0]).value();
+    for (std::size_t i = 1; i < values.size(); ++i) {
+      list = list.or_(reference.compare(Comparison::equal, values[i]).value()).value();
+    }
+    return list;
+  };
+  check(in(1,
+           {Expression::literal_int64(2).value(),
+            Expression::literal_int64(10000).value(),
+            Expression::literal_int64(19998).value()}),
+        "k IN (2, 10000, 19998)");
+  check(in(2, {Expression::literal_int32(0).value(), Expression::literal_int32(99).value()}),
+        "n IN (0, 99)");
+  check(
+    in(3,
+       {Expression::literal_float64(0.25).value(), Expression::literal_float64(1250.25).value()}),
+    "x IN (0.25::DOUBLE, 1250.25::DOUBLE)");
+  check(
+    in(4, {Expression::literal_date(k1994).value(), Expression::literal_date(k1994 + 166).value()}),
+    "d IN (DATE '1994-01-01', DATE '1994-01-01' + 166)");
+  check(in(5,
+           {Expression::literal_string("v000").value(),
+            Expression::literal_string("v050").value(),
+            Expression::literal_string("v099").value()}),
+        "s IN ('v000', 'v050', 'v099')");
+
+  // Terms joined by AND: two of one column, one with its literal on the left, and an IN list.
+  auto const n = scan.column(2).value();
+  check(Expression::literal_int32(40)
+          .value()
+          .compare(Comparison::less_equal, n)
+          .value()
+          .and_(n.compare(Comparison::less, Expression::literal_int32(60).value()).value())
+          .value()
+          .and_(scan.column(5)
+                  .value()
+                  .compare(Comparison::not_equal, Expression::literal_string("v055").value())
+                  .value())
+          .value()
+          .and_(in(4,
+                   {Expression::literal_date(k1994 + 140).value(),
+                    Expression::literal_date(k1994 + 166).value(),
+                    Expression::literal_date(k1994 + 185).value()}))
+          .value(),
+        "40 <= n AND n < 60 AND s != 'v055' AND "
+        "d IN (DATE '1994-01-01' + 140, DATE '1994-01-01' + 166, DATE '1994-01-01' + 185)");
+}
+
+TEST_CASE("a scan with a predicate applies the runtime filter that the join above it builds",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  Field columns[]         = {{"l_partkey", DataType::int64, true},
+                             {"l_extendedprice", DataType::float64, true},
+                             {"l_shipdate", DataType::date, true}};
+  RuntimeFilter filters[] = {{kPartFilter, 0}};
+  auto const scan =
+    PlanNode::scan_parquet_splits(
+      "lineitem", {{share_of(tpch().lineitem(), 0, 1)}}, Schema::create(columns).value(), filters)
+      .value();
+  auto const recent =
+    scan
+      .scan_predicate(scan.column(2)
+                        .value()
+                        .compare(Comparison::greater_equal, Expression::literal_date(k1995).value())
+                        .value())
+      .value();
+  auto const whole =
+    filtered_final(filtered_partial(recent, small_parts({share_of(tpch().part(), 0, 1)})));
+  std::vector<stage> stages;
+  stages.push_back(
+    {Plan::create_instance(
+       "S1", WorkerSet::create("all", 1).value().at(0), whole.output("result").value())
+       .value(),
+     0,
+     false});
+
+  auto con = engine_connection();
+  con.BeginTransaction();
+  {
+    // The endpoint applies the join's filter to the rows the scan's predicate kept.
+    auto const body = lower_instance_plan(*stages[0].plan.c_plan(), instance_bindings{})
+                        .spec.operators(*con.context);
+    CHECK(operator_types(*body) == std::vector{T::MERGE_AGGREGATE,
+                                               T::UNGROUPED_AGGREGATE,
+                                               T::HASH_JOIN,
+                                               T::CONCAT,
+                                               T::PARTITION,
+                                               T::DYNAMIC_FILTER,
+                                               T::GPU_SCAN});
+  }
+  con.Rollback();
+
+  auto cpu            = cpu_connection();
+  auto const expected = rows_of(*cpu.Query(
+    "SELECT count(*), sum(l_extendedprice) FROM read_parquet('" + tpch().lineitem() +
+    "'), read_parquet('" + tpch().part() +
+    "') WHERE l_partkey = p_partkey AND p_size = 1 AND l_shipdate >= DATE '1995-01-01'"));
+  REQUIRE(expected[0][0].GetValue<std::int64_t>() > 0);
+  check_rows(run_stages(stages, 1, {}, 69), expected);
 }
 
 TEST_CASE("TPC-H query 1 as a plan on one worker returns DuckDB's rows", "[plan][tpch_plan]")
