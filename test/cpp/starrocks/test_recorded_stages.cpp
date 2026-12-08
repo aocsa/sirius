@@ -516,6 +516,8 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
   // thread, so the ends closed above have left before this worker does; otherwise a peer can
   // wait for an end that was still queued.
   sirius_ctx->shutdown_exchange();
+  // Logs what this worker sent and received for the query, where its fragment has not.
+  service->forget(query);
 }
 
 TEST_CASE("the stage files of a folder build and lower without a run", "[.][stage_check]")
