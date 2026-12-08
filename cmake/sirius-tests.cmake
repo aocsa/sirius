@@ -69,7 +69,8 @@ target_sources(sirius_unittest PRIVATE $<TARGET_OBJECTS:sirius_public_api_test>)
 # Tests that build plans with the C++ plan wrapper, which is C++23.
 add_library(
   sirius_cpp23_plan_test OBJECT
-  test/cpp/plan/test_lower_instance_plan.cpp test/cpp/plan/test_tpch_plans.cpp)
+  test/cpp/plan/test_lower_instance_plan.cpp test/cpp/plan/test_tpch_plans.cpp
+  test/cpp/starrocks/test_recorded_stages.cpp)
 target_compile_features(sirius_cpp23_plan_test PRIVATE cxx_std_23)
 target_compile_definitions(
   sirius_cpp23_plan_test
