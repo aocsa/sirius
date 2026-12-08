@@ -207,13 +207,23 @@ sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& input)
 }
 
 /// The runtime filters of a scan or a join, whose @p column is "column" or "key"; none where
-/// the node has no "runtime_filters".
+/// the node has no "runtime_filters". A filter's "scope" is "stage", as without one, or "query".
 std::vector<sirius::RuntimeFilter> runtime_filters(yyjson_val* n, const char* column)
 {
   std::vector<sirius::RuntimeFilter> filters;
   if (yyjson_obj_get(n, "runtime_filters") == nullptr) { return filters; }
   for (auto* filter : list(n, "runtime_filters")) {
-    filters.push_back({static_cast<std::uint32_t>(number(filter, "id")), number(filter, column)});
+    std::uint32_t flags = 0;
+    if (yyjson_obj_get(filter, "scope") != nullptr) {
+      auto const scope = text(filter, "scope");
+      if (scope == "query") {
+        flags = SIRIUS_RUNTIME_FILTER_QUERY;
+      } else if (scope != "stage") {
+        fail("unknown runtime filter scope '" + scope + "'");
+      }
+    }
+    filters.push_back(
+      {static_cast<std::uint32_t>(number(filter, "id")), number(filter, column), flags});
   }
   return filters;
 }

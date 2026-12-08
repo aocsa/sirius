@@ -110,6 +110,7 @@ struct split {
 struct runtime_filter {
   uint32_t id;
   size_t column;  // of a scan's schema, or a position in a join's key lists
+  uint32_t flags;
 };
 struct parquet_split_scan {
   std::string table;

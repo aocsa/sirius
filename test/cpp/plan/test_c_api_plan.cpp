@@ -1730,6 +1730,17 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   CHECK(message(error) == "Duplicate runtime filter id");
   CHECK(split_scan("lineitem", lines.get(), nullptr, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "Runtime filters are NULL");
+  // A filter of the query is printed as one. A flag the API does not know is refused.
+  const sirius_runtime_filter of_query[] = {{2, 1, 0}, {5, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  auto [crossing_status, crossing]       = split_scan("lineitem", lines.get(), of_query, 2);
+  REQUIRE(crossing_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(plan(crossing.get()).get())) ==
+        "Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits "
+        "filters=[rf2:l_suppkey, rf5@query:l_orderkey]\n");
+  const sirius_runtime_filter unknown_flag[] = {{5, 0, 2}};
+  CHECK(split_scan("lineitem", lines.get(), unknown_flag, 1, &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Unknown runtime filter flag");
 
   auto build        = split_scan("orders", orders.get(), nullptr, 0).second;
   const size_t keys = 0;
@@ -1754,6 +1765,14 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   auto [semi_status, semi] = join(SIRIUS_JOIN_LEFT_SEMI, built, 1);
   REQUIRE(semi_status == SIRIUS_SUCCESS);
   CHECK(sirius_schema_field_count(sirius_plan_node_schema(semi.get())) == 2);
+  const sirius_runtime_filter built_for_query[] = {{5, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  auto [query_status, for_query]                = join(SIRIUS_JOIN_INNER, built_for_query, 1);
+  REQUIRE(query_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(plan(for_query.get()).get()))
+          .starts_with("HashJoin inner [l_orderkey] = build [o_orderkey] "
+                       "builds=[rf5@query:o_orderkey]\n"));
+  CHECK(join(SIRIUS_JOIN_INNER, unknown_flag, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Unknown runtime filter flag");
 
   // A left outer join returns the probe rows without a match, which a filter would drop.
   CHECK(join(SIRIUS_JOIN_LEFT_OUTER, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);

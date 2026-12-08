@@ -933,6 +933,24 @@ TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_p
   refused(lines.hash_join(orders, key, key, JoinType::inner, not_a_key),
           "Runtime filter column is out of range");
   refused(lines.hash_join(orders, key, key, JoinType::inner, twice), "Duplicate runtime filter id");
+
+  // A filter of the query is printed as one at both ends. A flag the API does not know is
+  // refused.
+  RuntimeFilter of_query[]    = {{5, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  RuntimeFilter unknown_bit[] = {{5, 0, 2}};
+  auto const crossing         = PlanNode::scan_parquet_splits("lineitem", splits, columns, of_query)
+                          .value()
+                          .hash_join(orders, key, key, JoinType::inner, of_query)
+                          .value();
+  CHECK(Plan::from_root(crossing).value().describe().value() ==
+        "HashJoin inner [l_orderkey] = build [o_orderkey] builds=[rf5@query:o_orderkey]\n"
+        "├─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits "
+        "filters=[rf5@query:l_orderkey]\n"
+        "└─ Scan orders [o_orderkey, o_custkey]  shards=explicit_splits\n");
+  refused(PlanNode::scan_parquet_splits("lineitem", splits, columns, unknown_bit),
+          "Unknown runtime filter flag");
+  refused(lines.hash_join(orders, key, key, JoinType::inner, unknown_bit),
+          "Unknown runtime filter flag");
 }
 
 TEST_CASE("C++ division, LIKE and IS NOT NULL state the expressions of TPC-H query 14",

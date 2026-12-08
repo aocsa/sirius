@@ -219,7 +219,8 @@ std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_k
   }
   return result;
 }
-/// The runtime filters at @p columns of @p schema, as `rf2:a, rf5:b`.
+/// The runtime filters at @p columns of @p schema, as `rf2:a, rf5:b`; a filter of the query as
+/// `rf5@query:b`.
 std::string filters_text(const sirius_schema& schema,
                          const std::vector<runtime_filter>& filters,
                          const std::vector<size_t>* columns = nullptr)
@@ -228,7 +229,9 @@ std::string filters_text(const sirius_schema& schema,
   for (const auto& filter : filters) {
     if (!result.empty()) { result += ", "; }
     auto column = columns ? (*columns)[filter.column] : filter.column;
-    result += "rf" + std::to_string(filter.id) + ":" + absl::CHexEscape(schema.fields[column].name);
+    result += "rf" + std::to_string(filter.id) +
+              (filter.flags & SIRIUS_RUNTIME_FILTER_QUERY ? "@query:" : ":") +
+              absl::CHexEscape(schema.fields[column].name);
   }
   return result;
 }
@@ -358,8 +361,10 @@ std::vector<runtime_filter> runtime_filters_of(const sirius_runtime_filter* filt
   std::set<uint32_t> ids;
   for (size_t i = 0; i < filter_count; ++i) {
     require(filters[i].column < columns, "Runtime filter column is out of range");
+    require(!(filters[i].flags & ~uint32_t{SIRIUS_RUNTIME_FILTER_QUERY}),
+            "Unknown runtime filter flag");
     require(ids.insert(filters[i].id).second, "Duplicate runtime filter id");
-    result.push_back({filters[i].id, filters[i].column});
+    result.push_back({filters[i].id, filters[i].column, filters[i].flags});
   }
   return result;
 }

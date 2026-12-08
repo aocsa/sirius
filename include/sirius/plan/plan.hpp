@@ -123,15 +123,19 @@ struct ScanSplit {
   std::uint64_t offset{};  ///< First byte of the range.
   std::uint64_t length{};  ///< Nonzero number of bytes.
 };
-/// One end of a runtime filter inside one instance plan. The host chooses the id. On a scan the
-/// column is a column of the scan's schema; on a hash join it is a position in the key lists,
-/// and the filter holds the build input's values of that key.
+/// One end of a runtime filter. The host chooses the id. On a scan the column is a column of the
+/// scan's schema; on a hash join it is a position in the key lists, and the filter holds the
+/// build input's values of that key. With SIRIUS_RUNTIME_FILTER_QUERY in the flags of both ends
+/// the id names a filter of the query: the scan's stage can then send, through one or more
+/// exchanges, into the probe input of the join's stage on the same worker.
 /// @code{.cpp}
 /// sirius::RuntimeFilter filter{7, 0};
+/// sirius::RuntimeFilter across_stages{7, 0, SIRIUS_RUNTIME_FILTER_QUERY};
 /// @endcode
 struct RuntimeFilter {
-  std::uint32_t id{};    ///< Names the filter in its instance plan.
-  std::size_t column{};  ///< Zero-based scan column, or position in a join's key lists.
+  std::uint32_t id{};     ///< Names the filter in its instance plan, or in the query.
+  std::size_t column{};   ///< Zero-based scan column, or position in a join's key lists.
+  std::uint32_t flags{};  ///< Zero, or SIRIUS_RUNTIME_FILTER_QUERY.
 };
 
 class WorkerSet;
@@ -1101,7 +1105,7 @@ class PlanNode {
     std::vector<sirius_runtime_filter> descriptors;
     descriptors.reserve(filters.size());
     for (const auto& filter : filters)
-      descriptors.push_back({filter.id, filter.column});
+      descriptors.push_back({filter.id, filter.column, filter.flags});
     return descriptors;
   }
   sirius_plan_node* handle_;

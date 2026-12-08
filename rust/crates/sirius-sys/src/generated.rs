@@ -115,20 +115,28 @@ const _: () = {
         "Offset of field: sirius_scan_split::length",
     ][::core::mem::offset_of!(sirius_scan_split, length) - 24usize];
 };
-/** One end of a runtime filter inside one instance plan. id is chosen by the host and names the
- filter. On a scan, column is a zero-based column of the scan's schema. On a hash join, column
- is a zero-based position in its key lists: the filter holds the build input's values of that
- key. Factories copy the descriptors.*/
+/** The id names one filter of the query. The hash join that builds it and a scan that applies
+ it can be in different stages of one worker: the scan's stage sends, through one or more
+ exchanges, into the join's probe input. Both ends set the bit.*/
+pub const SIRIUS_RUNTIME_FILTER_QUERY: _bindgen_ty_5 = 1;
+/// Bits of sirius_runtime_filter.flags.
+pub type _bindgen_ty_5 = ::core::ffi::c_uint;
+/** One end of a runtime filter. id is chosen by the host and names the filter: a filter of one
+ instance plan, or with SIRIUS_RUNTIME_FILTER_QUERY in flags a filter of the query. On a scan,
+ column is a zero-based column of the scan's schema. On a hash join, column is a zero-based
+ position in its key lists: the filter holds the build input's values of that key. flags is
+ zero or bits of the list above. Factories copy the descriptors.*/
 #[repr(C)]
 pub struct sirius_runtime_filter {
     pub id: u32,
     pub column: usize,
+    pub flags: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of sirius_runtime_filter",
-    ][::core::mem::size_of::<sirius_runtime_filter>() - 16usize];
+    ][::core::mem::size_of::<sirius_runtime_filter>() - 24usize];
     [
         "Alignment of sirius_runtime_filter",
     ][::core::mem::align_of::<sirius_runtime_filter>() - 8usize];
@@ -138,19 +146,22 @@ const _: () = {
     [
         "Offset of field: sirius_runtime_filter::column",
     ][::core::mem::offset_of!(sirius_runtime_filter, column) - 8usize];
+    [
+        "Offset of field: sirius_runtime_filter::flags",
+    ][::core::mem::offset_of!(sirius_runtime_filter, flags) - 16usize];
 };
 /// Fixed-width selector of a logical connective.
 pub type sirius_logical = u32;
-pub const SIRIUS_LOGICAL_AND: _bindgen_ty_5 = 0;
-pub const SIRIUS_LOGICAL_OR: _bindgen_ty_5 = 1;
-pub type _bindgen_ty_5 = ::core::ffi::c_uint;
+pub const SIRIUS_LOGICAL_AND: _bindgen_ty_6 = 0;
+pub const SIRIUS_LOGICAL_OR: _bindgen_ty_6 = 1;
+pub type _bindgen_ty_6 = ::core::ffi::c_uint;
 /// Fixed-width selector of an arithmetic operation.
 pub type sirius_arithmetic = u32;
-pub const SIRIUS_ARITHMETIC_ADD: _bindgen_ty_6 = 0;
-pub const SIRIUS_ARITHMETIC_SUBTRACT: _bindgen_ty_6 = 1;
-pub const SIRIUS_ARITHMETIC_MULTIPLY: _bindgen_ty_6 = 2;
-pub const SIRIUS_ARITHMETIC_DIVIDE: _bindgen_ty_6 = 3;
-pub type _bindgen_ty_6 = ::core::ffi::c_uint;
+pub const SIRIUS_ARITHMETIC_ADD: _bindgen_ty_7 = 0;
+pub const SIRIUS_ARITHMETIC_SUBTRACT: _bindgen_ty_7 = 1;
+pub const SIRIUS_ARITHMETIC_MULTIPLY: _bindgen_ty_7 = 2;
+pub const SIRIUS_ARITHMETIC_DIVIDE: _bindgen_ty_7 = 3;
+pub type _bindgen_ty_7 = ::core::ffi::c_uint;
 /** Borrowed descriptor of one output column of a project node: an expression and its name, as
  for a field name.*/
 #[repr(C)]
@@ -179,21 +190,21 @@ const _: () = {
 };
 /// Fixed-width aggregate function selector.
 pub type sirius_aggregate_function = u32;
-pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_7 = 1;
-pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_7 = 2;
-pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_7 = 3;
-pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_7 = 4;
-pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_7 = 5;
-pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_7 = 6;
-pub type _bindgen_ty_7 = ::core::ffi::c_uint;
+pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_8 = 1;
+pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_8 = 2;
+pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_8 = 3;
+pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_8 = 4;
+pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_8 = 5;
+pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_8 = 6;
+pub type _bindgen_ty_8 = ::core::ffi::c_uint;
 /** Fixed-width selector of the half of a two-phase aggregation a node computes, or of the
  whole of it: SIRIUS_AGGREGATE_SINGLE computes final values from raw rows in one stage. A host
  states it only where all rows of a group are on one worker.*/
 pub type sirius_aggregate_phase = u32;
-pub const SIRIUS_AGGREGATE_PARTIAL: _bindgen_ty_8 = 1;
-pub const SIRIUS_AGGREGATE_FINAL: _bindgen_ty_8 = 2;
-pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_8 = 3;
-pub type _bindgen_ty_8 = ::core::ffi::c_uint;
+pub const SIRIUS_AGGREGATE_PARTIAL: _bindgen_ty_9 = 1;
+pub const SIRIUS_AGGREGATE_FINAL: _bindgen_ty_9 = 2;
+pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_9 = 3;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  name; factories copy it.
 
@@ -233,10 +244,10 @@ const _: () = {
 };
 /// Fixed-width selector of how an exchange routes rows to its target workers.
 pub type sirius_exchange_mode = u32;
-pub const SIRIUS_EXCHANGE_HASH: _bindgen_ty_9 = 1;
-pub const SIRIUS_EXCHANGE_GATHER: _bindgen_ty_9 = 2;
-pub const SIRIUS_EXCHANGE_BROADCAST: _bindgen_ty_9 = 3;
-pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+pub const SIRIUS_EXCHANGE_HASH: _bindgen_ty_10 = 1;
+pub const SIRIUS_EXCHANGE_GATHER: _bindgen_ty_10 = 2;
+pub const SIRIUS_EXCHANGE_BROADCAST: _bindgen_ty_10 = 3;
+pub type _bindgen_ty_10 = ::core::ffi::c_uint;
 /** Borrowed description of an exchange's routing. HASH sends each row to the worker of targets
  chosen by a hash of the key columns, which are one or more distinct zero-based positions in
  the sink's input, so equal keys reach the same worker. GATHER sends every row to the one
@@ -270,13 +281,13 @@ const _: () = {
 };
 /// Fixed-width selector of the rows a hash join returns.
 pub type sirius_join_type = u32;
-pub const SIRIUS_JOIN_INNER: _bindgen_ty_10 = 1;
-pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_10 = 2;
-pub const SIRIUS_JOIN_LEFT_OUTER: _bindgen_ty_10 = 3;
-pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_10 = 4;
-pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_10 = 5;
-pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_10 = 6;
-pub type _bindgen_ty_10 = ::core::ffi::c_uint;
+pub const SIRIUS_JOIN_INNER: _bindgen_ty_11 = 1;
+pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_11 = 2;
+pub const SIRIUS_JOIN_LEFT_OUTER: _bindgen_ty_11 = 3;
+pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_11 = 4;
+pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_11 = 5;
+pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_11 = 6;
+pub type _bindgen_ty_11 = ::core::ffi::c_uint;
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
  its NULLs go. descending and nulls_first are exactly 0 or 1.*/
 #[repr(C)]
@@ -480,10 +491,11 @@ unsafe extern "C" {
 
  filters are the runtime filters the scan applies, each at a column in range and with an id
  the scan names once. For each of them the scan keeps only the rows whose column can match a
- build key of the hash join that builds filter id in the same instance plan. A filter can let
- extra rows through, as the join still decides, and never drops a row that matches. The scan
- produces no row before every one of those joins has its build input complete. filters may be
- NULL when filter_count is zero.
+ build key of the hash join that builds filter id: one in the same instance plan, or for a
+ filter of the query one that this scan's stage sends into. A filter can let extra rows
+ through, as the join still decides, and never drops a row that matches. The scan produces no
+ row before every one of those joins has its build input complete. filters may be NULL when
+ filter_count is zero.
  ```c
  sirius_scan_split split = {"data.parquet", 12, 0, 4096};
  sirius_runtime_filter filter = {7, 0};

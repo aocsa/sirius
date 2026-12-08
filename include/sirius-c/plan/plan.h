@@ -121,14 +121,23 @@ typedef struct sirius_scan_split {
   uint64_t offset;
   uint64_t length;
 } sirius_scan_split;
-/** One end of a runtime filter inside one instance plan. id is chosen by the host and names the
- * filter. On a scan, column is a zero-based column of the scan's schema. On a hash join, column
- * is a zero-based position in its key lists: the filter holds the build input's values of that
- * key. Factories copy the descriptors.
+/** Bits of sirius_runtime_filter.flags. */
+enum {
+  /** The id names one filter of the query. The hash join that builds it and a scan that applies
+   * it can be in different stages of one worker: the scan's stage sends, through one or more
+   * exchanges, into the join's probe input. Both ends set the bit. */
+  SIRIUS_RUNTIME_FILTER_QUERY = 1
+};
+/** One end of a runtime filter. id is chosen by the host and names the filter: a filter of one
+ * instance plan, or with SIRIUS_RUNTIME_FILTER_QUERY in flags a filter of the query. On a scan,
+ * column is a zero-based column of the scan's schema. On a hash join, column is a zero-based
+ * position in its key lists: the filter holds the build input's values of that key. flags is
+ * zero or bits of the list above. Factories copy the descriptors.
  */
 typedef struct sirius_runtime_filter {
   uint32_t id;
   size_t column;
+  uint32_t flags;
 } sirius_runtime_filter;
 /** Describe a scan of local Parquet files by an explicit, nonempty list of splits. table is a
  * nonempty UTF-8 display name for the source. schema names the columns the scan reads, in output
@@ -138,10 +147,11 @@ typedef struct sirius_runtime_filter {
  *
  * filters are the runtime filters the scan applies, each at a column in range and with an id
  * the scan names once. For each of them the scan keeps only the rows whose column can match a
- * build key of the hash join that builds filter id in the same instance plan. A filter can let
- * extra rows through, as the join still decides, and never drops a row that matches. The scan
- * produces no row before every one of those joins has its build input complete. filters may be
- * NULL when filter_count is zero.
+ * build key of the hash join that builds filter id: one in the same instance plan, or for a
+ * filter of the query one that this scan's stage sends into. A filter can let extra rows
+ * through, as the join still decides, and never drops a row that matches. The scan produces no
+ * row before every one of those joins has its build input complete. filters may be NULL when
+ * filter_count is zero.
  * @code{.c}
  * sirius_scan_split split = {"data.parquet", 12, 0, 4096};
  * sirius_runtime_filter filter = {7, 0};
