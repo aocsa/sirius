@@ -4,6 +4,10 @@ These are design decisions for the proposed API. “Answered” means the book a
 Implementation status is a separate question. The numbers stay stable so chapters can refer to a
 decision as the design changes.
 
+Questions 5, 6, 7, 8, 10, 15, 17 and 31 end with a note on what the typed-plan stack does. The
+stack is not in `main` ([API at a glance](api-at-a-glance.md#the-typed-plan-stack)). A note
+records what that code does today; it does not change the leaning of its question.
+
 | Theme | Questions |
 |---|---|
 | Plans and agreement | [1](#1-how-plans-travel), [9](#9-open-plan-composition), [12](#12-decision-determinism-and-replay), [18](#18-hash-scheme-stability), [25](#25-open-registries-and-versioning), [32](#32-a-velox-plan-adapter), [37](#37-remote-source-settings-and-credentials) |
@@ -123,6 +127,13 @@ block on a consumer waiting for that slot. A higher concurrency limit only chang
 can participate. The proposed API chains executions through completed inputs. Within an execution,
 progress also depends on fair scheduling and enough space to drain or spill buffered data.
 
+**In the typed-plan stack, not in main.** The stack answers the last-slot case inside one engine. The
+fragments of one query on a worker are members of one query group, which holds one admission
+permit: a receiver that starts before its sender waits for rows under that permit, and the
+sender joins and runs. Without a group, the lowering can run every stage of a worker as one
+fragment, which is admitted once. Nothing coordinates admission across processes; that stays
+with the host. The query group is on `stacked/tp-query-group`.
+
 ## 6. Filter waits
 
 `WaitPolicy::up_to(t)` is a bounded wait on an optional filter: the consumer holds its input for at
@@ -139,6 +150,12 @@ cannot finish either ([Runtime filters across fragments](../part-4/05-plans-from
 unbounded wait would make the filter required in all but name and add a wait to the
 deadlock-freedom argument, so the leaning stays bounded.
 
+**In the typed-plan stack, not in main.** The stack does what the leaning argues against. A split scan that
+applies runtime filters produces no row before every join that builds one of them has its build
+input complete. The wait has no limit and no policy; the join and the scan are in one instance
+plan or in stages of one worker. This is the unbounded wait of Axiom's design, and it makes the filter a required
+value in this book's terms.
+
 ## 7. Bloom geometry and kinds
 
 `BloomGeometry::fixed` can blow up the false-positive rate on a large build. `sized_by` takes the
@@ -148,12 +165,24 @@ in-list overflow and per-split zone maps are also open. **Leaning:** `fixed` by 
 when the plan already observes global row counts for a `Decide`; in-list overflow keeps the
 deterministic `or_else` rule, and the rest waits for measurements.
 
+**In the typed-plan stack, not in main.** The stack gets one size on every worker without a round trip:
+the host states `build_rows`, the row count of the whole build input, in the merge of a hash
+join (`sirius_runtime_filter_merge`), and every worker builds a Bloom filter of the size that
+count gives. The count is the host's estimate or knowledge, not an observed value. The size is
+also bounded by a Bloom budget from the process's configuration, which the plan does not
+carry. A filter that is not merged has no stated geometry, and the plan cannot state a kind.
+
 ## 8. Nested types on the wire
 
 List and struct state columns must cross exchanges in a fixed physical layout, with known limits.
 **Leaning:** flatten struct states such as `avg_state` and `var_state` into their components when
 they cross an exchange; keep rejecting list states such as `distinct_state` across exchanges (V21)
 until their layout is fixed, and plan distinct counts as two-level groupings meanwhile.
+
+**In the typed-plan stack, not in main.** The stack flattens, as the leaning says, and goes one step
+further: a state is flat from the partial aggregate on, not only on the wire. A partial average
+gives its sum under the measure's name and an Int64 count under `<name>.count`, and the final
+aggregate reads the two by position. The stack has no list state and no distinct count.
 
 ## 9. Open-plan composition
 
@@ -195,6 +224,15 @@ the form DuckDB gives it by default, a materialized CTE of the outer rows
 ([#2643](https://github.com/sirius-db/sirius/pull/2643)), and a planner pass computes a join
 region that a plan reads twice once, as a shared materialized CTE
 ([#2798](https://github.com/sirius-db/sirius/pull/2798)).
+
+**In the typed-plan stack, not in main.** The stack answers the question for one node, the exchange
+source. `sirius_plan_exchange_source_shared` states an exchange that several sources read: the
+rows cross the exchange one time and each source reads every row one time. The engine runs it
+as one exchange source that defines a CTE, with a CTE scan for each reader: the CTE hands each
+batch to every reader. The readers are in one stage or in stages that the same workers run, and no
+runtime filter of the query crosses such an exchange. It is a flag on sibling nodes, not one
+shared node, and it does not cover a shared `Input` or any other node
+([Node catalog](node-catalog.md#sirius_plan_exchange_source_shared)).
 
 ## 11. `Choose` limits and richer policies
 
@@ -311,6 +349,23 @@ not admitted waits in `start` while it holds a Spark task slot. Should a host be
 after a deadline and run the task on the CPU instead, and how should admission feed a host's own
 concurrency target, such as Bolt's adaptive task parallelism? Both are open.
 
+**In the typed-plan stack, not in main.** The stack answers the fourth point, one admission unit for
+several instance plans, in two ways, both inside the engine and neither a public call.
+
+- **One fragment.** `lower_worker_plans` lowers every stage of a query that one worker runs as
+  one fragment: a stage's sink goes under the source that reads it, and the engine admits the
+  fragment once.
+- **A query group** (`stacked/tp-query-group`). Each stage is a fragment of its own, and the
+  fragments join a group by an id of the host's, stating how many members the group expects and
+  a timeout. The engine admits the group once. The first failure, a cancel by the host or the
+  timeout stops every member with one cause, and the group ends the query on the worker's
+  exchange after its last member.
+
+The shape differs from the example in that point: members join by id with an expected count,
+where the point imagines one call that starts several prepared plans. The group is engine-level,
+which agrees with the leaning of the third point. It builds on a refactoring that is still open
+upstream ([#2881](https://github.com/sirius-db/sirius/pull/2881)).
+
 ## 16. Expression semantics
 
 **Partly answered.** Three things are settled. Sirius never converts a type implicitly, in an
@@ -368,6 +423,16 @@ nonempty build and a residual that is false for every pair, the combined conditi
 for every row. A global count alone cannot decide the mark for that probe. A nullable residual
 can also introduce unknown when the key comparisons themselves are null-safe. Which residuals
 can a partitioned mark join evaluate with the information it receives?
+
+**In the typed-plan stack, not in main.** The stack follows the leaning for two of the three cases. NOT IN
+is a join type of its own, `SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI`, with one key, over a build input
+that every worker reads whole, as a broadcast gives it; the engine runs it as a mark join under a
+filter. A non-equi join is a nested-loop join without a condition over such a build input, with
+the condition as a filter above it. Neither has a partitioned form, and that the build input is
+whole on every worker is a host obligation that nothing checks. For the third case,
+construction does not apply V9: it accepts a join that preserves its build side over any build
+input. The stack has no null-safe key pair, no `full`, `left_anti` or `mark` join type and no
+residual.
 
 ## 18. Hash scheme stability
 
@@ -608,6 +673,13 @@ an intermediate overflow, so it cannot implement Spark's checked sum in general.
 host-compatible function for hashing, Bloom probes or arithmetic when their behavior differs.
 If partial aggregate states cross into a foreign engine, both sides need the same state layout
 and merge semantics. [Dialect example](../part-4/05-plans-from-other-systems.md#dialect-semantics)
+
+**In the typed-plan stack, not in main.** Two points. An integer sum keeps its column's type: the sum of
+an Int64 column is Int64, which is what StarRocks returns and not the `decimal(38,0)` of this
+book's built-in semantics. And a fragment that receives partial states declares them: the
+schema of its exchange source lists the state columns as plain types, by position, because the
+stack has no state type. That answers the state-typed input for Sirius on both sides of the
+exchange; it says nothing about a foreign engine's layout.
 
 ## 32. A Velox plan adapter
 
