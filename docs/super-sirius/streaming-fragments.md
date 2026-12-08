@@ -327,7 +327,10 @@ keep it apart from the workers of a worker set.
   before it. A listener on that build input closes the join's publication and asks the task
   creator for the scan again. An id names one filter of one instance plan: each input of a join is
   lowered on its own, the join takes the scans under its probe input that name its ids, and
-  two stages of one worker (`lower_worker_plans()`) can use the same id. The build input is
+  two stages of one worker (`lower_worker_plans()`) can use the same id. With
+  `SIRIUS_RUNTIME_FILTER_QUERY` at both ends the id names one filter of the query, and the join
+  also takes the scans of the worker's stages whose sinks are under the exchange sources of its
+  probe input; such a filter does not cross an exchange that no stage of the worker reads. The build input is
   lowered before the probe input, the order in which the exchange sources of a worker's chains
   take the stages that go under them. Only
   filters inside one stage are stated; the plan API has no filter that crosses an exchange.

@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -592,7 +593,7 @@ TEST_CASE("a lowered nested-loop join is a cross product, under a FILTER where i
   con.Rollback();
 }
 
-TEST_CASE("a lowered runtime filter needs its scan under the probe input of its join, in one stage",
+TEST_CASE("a lowered runtime filter needs its scan under the probe input of its join",
           "[plan][lower_plan]")
 {
   using namespace sirius;
@@ -695,34 +696,94 @@ TEST_CASE("a lowered runtime filter needs its scan under the probe input of its 
 
   con.Rollback();
 
-  // An id names a filter of one stage. S1 sends the lines its scan filters to S2, whose join
-  // probes with them: the join of S2 builds no filter for the scan of S1. An exchange source is
-  // built by its fragment, which declares it.
-  auto const s1 =
-    Plan::create_instance(
-      "S1", one.at(0), lines(on_key).exchange_sink(1, Exchange::gather(root), "S2").value())
+  // S1 sends the lines its scan filters to S2, whose join probes with them. An exchange source
+  // is built by its fragment, which declares it.
+  auto const sender = [&](std::span<const RuntimeFilter> filters, const WorkerSet& to) {
+    return Plan::create_instance(
+             "S1", one.at(0), lines(filters).exchange_sink(1, Exchange::gather(to), "S2").value())
       .value();
-  auto const s2 =
-    Plan::create_instance("S2",
-                          root.at(0),
-                          PlanNode::exchange_source(1, lines({}).schema(), one, "S1")
-                            .value()
-                            .hash_join(orders({}), key, key, JoinType::left_semi, on_key)
-                            .value()
-                            .output("result")
-                            .value())
+  };
+  auto const receiver = [&](std::span<const RuntimeFilter> filters, std::uint32_t exchange) {
+    return Plan::create_instance("S2",
+                                 root.at(0),
+                                 PlanNode::exchange_source(exchange, lines({}).schema(), one, "S1")
+                                   .value()
+                                   .hash_join(orders({}), key, key, JoinType::left_semi, filters)
+                                   .value()
+                                   .output("result")
+                                   .value())
       .value();
+  };
   auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   loopback_workers ranks(
-    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
-  bindings.service            = ranks.all[0].service;
-  bindings.query              = 21;
-  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
-  sirius::exec::streaming_fragment fragment(
-    *con.context, sirius::plan::lower_worker_plans(stages, bindings).spec);
-  con.BeginTransaction();
-  CHECK_THROWS_WITH(fragment.build(), ContainsSubstring("a scan applies runtime filter 7"));
-  con.Rollback();
+    2, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  bindings.worker_ranks["away"] = {1};
+  bindings.service              = ranks.all[0].service;
+  bindings.query                = 21;
+  /// Builds the two stages as one fragment of rank 0, whose operators @p check sees.
+  auto const build_both =
+    [&](const Plan& s1,
+        const Plan& s2,
+        const std::function<void(sirius::op::sirius_physical_operator&)>& check = {}) {
+      const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
+      ++bindings.query;
+      auto spec      = sirius::plan::lower_worker_plans(stages, bindings).spec;
+      spec.operators = [operators = std::move(spec.operators),
+                        &check](duckdb::ClientContext& context) {
+        auto body = operators(context);
+        if (check) { check(*body); }
+        return body;
+      };
+      sirius::exec::streaming_fragment fragment(*con.context, std::move(spec));
+      con.BeginTransaction();
+      struct rollback {
+        duckdb::Connection& con;
+        ~rollback() { con.Rollback(); }
+      } const at_end{con};
+      fragment.build();
+    };
+  // An id names a filter of one stage: the join of S2 builds no filter for the scan of S1.
+  CHECK_THROWS_WITH(build_both(sender(on_key, root), receiver(on_key, 1)),
+                    ContainsSubstring("a scan applies runtime filter 7"));
+
+  // With SIRIUS_RUNTIME_FILTER_QUERY at both ends the id names a filter of the query, and the
+  // join of S2 builds it for the scan of S1.
+  RuntimeFilter of_query[] = {{7, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  build_both(sender(of_query, root), receiver(of_query, 1), [](auto& body) {
+    REQUIRE(body.type == T::HASH_JOIN);
+    CHECK(body.template Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    // Under the join's probe CONCAT and PARTITION: the source of exchange 1, S1's sink under
+    // it, and the endpoint over S1's scan.
+    auto& source = *body.children[0]->children[0]->children[0];
+    REQUIRE(source.type == T::EXCHANGE_SOURCE);
+    REQUIRE(source.children[0]->type == T::EXCHANGE_SINK);
+    auto& endpoint = *source.children[0]->children[0];
+    REQUIRE(endpoint.type == T::DYNAMIC_FILTER);
+    auto& scan = *endpoint.children[0];
+    REQUIRE(scan.type == T::GPU_SCAN);
+    // S1's scan sends nothing before the build input of S2's join is complete.
+    auto const waiting = scan.get_next_task_hint();
+    REQUIRE(waiting.has_value());
+    CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    CHECK(waiting->producer == body.children[1].get());
+    body.children[1]->finalize_operator();
+    auto const ready = scan.get_next_task_hint();
+    REQUIRE(ready.has_value());
+    CHECK(ready->hint == sirius::op::TaskCreationHint::READY);
+  });
+  // The two ends name the same filter only if both say that it is one of the query.
+  CHECK_THROWS_WITH(build_both(sender(of_query, root), receiver(on_key, 1)),
+                    ContainsSubstring("a hash join builds runtime filter 7"));
+  CHECK_THROWS_WITH(build_both(sender(on_key, root), receiver(of_query, 1)),
+                    ContainsSubstring("a scan applies runtime filter 7"));
+  CHECK_THROWS_WITH(build_both(sender(of_query, root), receiver({}, 1)),
+                    ContainsSubstring("a scan applies runtime filter 7 of the query"));
+  // S1 sends to another rank, and S2 reads exchange 2, which only other ranks send on: S1's sink
+  // is under that source only to run, and its filter is not one of S2's probe input.
+  auto const away = WorkerSet::create("away", 1).value();
+  CHECK_THROWS_WITH(
+    build_both(sender(of_query, away), receiver(of_query, 2)),
+    ContainsSubstring("runtime filter 7 crosses exchange 1, which no stage of this worker reads"));
   // The bindings were declared before the ranks: their service must not outlive its fabric.
   bindings.service.reset();
 }

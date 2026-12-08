@@ -302,8 +302,14 @@ struct filter_target {
   cudf::data_type type;
 };
 
-/// By filter id. An id can name a column of more than one scan.
-using filter_targets = std::multimap<uint32_t, filter_target>;
+/// By whether the filter is one of the query, not of its stage, and its id: the stage's filters
+/// are first. An id can name a column of more than one scan.
+using filter_targets = std::multimap<std::pair<bool, uint32_t>, filter_target>;
+
+std::pair<bool, uint32_t> filter_key(const ir::runtime_filter& filter)
+{
+  return {(filter.flags & SIRIUS_RUNTIME_FILTER_QUERY) != 0, filter.id};
+}
 
 struct build_state {
   duckdb::ClientContext& context;
@@ -320,19 +326,23 @@ struct build_state {
   uint64_t generation     = planner::reserve_standalone_plan_generation();
   uint64_t next_scan_node = 1;
   /// The filters that the scans built so far apply and no join above them builds yet: those of
-  /// the stage being built, and under a join those of the input being built.
+  /// the stage being built and the query's filters of the stages that send into it, and under a
+  /// join those of the input being built.
   filter_targets filters;
 };
 
-/// A filter id names one filter of one stage, so a stage's joins build every filter its scans
-/// apply.
-void check_filters_built(const build_state& build)
+/// A stage's joins build every filter of the stage that its scans apply. A filter of the query
+/// can be built by a join of a stage that this one sends into, so it is left to that stage
+/// unless this is the worker's @p last one.
+void check_filters_built(const build_state& build, bool last)
 {
   if (build.filters.empty()) { return; }
+  auto const [of_query, id] = build.filters.begin()->first;
+  if (of_query && !last) { return; }
   throw sirius::invalid_input_exception(
-    "lower_instance_plan: a scan applies runtime filter " +
-    std::to_string(build.filters.begin()->first) +
-    ", which no hash join of its stage builds for its probe input");
+    "lower_instance_plan: a scan applies runtime filter " + std::to_string(id) +
+    (of_query ? " of the query, which no hash join of this worker builds for its probe input"
+              : ", which no hash join of its stage builds for its probe input"));
 }
 
 operator_ptr scan_operator(const sirius_plan_node& node,
@@ -418,7 +428,7 @@ operator_ptr scan_operator(const sirius_plan_node& node,
   for (const auto& filter : scan.filters) {
     // Every column type of a plan has a cuDF type.
     build.filters.emplace(
-      filter.id,
+      filter_key(filter),
       filter_target{
         waiting.get(), channel, filter.column, *sirius::get_cudf_type(types[filter.column])});
   }
@@ -441,11 +451,13 @@ op::dynamic_filter_publish_plan publish_plan(const ir::hash_join& join,
   // By key position.
   std::map<std::size_t, std::size_t> key_of;
   for (const auto& filter : join.filters) {
-    auto const [first, last] = probe_filters.equal_range(filter.id);
+    auto const [first, last] = probe_filters.equal_range(filter_key(filter));
     if (first == last) {
       throw sirius::invalid_input_exception(
         "lower_instance_plan: a hash join builds runtime filter " + std::to_string(filter.id) +
-        ", which no scan of its probe input in the same stage applies");
+        (filter.flags & SIRIUS_RUNTIME_FILTER_QUERY
+           ? " of the query, which no scan under its probe input on this worker applies"
+           : ", which no scan of its probe input in the same stage applies"));
     }
     auto const build_column = join.build_keys[filter.column];
     auto const& field       = join.build->schema->fields[build_column];
@@ -671,11 +683,20 @@ operator_ptr source_operator(uint32_t id, build_state& build)
     exec::fragment_spec sender;
     sender.exchange_output = found->second.output;
     sender.edges           = build.edges;
-    // The sender is another stage, with runtime filters of its own.
+    // The sender is another stage, with runtime filters of its own. A filter of the query
+    // that it leaves is for a join of the stage that reads this exchange, or of one above it.
     auto receiver = std::exchange(build.filters, {});
     auto body     = node_operator(*found->second.body, build);
-    check_filters_built(build);
-    build.filters = std::move(receiver);
+    check_filters_built(build, false);
+    // Under a source of another exchange the sender feeds this stage through other workers, if
+    // at all: its scan would wait for a join whose input may wait for what the scan sends.
+    if (!build.filters.empty() && found->first != id) {
+      throw sirius::invalid_input_exception("lower_worker_plans: runtime filter " +
+                                            std::to_string(build.filters.begin()->first.second) +
+                                            " crosses exchange " + std::to_string(found->first) +
+                                            ", which no stage of this worker reads");
+    }
+    build.filters.merge(receiver);
     source->children.push_back(exchange::make_fragment_sink(sender, std::move(body)));
   }
   return source;
@@ -951,7 +972,7 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
     }
     build_state build{context, *sirius, *producers, edges, unread};
     auto tree = node_operator(*root, build);
-    check_filters_built(build);
+    check_filters_built(build, true);
     if (!build.unread.empty()) {
       throw sirius::not_implemented_exception(
         "lower_worker_plans: stages of one worker that do not feed one another, and no "

@@ -64,7 +64,9 @@ struct lowered_instance {
 ///   PROJECTION that drops the mark, as DuckDB states a NOT IN. A runtime filter it builds is a
 ///   dynamic filter of that build key, which it publishes to the scans of its probe input that
 ///   apply the filter of the same id when its build input arrives whole. A filter id names one
-///   filter of one instance plan.
+///   filter of one instance plan, or with SIRIUS_RUNTIME_FILTER_QUERY at both ends one filter of
+///   the query: lower_worker_plans() then also takes the scans of the worker's stages that send,
+///   through one or more exchanges, into the join's probe input.
 /// - A nested-loop join becomes the planner's cross product: a NESTED_LOOP_JOIN without
 ///   conditions whose first input probes and whose second builds, with the planner's PARTITION
 ///   and CONCAT under each side. A condition on its pairs is a filter above it.
@@ -85,7 +87,9 @@ struct lowered_instance {
 /// built, on a hash join that builds a runtime filter which no scan under its probe input in the
 /// same stage applies, on a scan that applies one which no hash join of its stage builds, on a
 /// filter built from a Boolean or Float64 key, which the engine's dynamic filters do not take,
-/// and on a filter applied to a scan column whose type is not its key's.
+/// and on a filter applied to a scan column whose type is not its key's. For a filter of the
+/// query the scan and the join are of this worker's stages, and it throws as well where the
+/// filter crosses an exchange that no stage of this worker reads.
 [[nodiscard]] lowered_instance lower_instance_plan(const sirius_plan& plan,
                                                    const instance_bindings& bindings);
 
