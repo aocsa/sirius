@@ -8056,3 +8056,75 @@ TEST_CASE("a scan applies the runtime filter that a join of the stage it sends t
   CHECK(after.filters_pushed - before.filters_pushed >= 1);
   check_rows(rows, filtered_expected());
 }
+
+TEST_CASE("a join merges the runtime filter it builds from a hashed build input",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // S1 scans lineitem under a filter of the query and S2 the small parts, each hashed on the
+  // part key to S3. Its join builds the filter from what the exchange brings and merges it
+  // across the workers of its stage, which here is the one.
+  auto const scans         = WorkerSet::create("scans", 1).value();
+  auto const joins         = WorkerSet::create("joins", 1).value();
+  std::size_t key[]        = {0};
+  RuntimeFilter of_query[] = {{kPartFilter, 0, SIRIUS_RUNTIME_FILTER_QUERY}};
+  Measure measures[]       = {{AggregateFunction::count_star, 0, "lines"},
+                              {AggregateFunction::sum, 1, "price"}};
+  auto const lines =
+    filtered_lineitem({share_of(tpch().lineitem(), 0, 1)}, SIRIUS_RUNTIME_FILTER_QUERY);
+  auto const parts = small_parts({share_of(tpch().part(), 0, 1)});
+  auto const s1 =
+    Plan::create_instance(
+      "S1", scans.at(0), lines.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+      .value();
+  auto const s2 =
+    Plan::create_instance(
+      "S2", scans.at(0), parts.exchange_sink(2, Exchange::hash({0}, joins), "S3").value())
+      .value();
+  auto const s3 = Plan::create_instance(
+                    "S3",
+                    joins.at(0),
+                    PlanNode::exchange_source(1, lines.schema(), scans, "S1")
+                      .value()
+                      .hash_join(PlanNode::exchange_source(2, parts.schema(), scans, "S2").value(),
+                                 key,
+                                 key,
+                                 JoinType::inner,
+                                 of_query,
+                                 FilterMerge{40, 1000})
+                      .value()
+                      .aggregate(AggregatePhase::single, {}, measures)
+                      .value()
+                      .output("result")
+                      .value())
+                    .value();
+  auto const text = s3.describe().value();
+  INFO(text);
+  CHECK(text.contains("builds=[rf1@query:p_partkey] merge=x40 rows=1000\n"));
+
+  auto con        = engine_connection();
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    1, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"scans", {0}}, {"joins", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 235;
+
+  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan(), s3.c_plan()};
+  auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  std::vector<std::vector<duckdb::Value>> rows;
+  con.BeginTransaction();
+  {
+    streaming_fragment fragment(*con.context,
+                                sirius::plan::lower_worker_plans(stages, bindings).spec);
+    fragment.build();
+    run_receiver(fragment, *ranks.all[0].service, bindings.query);
+    rows = rows_of(*fragment.take_result());
+  }
+  con.Rollback();
+  auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
+  CHECK(after.publications_finished - before.publications_finished == 1);
+  CHECK(after.filters_pushed - before.filters_pushed >= 1);
+  check_rows(rows, filtered_expected());
+}

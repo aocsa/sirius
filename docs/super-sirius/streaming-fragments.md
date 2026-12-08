@@ -330,7 +330,13 @@ keep it apart from the workers of a worker set.
   two stages of one worker (`lower_worker_plans()`) can use the same id. With
   `SIRIUS_RUNTIME_FILTER_QUERY` at both ends the id names one filter of the query, and the join
   also takes the scans of the worker's stages whose sinks are under the exchange sources of its
-  probe input; such a filter does not cross an exchange that no stage of the worker reads. The build input is
+  probe input; such a filter does not cross an exchange that no stage of the worker reads. A
+  join that states a merge (`sirius_plan_hash_join_merged()`) gets the merge `distribute_plan()`
+  gives a join behind hash exchanges (`planner::install_filter_merge()` with an
+  `op::bloom_all_gather_merge`): Blooms of one size, for the stated build rows within
+  `planner::merged_bloom_keys()`, merged on the streams of the exchange numbers the host states.
+  The scan then waits for every worker's build input, since the task that delivers this
+  worker's build publishes, and so merges, before the build input is finalized. The build input is
   lowered before the probe input, the order in which the exchange sources of a worker's chains
   take the stages that go under them. Only
   filters inside one stage are stated; the plan API has no filter that crosses an exchange.

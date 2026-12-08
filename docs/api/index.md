@@ -129,7 +129,9 @@ and neither does a right semi, a right anti or a null-aware left anti join. A
 lists, on `PlanNode::scan_parquet_splits()` a column of the scan. With
 `SIRIUS_RUNTIME_FILTER_QUERY` in the `flags` of both ends the id names a filter of the query, and
 the scan can be in another stage of the same worker, one that sends, through one or more
-exchanges, into the join's probe side. The scan keeps only the rows
+exchanges, into the join's probe side. Where an exchange hashed the join's build side across the
+workers of its stage, each worker holds its share of the keys only: `hash_join()` then takes a
+`FilterMerge`, and every worker's scans apply the union of the filters the workers build. The scan keeps only the rows
 whose column can match a build key of the join that builds the filter of that id, and produces
 no row before that join has its build input complete. A filter can let extra rows through; the
 join still decides.

@@ -66,7 +66,11 @@ struct lowered_instance {
 ///   apply the filter of the same id when its build input arrives whole. A filter id names one
 ///   filter of one instance plan, or with SIRIUS_RUNTIME_FILTER_QUERY at both ends one filter of
 ///   the query: lower_worker_plans() then also takes the scans of the worker's stages that send,
-///   through one or more exchanges, into the join's probe input.
+///   through one or more exchanges, into the join's probe input. A join that states a merge
+///   (sirius_plan_hash_join_merged()) builds Bloom filters of one size, for the stated build
+///   rows within the Bloom budget of a GPU, and publishes the union of every worker's
+///   (op::bloom_all_gather_merge, on stream = the merge's exchange number, and the next for
+///   each further key), as distribute_plan() has a join behind hash exchanges do.
 /// - A nested-loop join becomes the planner's cross product: a NESTED_LOOP_JOIN without
 ///   conditions whose first input probes and whose second builds, with the planner's PARTITION
 ///   and CONCAT under each side. A condition on its pairs is a filter above it.
@@ -89,7 +93,11 @@ struct lowered_instance {
 /// filter built from a Boolean or Float64 key, which the engine's dynamic filters do not take,
 /// and on a filter applied to a scan column whose type is not its key's. For a filter of the
 /// query the scan and the join are of this worker's stages, and it throws as well where the
-/// filter crosses an exchange that no stage of this worker reads.
+/// filter crosses an exchange that no stage of this worker reads. For a join that merges its
+/// filters it throws without an exchange service in @p bindings, where the join's stage has not
+/// as many workers as the exchange has ranks, where the Bloom budget of a GPU does not hold the
+/// smallest filters, and where a stage that no stage of this worker reads is under the join's
+/// build input.
 [[nodiscard]] lowered_instance lower_instance_plan(const sirius_plan& plan,
                                                    const instance_bindings& bindings);
 
@@ -109,7 +117,9 @@ struct lowered_instance {
 ///
 /// @throws what lower_instance_plan() throws for a stage.
 /// @throws sirius::invalid_input_exception on no stage, two stages with an output, two that send
-///         on one exchange or two that read one, and stages that feed one another in a circle.
+///         on one exchange or two that read one, stages that feed one another in a circle, and
+///         a filter merge whose exchange numbers are not below 2^20 or are another merge's or
+///         an exchange's that a stage of the worker reads or sends on.
 /// @throws sirius::not_implemented_exception, when the fragment is built, on stages that do not
 ///         feed one another where no later stage has such an exchange source.
 [[nodiscard]] lowered_instance lower_worker_plans(std::span<const sirius_plan* const> plans,

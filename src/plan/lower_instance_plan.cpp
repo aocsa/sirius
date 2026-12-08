@@ -3,10 +3,13 @@
 
 #include "c_api/plan_internal.hpp"
 #include "cudf/cudf_utils.hpp"
+#include "exchange/exchange_service.hpp"
 #include "exchange/fragment_edges.hpp"
+#include "exchange/transport.hpp"
 #include "exec/stream_bind_catalog.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/distributed/bloom_all_gather_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "op/partition/consumer_partition_policy.hpp"
@@ -27,6 +30,7 @@
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "plan/waiting_scan.hpp"
+#include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_join_utils.hpp"
 #include "sirius/exception.hpp"
@@ -291,6 +295,8 @@ void check_node(const sirius_plan_node& node,
 struct producer {
   std::shared_ptr<const sirius_plan_node> body;
   exec::exchange_output output;
+  /// The number of workers of the stage.
+  std::size_t workers;
 };
 
 /// Where a scan applies a runtime filter: its channel, shared by all filters of the scan, and
@@ -320,6 +326,8 @@ struct build_state {
   /// The exchanges of producers that no stage of this worker reads and that are not the root,
   /// in the order of their stages. Each still needs a source to go under.
   std::vector<uint32_t> unread;
+  /// The number of workers of the stage being built.
+  std::size_t workers;
   /// The contracts of the body's scans.
   std::shared_ptr<transparent::read_view_registry> read_views =
     std::make_shared<transparent::read_view_registry>();
@@ -544,6 +552,47 @@ op::dynamic_filter_publish_plan publish_plan(const ir::hash_join& join,
                .max_bloom_bytes_per_gpu   = params.max_dynamic_filter_bloom_bytes_per_gpu()}};
 }
 
+/// Has @p join merge the filters it builds with those of the other workers of its stage, as
+/// distribute_plan() has a join whose build input a hash exchange brought.
+void merge_filters(op::sirius_physical_hash_join& join,
+                   const ir::filter_merge& merge,
+                   build_state& build)
+{
+  auto const& service = build.edges.service;
+  if (!service) {
+    throw sirius::invalid_input_exception(
+      "lower_instance_plan: a hash join merges its runtime filters, and the bindings have no "
+      "exchange service");
+  }
+  // The merge waits for a part from every rank of the exchange.
+  auto const world = static_cast<std::size_t>(service->world_size());
+  if (build.workers != world) {
+    throw sirius::invalid_input_exception(
+      "lower_instance_plan: a hash join merges its runtime filters across the " +
+      std::to_string(build.workers) + " worker(s) of its stage, and the exchange has " +
+      std::to_string(world) + " rank(s)");
+  }
+  auto const& filters = join.dynamic_filter_plan();
+  auto const keys     = filters.admitted_keys().size();
+  auto const bloom_keys =
+    planner::merged_bloom_keys(merge.build_rows, filters.max_bloom_bytes_per_gpu(), world, keys);
+  if (!bloom_keys) {
+    throw sirius::invalid_input_exception(
+      "lower_instance_plan: a hash join merges its runtime filters, and the Bloom budget of a "
+      "GPU, " +
+      std::to_string(filters.max_bloom_bytes_per_gpu()) +
+      " bytes, does not hold them at their smallest size");
+  }
+  planner::install_filter_merge(
+    join,
+    std::make_shared<op::bloom_all_gather_merge>(
+      service,
+      exchange::make_stream_id(build.edges.query, merge.exchange_id),
+      keys,
+      *build.sirius.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0)),
+    *bloom_keys);
+}
+
 /// A partial aggregate is the local half alone, whose output is the states. A final one is the
 /// merge half over its PARTITION, as the planner puts above a local half on the same worker. A
 /// single one is both halves, as the planner wraps a GROUP BY. With keys and no measure they give
@@ -685,8 +734,10 @@ operator_ptr source_operator(uint32_t id, build_state& build)
     sender.edges           = build.edges;
     // The sender is another stage, with runtime filters of its own. A filter of the query
     // that it leaves is for a join of the stage that reads this exchange, or of one above it.
-    auto receiver = std::exchange(build.filters, {});
-    auto body     = node_operator(*found->second.body, build);
+    auto receiver      = std::exchange(build.filters, {});
+    auto const workers = std::exchange(build.workers, found->second.workers);
+    auto body          = node_operator(*found->second.body, build);
+    build.workers      = workers;
     check_filters_built(build, false);
     // Under a source of another exchange the sender feeds this stage through other workers, if
     // at all: its scan would wait for a join whose input may wait for what the scan sends.
@@ -774,8 +825,16 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     // that no stage of this worker reads to the sources in the order it meets them. Each input
     // is lowered alone, so the join builds its filters for the scans of its probe input only.
     // What it does not build stays for a join above.
-    auto above         = std::exchange(build.filters, {});
-    auto built         = node_operator(*join->build, build);
+    auto above        = std::exchange(build.filters, {});
+    auto const unread = build.unread.size();
+    auto built        = node_operator(*join->build, build);
+    // Such a stage keeps the source it is under open until its own sink ends. The build input
+    // would end that late, and the other workers wait for this worker's part of the merge.
+    if (join->merge && build.unread.size() != unread) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: a hash join that merges its runtime filters has, under its build "
+        "input, a stage that no stage of this worker reads");
+    }
     auto build_filters = std::exchange(build.filters, {});
     auto probe         = node_operator(*join->probe, build);
     auto probe_filters = std::exchange(build.filters, std::move(above));
@@ -807,6 +866,7 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
       joined->set_kept_build_streaming(true);
     }
     auto partitioned = planner::make_partitioned_join(std::move(joined), params, &build.sirius);
+    if (join->merge) { merge_filters(*publisher, *join->merge, build); }
     for (auto* scan : scans) {
       scan->wait_for(*publisher);
     }
@@ -902,6 +962,31 @@ void sources_of(const sirius_plan_node& node, std::set<uint32_t>& ids)
   if (auto* input = sirius_plan_node_input(&node)) { sources_of(*input, ids); }
 }
 
+/// Adds to @p numbers the exchange numbers that the filter merges of @p node and of what is
+/// under it take: one for each key position that a merged join's filters name.
+void merge_numbers_of(const sirius_plan_node& node, std::set<uint64_t>& numbers)
+{
+  if (auto join = std::get_if<ir::hash_join>(&node.value); join && join->merge) {
+    std::set<std::size_t> keys;
+    for (const auto& filter : join->filters) {
+      keys.insert(filter.column);
+    }
+    for (uint64_t number = join->merge->exchange_id;
+         number < join->merge->exchange_id + keys.size();
+         ++number) {
+      // A larger number would be a stream of another query.
+      if (number >= uint64_t{1} << exchange::query_stream_bits || !numbers.insert(number).second) {
+        throw sirius::invalid_input_exception(
+          "lower_worker_plans: a filter merge takes exchange number " + std::to_string(number) +
+          ", which another merge takes or which is not below 2^" +
+          std::to_string(exchange::query_stream_bits));
+      }
+    }
+  }
+  if (auto* built = sirius_plan_node_build_input(&node)) { merge_numbers_of(*built, numbers); }
+  if (auto* input = sirius_plan_node_input(&node)) { merge_numbers_of(*input, numbers); }
+}
+
 lowered_instance lower(std::span<const sirius_plan* const> plans,
                        const instance_bindings& bindings,
                        bool ends_query)
@@ -911,10 +996,13 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
   // The exchanges the stages send on, in the order of the stages.
   std::vector<uint32_t> sent;
   std::set<uint32_t> read;
+  std::set<uint64_t> merges;
   std::shared_ptr<const sirius_plan_node> root;
+  std::size_t root_workers = 0;
   for (const auto* plan : plans) {
     auto [body, output] = stage_of(*plan, bindings);
     sources_of(*body, read);
+    merge_numbers_of(*body, merges);
     std::map<exec::stream_id_t, exec::stream_input_spec> inputs;
     check_node(*body, bindings, inputs);
     // merge() leaves behind what the spec already has.
@@ -924,14 +1012,17 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
         "lower_worker_plans: two stages of the worker read exchange " +
         std::to_string(inputs.begin()->first));
     }
-    auto owned = std::shared_ptr<const sirius_plan_node>(ir::acquire(body));
+    auto owned         = std::shared_ptr<const sirius_plan_node>(ir::acquire(body));
+    auto const workers = plan->instance->workers->size;
     if (!output) {
       if (root) {
         throw sirius::invalid_input_exception(
           "lower_worker_plans: two stages of the worker have an output");
       }
-      root = std::move(owned);
-    } else if (!producers->emplace(output->exchange_id, producer{std::move(owned), *output})
+      root         = std::move(owned);
+      root_workers = workers;
+    } else if (!producers
+                  ->emplace(output->exchange_id, producer{std::move(owned), *output, workers})
                   .second) {
       throw sirius::invalid_input_exception(
         "lower_worker_plans: two stages of the worker send on "
@@ -939,6 +1030,15 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
         std::to_string(output->exchange_id));
     } else {
       sent.push_back(output->exchange_id);
+    }
+  }
+  // A merge's numbers are streams of the query, as the exchanges' are.
+  for (auto number : merges) {
+    if (auto const id = static_cast<uint32_t>(number);
+        read.contains(id) || producers->contains(id)) {
+      throw sirius::invalid_input_exception(
+        "lower_worker_plans: a filter merge takes exchange number " + std::to_string(number) +
+        ", which a stage of the worker reads or sends on");
     }
   }
   // The root is the stage with the output, which is the query's result; else the last stage
@@ -951,6 +1051,7 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
   if (!root && !unread.empty()) {
     auto last                    = producers->extract(unread.back());
     root                         = last.mapped().body;
+    root_workers                 = last.mapped().workers;
     lowered.spec.exchange_output = last.mapped().output;
     unread.pop_back();
   }
@@ -964,22 +1065,23 @@ lowered_instance lower(std::span<const sirius_plan* const> plans,
   }
   auto edges = lowered.spec.edges.value_or(exec::exchange_edges{});
   // The spec outlives the caller's plan handles.
-  lowered.spec.operators = [root, producers, edges, unread](duckdb::ClientContext& context) {
-    auto sirius = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    if (!sirius) {
-      throw sirius::invalid_input_exception(
-        "lower_instance_plan: Sirius is not registered on this connection");
-    }
-    build_state build{context, *sirius, *producers, edges, unread};
-    auto tree = node_operator(*root, build);
-    check_filters_built(build, true);
-    if (!build.unread.empty()) {
-      throw sirius::not_implemented_exception(
-        "lower_worker_plans: stages of one worker that do not feed one another, and no "
-        "exchange source after them that only other workers send to");
-    }
-    return tree;
-  };
+  lowered.spec.operators =
+    [root, root_workers, producers, edges, unread](duckdb::ClientContext& context) {
+      auto sirius = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
+      if (!sirius) {
+        throw sirius::invalid_input_exception(
+          "lower_instance_plan: Sirius is not registered on this connection");
+      }
+      build_state build{context, *sirius, *producers, edges, unread, root_workers};
+      auto tree = node_operator(*root, build);
+      check_filters_built(build, true);
+      if (!build.unread.empty()) {
+        throw sirius::not_implemented_exception(
+          "lower_worker_plans: stages of one worker that do not feed one another, and no "
+          "exchange source after them that only other workers send to");
+      }
+      return tree;
+    };
   return lowered;
 }
 
