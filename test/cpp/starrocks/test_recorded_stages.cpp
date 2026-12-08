@@ -18,6 +18,7 @@
 #include "exchange/fragment_edges.hpp"
 #include "exchange/transport.hpp"
 #include "exec/streaming_fragment.hpp"
+#include "log/sink.hpp"
 #include "plan/lower_instance_plan.hpp"
 #include "sirius_context.hpp"
 #include "yyjson.hpp"
@@ -517,8 +518,10 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
   // thread, so the ends closed above have left before this worker does; otherwise a peer can
   // wait for an end that was still queued.
   sirius_ctx->shutdown_exchange();
-  // Logs what this worker sent and received for the query, where its fragment has not.
+  // Logs what this worker sent and received for the query, where its fragment has not. The
+  // process leaves before the log's next timed flush.
   service->forget(query);
+  (void)sirius::log::get_sink()->flush();
 }
 
 TEST_CASE("the stage files of a folder build and lower without a run", "[.][stage_check]")
