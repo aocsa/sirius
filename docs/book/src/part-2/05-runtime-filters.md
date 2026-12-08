@@ -418,3 +418,42 @@ In distributed mode, the publisher can all-gather compatible Bloom filters acros
 the shares. If a worker cannot supply a usable share, the key's filter
 is skipped. The proposed `ValueExchange` makes this dependency visible in the plan.
 [Upstream cross-worker filter protocol](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#dynamic-filters-across-workers)
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+A runtime filter is a `sirius_runtime_filter`: an id that the host chooses, a column and flags.
+`sirius_plan_hash_join` takes the filters a join builds and `sirius_plan_scan_parquet_splits`
+the filters a scan applies; the two ends name the same id. Differences from this chapter:
+
+- **Properties, not nodes.** There is no `RuntimeFilterBuild`, `RuntimeFilterApply` or
+  `ValueExchange` node and no value id. Only a hash join builds a filter, from one of its key
+  positions, and only a split scan applies one.
+- **Which joins build.** An inner and a left semi join build filters; the other join types are
+  refused. That is the rule of V18 that the join must discard probe rows without a match.
+- **The host chooses the scope.** Without flags an id names a filter of one instance plan. With
+  `SIRIUS_RUNTIME_FILTER_QUERY` at both ends it names a filter of the query: the scan can be in
+  another stage of the same worker, one that sends through exchanges into the join's probe input.
+  Nothing derives a scope, and construction does not check that a filter over a hashed build is
+  merged before a scan below the probe's exchange applies it (V16, V17).
+- **The merge is stated on the join.** `sirius_plan_hash_join_merged` takes a
+  `sirius_runtime_filter_merge`: every worker of the join's stage builds a Bloom filter of one
+  size from its share of the build input, and every worker's scans apply the union. The merge
+  takes exchange numbers from the id space of the exchanges. The union goes to the workers of the
+  join's own stage; there is no `value_sink` or `value_source` to another set.
+- **No spec.** There is no `RuntimeFilterSpec`, `BloomGeometry` or `NullKeys`. A merged filter is
+  sized from `build_rows`, a row count of the whole build input that the host states, within the
+  Bloom budget the process is configured with. This answers
+  [open question 7](../reference/open-questions.md#7-bloom-geometry-and-kinds) with a host count
+  in place of an observed one.
+- **The scan waits without a limit.** A scan that applies filters produces no row before every
+  join that builds one of them has its build input complete. There is no `WaitPolicy`; the
+  design's default is never to wait
+  ([open question 6](../reference/open-questions.md#6-filter-waits)).
+- **Later checks.** That a join builds a filter which no scan under its probe applies, that a
+  scan applies one which no join builds, and that the key types agree, is checked when the
+  engine builds the fragment, not when the plan is constructed.

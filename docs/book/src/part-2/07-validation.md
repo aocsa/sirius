@@ -425,3 +425,30 @@ call on a handle returns `runtime_unavailable` until the process restarts
 A receiver checks a decision label when it receives a message on a decided exchange.
 Each such message carries a digest of the chosen label. Deliveries of boundaries and partition
 assignments carry a digest of the value. A mismatch fails the execution. [Decision agreement](06-adaptive-plans.md#why-every-worker-picks-the-same-label)
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+Of the three gates, the stack has the first, for one node at a time.
+
+- **Construction.** Each factory checks its own arguments: types, scopes, key positions in range,
+  unique output names, and that a terminal is not the input of another node. Every failure is
+  `SIRIUS_INVALID_ARGUMENT` with a message; there is no `invalid_plan` and no `PlanLocation`.
+  Node chains and expression trees are limited to 256 levels.
+- **No whole-plan pass.** `sirius_plan_from_root` checks that the root is not null.
+  `sirius_plan_create_instance` checks that the root is a terminal, that the worker index is
+  inside the set and that the stage name is valid. The invariants V1 to V28 have no counterpart:
+  what the distribution rules would check is a host obligation in the header's comments
+  ([Workers and distribution](02-workers-and-distribution.md#implemented-today)).
+- **Engine support and bindings.** There is no public `check` or `prepare`. The internal
+  lowering throws: for a node it has no operator for, such as a single-file scan, for a final
+  aggregate whose input is not its keys followed by one state per measure, and for bindings that
+  give a target set no ranks or put two workers of a sender set on one rank. The C API accepts
+  such plans. The pairing of runtime-filter ends is checked when the fragment is built.
+- **Across stages.** Nothing in the engine compares two plans of one query. The stack's StarRocks
+  test tools check sender counts and column types across fragments in Python before they write
+  the stages.

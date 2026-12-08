@@ -267,3 +267,45 @@ Part IV applies the same proposed preparation API to three hosts.
 - The DuckDB extension would translate its optimized plan into builder calls. [DuckDB integration](../part-4/01-duckdb-extension.md)
 - StarRocks would supply one plan for each fragment instance it schedules. [StarRocks integration](../part-4/02-starrocks.md)
 - The Distributed Sirius processes would each supply the same joined plan. [Distributed integration](../part-4/03-distributed-sirius.md)
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+The stack states one plan per stage instance (`sirius_plan_create_instance`) over worker sets
+(`sirius_worker_set_create`), with exchange halves (`sirius_plan_exchange_sink`,
+`sirius_plan_exchange_source`), split scans (`sirius_plan_scan_parquet_splits`), aggregate
+phases, hash and nested-loop joins, sort, top-N and runtime-filter ends (`sirius_runtime_filter`).
+An internal lowering turns each node into the engine operator it names. It binds, optimizes and
+plans nothing again and does not swap join sides, which is this chapter's rule that preparation
+does no planning.
+
+Where the stack differs from this chapter:
+
+- **The ownership rule holds in part.** In the plan: the exchange mode, keys and target set, the
+  sender set of a source, the aggregate phase, the build side of a join (always the second
+  input), and a filter merge with its exchange numbers. Not in the plan: the hash scheme and the
+  partition count of a hash exchange, the state types of an aggregate (states are plain columns,
+  read by position), and the size of a merged Bloom filter, which comes from the plan's
+  `build_rows` together with the process's own configuration.
+- **Rows that move are nodes; runtime filters that move are not.** A filter is a property of a
+  hash join and of a split scan ([Runtime filters](05-runtime-filters.md#implemented-today)).
+- **The host states facts that the design derives and checks.** No node carries a worker set or
+  a distribution, and nothing validates a whole plan
+  ([Workers and distribution](02-workers-and-distribution.md#implemented-today),
+  [Validation](07-validation.md#implemented-today)).
+- **Runtime choices are not plan values.** There is no `Decide` and no `Choose`
+  ([Adaptive plans](06-adaptive-plans.md#implemented-today)).
+- **One form.** Only the instance form exists, and stages are declared, not derived
+  ([Stages and bindings](04-stages-and-bindings.md#implemented-today)).
+- **Variants are calls or node kinds of their own** where the design has one node with options:
+  `sirius_plan_hash_join_merged`, `sirius_plan_hash_join_count`,
+  `sirius_plan_exchange_source_shared`, `sirius_plan_aggregate_having`, the split scan and the
+  nested-loop join ([Node catalog](../reference/node-catalog.md#in-the-typed-plan-stack-with-no-node-here)).
+- **Bindings and execution are not public.** Binding workers, lowering, starting and waiting are
+  engine headers that only in-tree C++ reaches.
+- **No safe Rust layer.** The stack regenerates the raw `sirius-sys` bindings only; the Rust
+  builder still has the two node kinds of main.

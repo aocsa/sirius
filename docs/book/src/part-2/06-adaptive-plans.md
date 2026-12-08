@@ -535,3 +535,25 @@ query. [Local layout selection](https://github.com/sirius-db/sirius/blob/3892b42
 
 In Q5 the front-end chooses one threshold, and the workers evaluate it against the measured
 size of the filtered orders. [Adaptivity in the engine](../part-5/04-adaptivity-in-the-engine.md)
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+Nothing of this chapter is implemented. The stack has no `Observe`, `Statistics`, `Decide`,
+decided exchange, decided partition count or `Choose`, and no resolved plan. Three things are
+near it:
+
+- **The host decides, and the lowering keeps the decision.** A broadcast or a hashed build is the
+  exchange mode the host wrote, and the two sides of a join are not swapped. Inside a worker the
+  engine still chooses its local layout.
+- **`Expression::choose` is another thing.** In the stack's C++ wrapper it is a CASE expression
+  (`sirius_expression_case`), not this chapter's `Relation::choose`.
+- **One run-time choice exists.** A partial aggregate that states the query's HAVING
+  (`sirius_plan_aggregate_having`) may drop a group early where it sees the whole group in one
+  batch. The final aggregate and the filter still follow, so the result is the same either way,
+  and an engine setting turns the early drop off
+  ([Node catalog](../reference/node-catalog.md#sirius_plan_aggregate_having)).

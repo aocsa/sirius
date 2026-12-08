@@ -656,3 +656,41 @@ states between GPUs of one host. With workers on two hosts, some states cross th
 Merging the partial states of two workers on one host before they cross x1 is a plan rewrite with
 an explicit `Aggregate combine` step, never an engine choice
 ([The logical edge and its physical shape](01-everything-in-the-plan.md#the-logical-edge-and-its-physical-shape)).
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+An exchange is two calls, `sirius_plan_exchange_sink` and `sirius_plan_exchange_source`, that
+share a host-chosen exchange number. The sink takes a `sirius_exchange` with one of three modes:
+`SIRIUS_EXCHANGE_HASH`, `SIRIUS_EXCHANGE_GATHER` or `SIRIUS_EXCHANGE_BROADCAST`. The aggregate
+phases are `SIRIUS_AGGREGATE_PARTIAL`, `SIRIUS_AGGREGATE_FINAL` and `SIRIUS_AGGREGATE_SINGLE` of
+`sirius_plan_aggregate`. Differences from this chapter:
+
+- **Only the halves.** There is no `Exchange` node of a joined plan.
+- **Three modes without options.** Keys are column positions. `Partitions`, `HashScheme`,
+  `NullRouting`, `GatherOrder` and `Durability` do not exist, nor do the range, round-robin,
+  forward and decided modes. A hash exchange sends a row to the target worker that a hash of its
+  keys chooses; the plan names neither the hash nor a partition count. A gather still requires a
+  target set of size 1 (V19).
+- **No partitioning signature.** A source takes a schema, a sender set and a stage name, and no
+  exchange description, so a stage cannot tell a hashed input from a gathered or a broadcast one,
+  and co-partitioning of two join inputs is not checked.
+- **Ids are the host's.** An exchange id is a plain 32-bit number that is not checked against
+  any other plan.
+- **No ordered gather.** A stage that needs an order sorts again above its exchange source.
+- **Several readers of one exchange** are stated with `sirius_plan_exchange_source_shared`
+  ([Node catalog](../reference/node-catalog.md#sirius_plan_exchange_source_shared)).
+- **NOT IN is a join type.** `SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI` has one key and reads a build
+  input that a broadcast gave every worker; the engine runs it as a mark join under a filter.
+  The co-partitioned form of [Mark joins need the whole build](#mark-joins-need-the-whole-build)
+  cannot be stated.
+- **Aggregate states are plain columns.** A partial aggregate gives one column per measure, with
+  the measure's own type; an average gives its sum under the measure's name and an Int64 count
+  under `<name>.count`. The final aggregate restates the keys and each measure with the position
+  of its state, where the design's final aggregate takes no arguments and the state types travel
+  in the schema. There is no combine phase and there are no grouping sets. A sum of an Int64
+  column stays Int64.

@@ -415,3 +415,33 @@ side is `replicated`, and the join derives `mode=broadcast_build`.
 
 Hashing both inputs on the corresponding join keys would also bring matching rows together.
 [Co-partitioning](03-exchanges.md#the-partitioning-signature-and-co-partitioning)
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) extends the merged
+plan builder; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack) lists its
+calls and their status. It is under review and its order and a few C signatures may change, so
+this section names calls and leaves their parameters to the header.
+
+Worker sets are `sirius_worker_set_create` and `sirius_worker_set_size` (C++ `WorkerSet::create`,
+`size()`, `at(i)`). A scan of explicit splits is `sirius_plan_scan_parquet_splits` over
+`sirius_scan_split` descriptors. Differences from this chapter:
+
+- **Every set is sized.** There is no `WorkerSet::local()` and no unsized set, and a set has no
+  name accessor. `at(i)` returns a `Worker` that holds the set handle and an index, not a
+  `WorkerRef` with the set's name.
+- **A node does not name a set.** A set appears in three places only: the targets of an exchange
+  sink, the senders of an exchange source, and the instance plan itself. A scan takes no set, so
+  two inputs of a join cannot be seen to be on different sets.
+- **One shard kind.** The split scan is this chapter's `Shards::splits`: the host gives each
+  instance its list. A split is a path, an offset and a length; the byte range is required, the
+  files are local, and a split owns the row groups that start inside its range, as here. It is a
+  factory and a node kind of its own (`SIRIUS_NODE_PARQUET_SPLIT_SCAN`). The other shard kinds,
+  `TableSource`, sized files and manifests do not exist. A plan description prints the split scan
+  as `shards=explicit_splits`, the name this chapter gives to another kind.
+- **No `Distribution` property.** Nothing derives or checks one. The same requirements are host
+  obligations in the header's comments: a single-phase aggregate where all rows of a group are
+  on one worker, a final aggregate with every state of a group in its input, a null-aware anti
+  join and a nested-loop join whose workers each read the whole build input, and a count join
+  whose two inputs an exchange hashed on the key. Neither error of
+  [Errors the distribution catches](#errors-the-distribution-catches) is caught.

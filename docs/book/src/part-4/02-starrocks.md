@@ -642,3 +642,62 @@ checks them across plans: the frontend must give the producers of both join side
 A filter that would have to travel back to an already completed scan cannot prune that scan. It can be omitted for this inner join. Where the frontend splits an aggregate across fragments,
 that input carries state types, which the API cannot declare yet
 ([open question 31](../reference/open-questions.md#31-dialect-semantics)).
+
+## Implemented today
+
+*In the typed-plan stack, not in main.* The stack (branches `stacked/tp-*`) runs recorded
+StarRocks plans through the plan API; [API at a glance](../reference/api-at-a-glance.md#the-typed-plan-stack)
+lists its calls. It is under review and its order and a few C signatures may change.
+
+What runs: a Python script reads the fragments that a frontend planned for one query, recorded as
+JSON, and writes one stage file per fragment instance. A test program reads the stage files, and
+each process builds the plans of its own compute node with the C++ plan API
+(`Plan::create_instance` over `sirius_plan_create_instance`), lowers them and runs them, one
+process per GPU, with Sirius carrying the exchanges between them. The process that has the
+query's output writes the rows to a file.
+
+The mapping follows [the table above](#mapping-the-frontends-vocabulary) in these rows: a worker
+set per fragment with instance k as worker k (`sirius_worker_set_create`), the frontend's
+exchange node id as the exchange id, hash, gather and broadcast sinks
+(`sirius_plan_exchange_sink`), a sized sender set on the source (`sirius_plan_exchange_source`),
+scan ranges as splits in the plan (`sirius_plan_scan_parquet_splits`) and the result as an
+output node.
+
+Where it differs from this chapter:
+
+- **Who translates.** The translator is test tooling under `test/cpp/starrocks`, offline and over
+  the whole query: it needs every fragment, for example to take the columns of an exchange
+  source from the fragment that sends them. In this chapter each compute node translates the
+  instance it receives. Upstream works towards that form: a draft Rust translator in the compute
+  node, on the Rust builder ([#2843](https://github.com/sirius-db/sirius/pull/2843), issues
+  [#2838](https://github.com/sirius-db/sirius/issues/2838) and
+  [#2839](https://github.com/sirius-db/sirius/issues/2839)).
+- **Sets.** Every set is sized; there is no `frag1[?]`.
+- **Sinks.** A random sink has no mode and stops the translator. A merging exchange has no
+  ordered gather: the receiver sorts again, or takes the first rows again, and an offset stops
+  the translator.
+- **Bindings and execution.** Placement is an internal structure that maps each worker of a set
+  to a process of the exchange service, and prepare, start and wait are engine headers, not
+  `Bindings` and `context.prepare` ([Stages and bindings](../part-2/04-stages-and-bindings.md#implemented-today)).
+  The public design is upstream issue [#2461](https://github.com/sirius-db/sirius/issues/2461).
+  Two workers of a sender set on one process are refused.
+- **Admission.** The stack answers the open point of [What prepare binds](#what-prepare-binds).
+  By default every stage that a compute node runs is lowered into one fragment, which the engine
+  admits once. On `stacked/tp-query-group` each stage can be a fragment of its own that joins a
+  query group, which is admitted once and stopped together.
+- **No handshake.** The two ends of an exchange agree by exchange id; there is no edge signature
+  and no `binding_mismatch`. The Python tools check sender counts and column types across
+  fragments instead.
+- **Runtime filters.** The translator writes a filter only where the join and the scan are in
+  one fragment, and leaves every other filter out with a note. The plan API can also state a
+  filter of the query across stages of one worker (`SIRIUS_RUNTIME_FILTER_QUERY`) and a merge
+  across the workers of the join's stage (`sirius_plan_hash_join_merged`), but it has no
+  `value_sink` or `value_source`, no filter spec and no bounded wait
+  ([Runtime filters](../part-2/05-runtime-filters.md#implemented-today)).
+- **Aggregate states.** A partial state crosses a fragment boundary as plain columns that the
+  receiving exchange source declares, which settles the state-type point of
+  [Getting there](#getting-there) by flattening.
+- **Order of delivery.** The stack starts at this chapter's second step, exchanges that Sirius
+  carries between open instance plans. It has no host-carried first step.
+- **Cancellation.** A query that fails on one process is aborted on every process the exchange
+  service knows, not along the plan's edges.

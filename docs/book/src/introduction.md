@@ -47,6 +47,12 @@ materialized outputs first, then adding live streaming. The distributed plan voc
 validation rules and failure protocols in these chapters are design material for discussion.
 [Plan construction](https://github.com/sirius-db/sirius/issues/1750) · [Execution API](https://github.com/sirius-db/sirius/issues/2461)
 
+A series of branches that is not in `main`, the typed-plan stack, implements part of that
+vocabulary on the merged builder: worker sets, exchange sinks and sources, instance plans,
+aggregates, joins, sort and top-N. [API at a glance](reference/api-at-a-glance.md#implementation-status)
+gives the status of each part, and each chapter of Part II ends with what is implemented today
+and where it differs from the design.
+
 ## From plan to result
 
 You can build a plan without a context. A **worker** is a logical slot for work on one GPU.
