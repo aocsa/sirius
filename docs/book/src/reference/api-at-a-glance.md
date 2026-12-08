@@ -80,7 +80,8 @@ to these names.
 *In the typed-plan stack, not in main.* The stack is a series of branches on top of the merged
 builder (`stacked/tp-*`; this page describes `stacked/tp-recorded-stages` at `05742c35b`, and
 `stacked/tp-query-group` at `c94edfd80` for the query group). It adds 38 C calls to
-`<sirius-c/plan/plan.h>`, each with a C++ wrapper in `<sirius/plan/plan.hpp>`, four types, and
+`<sirius-c/plan/plan.h>`, with C++ wrappers over them in `<sirius/plan/plan.hpp>`
+(`PlanNode::hash_join` goes through `sirius_plan_hash_join_merged`), four types, and
 an internal lowering of an instance plan to engine operators. It states all 22 TPC-H queries as
 stages on four workers. It is under review, its branches are about to be reordered, and a few C
 signatures may change: take the names below as the current ones, and the header as the
@@ -106,7 +107,8 @@ Four more differences belong to no chapter:
   (`sirius-plan-builder`) is unchanged, and its `PlanNodeKind` has the two members of main.
 - **Functions are calls.** LIKE, year and substring are entry points of their own; there is no
   `Expression::call` and no `Registry`.
-- **A raw handle.** `Plan::c_plan()` returns the C handle; no wrapper on main gives one out.
+- **A raw handle.** `Plan::c_plan()` returns the C handle. No C++ wrapper on main gives one out;
+  the Rust builder has a hidden `Plan::into_raw`.
 - **Comments.** Three C++ comments disagree with the C header (string comparisons, the types a
   measure reads, the scope of a scan's filter), and the file comment of the C header still
   describes the first subset. This page follows the C header.
@@ -174,7 +176,7 @@ has the same name without the prefix unless the row says otherwise.
 | | `Plan::create`, `fingerprint`, `worker_sets`, `inputs`, `stages`, `to_mermaid` | planned | | |
 | [Node view](#node-view) | `kind()`, `children()` | main | `sirius_plan_node_get_kind`, `sirius_plan_node_input` | The stack adds ten node kinds and `sirius_plan_node_build_input` for the second input of a join. |
 | [Rewrites](#rewrites) | All | planned | | A scan predicate is a builder call in the stack ([below](#in-the-stack-with-no-entry-in-the-design)). |
-| [Bindings, preparation and execution](#bindings-preparation-and-execution) | All | planned | | Internal in the stack: `sirius::plan::instance_bindings`, `lower_instance_plan`, `lower_worker_plans`, a streaming fragment with `start()` and `wait()`, and on `stacked/tp-query-group` a query group. |
+| [Bindings, preparation and execution](#bindings-preparation-and-execution) | All | planned | | Internal in the stack: `sirius::plan::instance_bindings`, `lower_instance_plan`, `lower_worker_plans`, a streaming fragment with `build()` and `run()`, and on `stacked/tp-query-group` `start()`, `wait()` and a query group. |
 | [Velox adapter](#velox-adapter-siriusvelox) | All | planned | | |
 
 ### In the stack, with no entry in the design

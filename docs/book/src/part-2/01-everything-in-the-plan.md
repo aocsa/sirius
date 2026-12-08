@@ -305,7 +305,7 @@ Where the stack differs from this chapter:
   `sirius_plan_hash_join_merged`, `sirius_plan_hash_join_count`,
   `sirius_plan_exchange_source_shared`, `sirius_plan_aggregate_having`, the split scan and the
   nested-loop join ([Node catalog](../reference/node-catalog.md#in-the-typed-plan-stack-with-no-node-here)).
-- **Bindings and execution are not public.** Binding workers, lowering, starting and waiting are
+- **Bindings and execution are not public.** Binding workers, lowering, building and running are
   engine headers that only in-tree C++ reaches.
 - **No safe Rust layer.** The stack regenerates the raw `sirius-sys` bindings only; the Rust
   builder still has the two node kinds of main.

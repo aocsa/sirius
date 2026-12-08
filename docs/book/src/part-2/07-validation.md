@@ -450,5 +450,6 @@ Of the three gates, the stack has the first, for one node at a time.
   give a target set no ranks or put two workers of a sender set on one rank. The C API accepts
   such plans. The pairing of runtime-filter ends is checked when the fragment is built.
 - **Across stages.** Nothing in the engine compares two plans of one query. The stack's StarRocks
-  test tools check sender counts and column types across fragments in Python before they write
-  the stages.
+  test tools check, in Python and before they write the stages, that a source's sender count is
+  the sending fragment's instance count and that its columns are the sender's slots. They compare
+  no column types.

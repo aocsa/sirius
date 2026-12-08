@@ -130,9 +130,10 @@ progress also depends on fair scheduling and enough space to drain or spill buff
 **In the typed-plan stack, not in main.** The stack answers the last-slot case inside one engine. The
 fragments of one query on a worker are members of one query group, which holds one admission
 permit: a receiver that starts before its sender waits for rows under that permit, and the
-sender joins and runs. Without a group, the lowering can run every stage of a worker as one
-fragment, which is admitted once. Nothing coordinates admission across processes; that stays
-with the host. The query group is on `stacked/tp-query-group`.
+sender joins and runs. The lowering can also run every stage of a worker as one fragment, which
+is admitted once: without a group on `stacked/tp-recorded-stages`, and as a group of one member
+on `stacked/tp-query-group`, where the query group is. Nothing coordinates admission across
+processes; that stays with the host.
 
 ## 6. Filter waits
 

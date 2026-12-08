@@ -677,8 +677,8 @@ Where it differs from this chapter:
   ordered gather: the receiver sorts again, or takes the first rows again, and an offset stops
   the translator.
 - **Bindings and execution.** Placement is an internal structure that maps each worker of a set
-  to a process of the exchange service, and prepare, start and wait are engine headers, not
-  `Bindings` and `context.prepare` ([Stages and bindings](../part-2/04-stages-and-bindings.md#implemented-today)).
+  to a process of the exchange service, and lowering, building and running a stage are engine
+  headers, not `Bindings` and `context.prepare` ([Stages and bindings](../part-2/04-stages-and-bindings.md#implemented-today)).
   The public design is upstream issue [#2461](https://github.com/sirius-db/sirius/issues/2461).
   Two workers of a sender set on one process are refused.
 - **Admission.** The stack answers the open point of [What prepare binds](#what-prepare-binds).
@@ -686,8 +686,8 @@ Where it differs from this chapter:
   admits once. On `stacked/tp-query-group` each stage can be a fragment of its own that joins a
   query group, which is admitted once and stopped together.
 - **No handshake.** The two ends of an exchange agree by exchange id; there is no edge signature
-  and no `binding_mismatch`. The Python tools check sender counts and column types across
-  fragments instead.
+  and no `binding_mismatch`. The Python tools check sender counts and the slots of the columns
+  across fragments instead.
 - **Runtime filters.** The translator writes a filter only where the join and the scan are in
   one fragment, and leaves every other filter out with a note. The plan API can also state a
   filter of the query across stages of one worker (`SIRIUS_RUNTIME_FILTER_QUERY`) and a merge

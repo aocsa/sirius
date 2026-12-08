@@ -518,10 +518,11 @@ are `sirius_plan_exchange_source` nodes or split scans. `sirius_plan_is_instance
   exchange service and the host's number for the query. There is no `Endpoint`, `ExecutionId`,
   `Bindings` or `Context::prepare`. A sender set that puts two workers on one rank is refused;
   this chapter lets one endpoint host several workers.
-- **Prepare, start and wait are internal.** `lower_instance_plan` lowers one stage to a streaming
+- **Preparing and running are internal.** `lower_instance_plan` lowers one stage to a streaming
   fragment, and `lower_worker_plans` lowers every stage that one worker runs as one fragment,
-  which the engine admits once. On `stacked/tp-query-group` each stage can instead be a fragment
-  that joins a query group: the engine admits the group once and stops its members together
-  ([open question 15](../reference/open-questions.md#15-one-context-per-process)).
+  which the engine admits once. The fragment has `build()` and `run()`. On
+  `stacked/tp-query-group` it also has `start()` and `wait()`, and each stage can instead be a
+  fragment that joins a query group: the engine admits the group once and stops its members
+  together ([open question 15](../reference/open-questions.md#15-one-context-per-process)).
 - **No host-carried edges.** There is no `Input` and no `Values` node. The stack starts with
   exchanges that Sirius carries between open instance plans.
