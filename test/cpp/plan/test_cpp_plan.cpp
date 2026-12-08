@@ -203,6 +203,57 @@ TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][
   CHECK_FALSE(scan.aggregate(AggregatePhase::single, {}, {}).has_value());
 }
 
+TEST_CASE("A C++ partial aggregate states the HAVING of TPC-H query 18", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"l_orderkey", DataType::int64, true}, {"l_quantity", DataType::float64, true}};
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "sum_qty"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, sum).value();
+  auto const large   = [](const PlanNode& node) {
+    return node.column(1)
+      .value()
+      .compare(Comparison::greater, Expression::literal_float64(300).value())
+      .value();
+  };
+
+  // The orders of more than 300 items: the scan's aggregate drops the others that it has
+  // whole, and the merge of the states is filtered by the same predicate over its own columns.
+  auto kept = partial.having(large(partial)).value();
+  CHECK(kept.kind() == PlanNodeKind::aggregate);
+  CHECK(kept.input().value().kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(kept.schema().size() == 2);
+  auto merged = kept.aggregate(AggregatePhase::final, keys, sum).value();
+  CHECK(Plan::from_root(merged.filter(large(merged)).value()).value().describe().value() ==
+        "e1 = $1\n"
+        "e2 = 300\n"
+        "e0 = e1 > e2\n"
+        "e4 = $1\n"
+        "e5 = 300\n"
+        "e3 = e4 > e5\n"
+        "Filter(e0)\n"
+        "└─ Aggregate final keys=[l_orderkey] measures=[sum(sum_qty)]\n"
+        "   └─ Aggregate partial keys=[l_orderkey] measures=[sum(l_quantity)] having=e3\n"
+        "      └─ Scan lineitem [l_orderkey, l_quantity]  shards=explicit_splits\n");
+
+  // Only a partial aggregate with keys takes one, and only over its own columns.
+  for (auto const& refused : {merged.having(large(merged)),
+                              scan.aggregate(AggregatePhase::single, keys, sum)
+                                .value()
+                                .having(Expression::literal_boolean(true).value()),
+                              kept.having(large(kept)),
+                              partial.having(large(scan)),
+                              partial.having(partial.column(1).value())}) {
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == ErrorCode::invalid_argument);
+  }
+  CHECK(partial.having(large(scan)).error().message ==
+        "HAVING predicate belongs to another input scope");
+}
+
 TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][plan]")
 {
   using namespace sirius;

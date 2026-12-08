@@ -206,6 +206,49 @@ bool meet_at_most_at_ends(std::vector<key_range>& ranges)
   return true;
 }
 
+/// row_group_key_ranges() of @p column for each of @p files, read with @p footers; nullopt for
+/// a file whose footer cannot be read.
+std::vector<std::optional<std::vector<key_range>>> files_key_ranges(
+  std::vector<std::string> const& files,
+  std::string const& column,
+  parquet_footer_reader const& footers)
+{
+  std::vector<std::optional<std::vector<key_range>>> ranges(files.size());
+  std::atomic<std::size_t> next{0};
+  auto const read = [&] {
+    for (auto i = next++; i < files.size(); i = next++) {
+      try {
+        if (auto const file = footers(files[i])) {
+          ranges[i] = row_group_key_ranges(*file, column);
+        }
+      } catch (...) {
+        ranges[i].reset();
+      }
+    }
+  };
+  {
+    std::vector<std::jthread> readers(std::min<std::size_t>(16, files.size()));
+    for (auto& reader : readers) {
+      reader = std::jthread(read);
+    }
+  }
+  return ranges;
+}
+
+/// Whether a whole group's partial in @p grouped is its merged value.
+bool partial_is_final(op::sirius_physical_grouped_aggregate const& grouped)
+{
+  using K = cudf::aggregation::Kind;
+  return std::ranges::all_of(grouped.cudf_aggregates,
+                             [](K kind) {
+                               return kind == K::SUM || kind == K::MIN || kind == K::MAX ||
+                                      kind == K::COUNT_VALID || kind == K::COUNT_ALL;
+                             }) &&
+         !grouped.has_grouping_sets() && !grouped.has_avg && !grouped.has_count_distinct &&
+         !grouped.has_stddev_samp() &&
+         std::ranges::none_of(grouped.cudf_aggregate_is_wide_integer_sum, std::identity{});
+}
+
 /// Join types that never emit a build row without a probe match, so a build seen by every worker
 /// yields each output row on one worker only.
 bool emits_build_rows_only_with_probe(duckdb::JoinType type)
@@ -246,18 +289,11 @@ struct rewriter {
     if (below->type != T::HASH_GROUP_BY) { return skip("no partial aggregate"); }
     auto& grouped = below->Cast<op::sirius_physical_grouped_aggregate>();
     // A whole group's partial must be its merged value, in the merge's types.
-    using K               = cudf::aggregation::Kind;
-    bool const final_kind = std::ranges::all_of(grouped.cudf_aggregates, [](K kind) {
-      return kind == K::SUM || kind == K::MIN || kind == K::MAX || kind == K::COUNT_VALID ||
-             kind == K::COUNT_ALL;
-    });
-    bool refs_in_output   = true;
+    bool refs_in_output = true;
     sirius::ast::visit_references(*having.expression, [&](sirius::ast::reference const& ref) {
       refs_in_output = refs_in_output && ref.column_index < grouped.types.size();
     });
-    if (!final_kind || !refs_in_output || grouped.has_grouping_sets() || grouped.has_avg ||
-        grouped.has_count_distinct || grouped.has_stddev_samp() ||
-        std::ranges::any_of(grouped.cudf_aggregate_is_wide_integer_sum, std::identity{})) {
+    if (!partial_is_final(grouped) || !refs_in_output) {
       return skip("an aggregate whose partial is not its final value");
     }
     if (grouped.has_physical_overrides() || merge.has_physical_overrides() ||
@@ -316,25 +352,7 @@ struct rewriter {
                                                             std::string const& column)
   {
     auto const began = std::chrono::steady_clock::now();
-    std::vector<std::optional<std::vector<key_range>>> ranges(files.size());
-    std::atomic<std::size_t> next{0};
-    auto const read = [&] {
-      for (auto i = next++; i < files.size(); i = next++) {
-        try {
-          if (auto const file = footers(files[i])) {
-            ranges[i] = row_group_key_ranges(*file, column);
-          }
-        } catch (...) {
-          ranges[i].reset();
-        }
-      }
-    };
-    {
-      std::vector<std::jthread> readers(std::min<std::size_t>(16, files.size()));
-      for (auto& reader : readers) {
-        reader = std::jthread(read);
-      }
-    }
+    auto ranges      = files_key_ranges(files, column, footers);
     // One row per file: its name's hash and its key range. A rank that cannot prove its files
     // sends the empty range (1, 0).
     std::vector<std::array<std::int64_t, 3>> mine;
@@ -954,6 +972,56 @@ void install_filter_merge(op::sirius_physical_hash_join& join,
   // already running completes on its own.
   join.children[1]->add_finalize_listener(
     [&session = join.dynamic_filter_session()] { session.finish_input(); });
+}
+
+bool install_complete_group_having(op::sirius_physical_grouped_aggregate& partial,
+                                   sirius::ast::node const& predicate,
+                                   std::size_t key,
+                                   std::vector<std::string> const& files,
+                                   std::string const& column,
+                                   parquet_footer_reader const& footers)
+{
+  auto const type = partial.types[key].id();
+  if (!partial_is_final(partial) ||
+      (type != sirius::type_id::BIGINT && type != sirius::type_id::INTEGER)) {
+    SIRIUS_LOG_INFO(
+      "[complete-group HAVING] not applied: an aggregate whose partial is not its "
+      "final value, or a group key that is not an integer");
+    return false;
+  }
+  auto const began = std::chrono::steady_clock::now();
+  auto ranges      = files_key_ranges(files, column, footers);
+  std::vector<std::int64_t> bounds;
+  bool proven = true;
+  for (auto& file : ranges) {
+    if (!file || !meet_at_most_at_ends(*file)) {
+      proven = false;
+      bounds = {};
+      break;
+    }
+    for (auto const& [lo, hi] : *file) {
+      bounds.push_back(lo);
+      bounds.push_back(hi);
+    }
+  }
+  std::sort(bounds.begin(), bounds.end());
+  bounds.erase(std::unique(bounds.begin(), bounds.end()), bounds.end());
+  SIRIUS_LOG_INFO(
+    "[complete-group HAVING] {}: {} over {} files of this worker, {} row-group bounds, {} ms",
+    column,
+    proven ? "proven" : "not proven",
+    files.size(),
+    bounds.size(),
+    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began)
+      .count());
+  if (!proven) { return false; }
+  auto filter              = std::make_shared<op::complete_group_having>();
+  filter->predicate        = sirius::ast::clone(predicate);
+  filter->key              = static_cast<cudf::size_type>(key);
+  filter->row_group_bounds = rewriter::device_column(
+    bounds, type == sirius::type_id::BIGINT ? cudf::type_id::INT64 : cudf::type_id::INT32);
+  partial.complete_groups = std::move(filter);
+  return true;
 }
 
 void install_sort_boundaries(op::sirius_physical_sort_sample& sample,

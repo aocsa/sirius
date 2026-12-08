@@ -11,6 +11,7 @@
 #include "exchange/fragment_edges.hpp"
 #include "exchange/loopback_workers.hpp"
 #include "exec/streaming_fragment.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -211,12 +213,14 @@ void run_receiver(streaming_fragment& fragment,
 }
 
 /// Runs @p stages, which are in dependency order and end with the stage that has the query's
-/// output, on @p world loopback workers, and returns the rows of that output.
+/// output, on @p world loopback workers, and returns the rows of that output. @p built, if
+/// given, sees the operators of each stage as the lowering made them.
 std::vector<std::vector<duckdb::Value>> run_stages(
   const std::vector<stage>& stages,
   worker_t world,
   const std::map<std::string, std::vector<worker_t>>& worker_ranks,
-  std::uint64_t query)
+  std::uint64_t query,
+  const std::function<void(sirius::op::sirius_physical_operator&)>& built = {})
 {
   auto con        = engine_connection();
   auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
@@ -232,8 +236,16 @@ std::vector<std::vector<duckdb::Value>> run_stages(
       bindings.worker_ranks = worker_ranks;
       bindings.service      = ranks.all[stage.rank].service;
       bindings.query        = query;
-      fragments.push_back(std::make_unique<streaming_fragment>(
-        *con.context, lower_instance_plan(*stage.plan.c_plan(), bindings).spec));
+      auto spec             = lower_instance_plan(*stage.plan.c_plan(), bindings).spec;
+      if (built) {
+        spec.operators = [operators = std::move(spec.operators),
+                          &built](duckdb::ClientContext& context) {
+          auto body = operators(context);
+          built(*body);
+          return body;
+        };
+      }
+      fragments.push_back(std::make_unique<streaming_fragment>(*con.context, std::move(spec)));
     }
     // A receiver is built before its senders, so its source is attached before their first
     // batch. They run in dependency order: each stage is admitted on its own.
@@ -7860,6 +7872,194 @@ TEST_CASE(
                            {"root", {0}}},
                           query + 1),
                expected);
+  }
+}
+
+TEST_CASE(
+  "a lowered partial aggregate that states the HAVING drops the groups it has whole, and the "
+  "final aggregate and the filter return DuckDB's rows",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The orders of more than 250 items, as query 18 finds its large orders. lineitem is in 4
+  // files of a quarter of the order keys each, in several row groups: no order is in two files.
+  // `sorted` has the lines in key order, so an order inside the key range of a row group is
+  // whole there, and an order at the end of one goes on in the next, which is another scan
+  // batch, and on 4 workers that each read a share of every file, another worker. In `mixed`
+  // the lines are in the order of their parts: every row group has keys of the whole file.
+  auto con = cpu_connection();
+  struct layout {
+    std::string name;
+    std::string order;
+    bool whole_groups;
+    std::uint64_t query;
+  };
+  auto const expected = rows_of(
+    *con.Query("SELECT l_orderkey, sum(l_quantity) FROM read_parquet('" + tpch().lineitem() +
+               "') GROUP BY l_orderkey HAVING sum(l_quantity) > 250 ORDER BY l_orderkey"));
+  REQUIRE(expected.size() > 100);
+
+  Field columns[]   = {{"l_orderkey", DataType::int64, true},
+                       {"l_quantity", DataType::float64, true}};
+  std::size_t key[] = {0};
+  Measure sum[]     = {{AggregateFunction::sum, 1, "sum_qty"}};
+  SortKey order[]   = {{0}};
+  auto const large  = [](const PlanNode& rows) {
+    return rows.column(1)
+      .value()
+      .compare(Comparison::greater, Expression::literal_float64(250).value())
+      .value();
+  };
+  auto const partial = [&](std::vector<ScanSplit> splits) {
+    auto const states =
+      PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(columns).value())
+        .value()
+        .aggregate(AggregatePhase::partial, key, sum)
+        .value();
+    return states.having(large(states)).value();
+  };
+  auto const merged = [&](const PlanNode& states) {
+    auto const sums = states.aggregate(AggregatePhase::final, key, sum).value();
+    return sums.filter(large(sums)).value().sort(order).value();
+  };
+
+  for (auto const& [name, order_by, whole_groups, query] :
+       {layout{"sorted", "l_orderkey", true, 241},
+        layout{"mixed", "l_partkey, l_orderkey", false, 243}}) {
+    INFO("lineitem " << name);
+    std::vector<std::string> files;
+    std::string list;
+    for (int file = 0; file < 4; ++file) {
+      files.push_back(
+        (tpch().directory / ("having_" + name + "_" + std::to_string(file) + ".parquet")).string());
+      list += (file ? ", '" : "'") + files.back() + "'";
+      auto const copied =
+        con.Query("COPY (SELECT l_orderkey, l_quantity FROM read_parquet('" + tpch().lineitem() +
+                  "') WHERE l_orderkey > " + std::to_string(file * 150000) +
+                  " AND l_orderkey <= " + std::to_string((file + 1) * 150000) + " ORDER BY " +
+                  order_by + ") TO '" + files.back() + "' (FORMAT parquet, ROW_GROUP_SIZE 20000)");
+      INFO(copied->GetError());
+      REQUIRE_FALSE(copied->HasError());
+    }
+    // Row groups of a file whose key ranges meet at their ends: an order in two of them.
+    if (whole_groups) {
+      auto const shared_ends = rows_of(*con.Query(
+        "SELECT count(*) FROM (SELECT stats_max_value AS last, lead(stats_min_value) OVER "
+        "(PARTITION BY file_name ORDER BY row_group_id) AS next FROM parquet_metadata([" +
+        list + "]) WHERE path_in_schema = 'l_orderkey') WHERE last = next"));
+      REQUIRE(shared_ends.at(0).at(0).GetValue<std::int64_t>() > 0);
+    }
+
+    // The HAVING of each partial aggregate that the lowering gave one.
+    std::vector<std::shared_ptr<const sirius::op::complete_group_having>> stated;
+    std::function<void(sirius::op::sirius_physical_operator&)> const collect =
+      [&](sirius::op::sirius_physical_operator& node) {
+        if (node.type == T::HASH_GROUP_BY) {
+          auto const& having =
+            node.Cast<sirius::op::sirius_physical_grouped_aggregate>().complete_groups;
+          if (having) { stated.push_back(having); }
+        }
+        for (auto& child : node.children) {
+          collect(*child);
+        }
+      };
+    auto const check_dropped = [&](std::size_t partials) {
+      if (!whole_groups) {
+        CHECK(stated.empty());
+        return;
+      }
+      REQUIRE(stated.size() == partials);
+      std::uint64_t seen = 0;
+      std::uint64_t kept = 0;
+      for (auto const& having : stated) {
+        CHECK(having->key == 0);
+        seen += having->groups_seen.load();
+        kept += having->groups_kept.load();
+      }
+      CHECK(kept >= expected.size());
+      CHECK(kept < seen / 10);
+      stated.clear();
+    };
+
+    // On one worker: the partial aggregate over every file, hashed to the final aggregate.
+    {
+      auto const scans  = WorkerSet::create("scan", 1).value();
+      auto const finals = WorkerSet::create("final", 1).value();
+      std::vector<ScanSplit> splits;
+      for (auto const& file : files) {
+        splits.push_back(share_of(file, 0, 1));
+      }
+      auto const states = partial(splits);
+      std::vector<stage> stages;
+      stages.push_back(
+        {Plan::create_instance(
+           "S1", scans.at(0), states.exchange_sink(1, Exchange::hash({0}, finals), "S2").value())
+           .value(),
+         0,
+         false});
+      stages.push_back({Plan::create_instance(
+                          "S2",
+                          finals.at(0),
+                          merged(PlanNode::exchange_source(1, states.schema(), scans, "S1").value())
+                            .output("result")
+                            .value())
+                          .value(),
+                        0,
+                        true});
+      check_rows(run_stages(stages, 1, {{"scan", {0}}, {"final", {0}}}, query, collect), expected);
+      check_dropped(1);
+    }
+
+    // On 4 workers, each with a share of every file: hashed on the key to 4 final aggregates
+    // that filter and sort, gathered to the root, which sorts again.
+    auto const scans  = WorkerSet::create("scan", 4).value();
+    auto const finals = WorkerSet::create("final", 4).value();
+    auto const root   = WorkerSet::create("root", 1).value();
+    std::vector<stage> stages;
+    std::optional<Schema> states;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      std::vector<ScanSplit> splits;
+      for (auto const& file : files) {
+        splits.push_back(share_of(file, worker, 4));
+      }
+      auto const rows = partial(splits);
+      states          = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S1", scans.at(worker), rows.exchange_sink(1, Exchange::hash({0}, finals), "S2").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> sums;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = merged(PlanNode::exchange_source(1, *states, scans, "S1").value());
+      sums            = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S2", finals.at(worker), rows.exchange_sink(2, Exchange::gather(root), "S3").value())
+           .value(),
+         worker,
+         true});
+    }
+    stages.push_back({Plan::create_instance("S3",
+                                            root.at(0),
+                                            PlanNode::exchange_source(2, *sums, finals, "S2")
+                                              .value()
+                                              .sort(order)
+                                              .value()
+                                              .output("result")
+                                              .value())
+                        .value(),
+                      0,
+                      true});
+    check_rows(run_stages(stages,
+                          4,
+                          {{"scan", {0, 1, 2, 3}}, {"final", {0, 1, 2, 3}}, {"root", {0}}},
+                          query + 1,
+                          collect),
+               expected);
+    check_dropped(4);
   }
 }
 

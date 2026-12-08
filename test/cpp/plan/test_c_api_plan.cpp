@@ -1570,6 +1570,93 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
   CHECK(sirius_expression_literal_int32(0, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
 
+TEST_CASE("C a partial aggregate states the HAVING of the query over its own columns",
+          "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                 {"l_quantity", 10, SIRIUS_TYPE_FLOAT64, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  const sirius_scan_split split = {"part-0.parquet", 14, 0, 100};
+  sirius_plan_node* out         = nullptr;
+  REQUIRE(sirius_plan_scan_parquet_splits(
+            "lineitem", 8, &split, 1, columns.get(), nullptr, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle leaf(out, sirius_plan_node_release);
+  const size_t key           = 0;
+  const sirius_measure sum   = {SIRIUS_AGGREGATE_SUM, 1, "sum_qty", 7};
+  auto const aggregate_phase = [&](sirius_aggregate_phase phase, size_t keys) {
+    sirius_plan_node* made = nullptr;
+    REQUIRE(sirius_plan_aggregate(leaf.get(), phase, &key, keys, &sum, 1, &made, nullptr) ==
+            SIRIUS_SUCCESS);
+    return node_handle(made, sirius_plan_node_release);
+  };
+  auto const large = [](const sirius_plan_node* node) {
+    sirius_expression* limit = nullptr;
+    REQUIRE(sirius_expression_literal_float64(300, &limit, nullptr) == SIRIUS_SUCCESS);
+    expression_handle held(limit, sirius_expression_release);
+    sirius_expression* made = nullptr;
+    REQUIRE(sirius_expression_compare(
+              column(node, 1).get(), SIRIUS_COMPARISON_GREATER, limit, &made, nullptr) ==
+            SIRIUS_SUCCESS);
+    return expression_handle(made, sirius_expression_release);
+  };
+
+  // sum_qty > 300 over the partial aggregate's columns: the node keeps the aggregate's input,
+  // kind and schema.
+  auto const partial   = aggregate_phase(SIRIUS_AGGREGATE_PARTIAL, 1);
+  auto const predicate = large(partial.get());
+  REQUIRE(sirius_plan_aggregate_having(partial.get(), predicate.get(), &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle kept(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(kept.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(kept.get()) == leaf.get());
+  CHECK(sirius_plan_node_schema(kept.get()) == sirius_plan_node_schema(partial.get()));
+  CHECK(std::string(sirius_plan_describe(plan(kept.get()).get())) ==
+        "e1 = $1\n"
+        "e2 = 300\n"
+        "e0 = e1 > e2\n"
+        "Aggregate partial keys=[l_orderkey] measures=[sum(l_quantity)] having=e0\n"
+        "└─ Scan lineitem [l_orderkey, l_quantity]  shards=explicit_splits\n");
+  // A predicate without columns has no scope.
+  CHECK(sirius_plan_aggregate_having(partial.get(), truth().get(), &out, nullptr) ==
+        SIRIUS_SUCCESS);
+  node_handle unscoped(out, sirius_plan_node_release);
+
+  auto const refusal = [&](const sirius_plan_node* node, const sirius_expression* stated) {
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_aggregate_having(node, stated, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    REQUIRE(error != nullptr);
+    std::string message(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return message;
+  };
+  // Only a partial aggregate with keys, and one HAVING.
+  for (auto const& [phase, keys] :
+       {std::pair<sirius_aggregate_phase, size_t>{SIRIUS_AGGREGATE_SINGLE, 1},
+        {SIRIUS_AGGREGATE_FINAL, 1},
+        {SIRIUS_AGGREGATE_PARTIAL, 0}}) {
+    CHECK(refusal(aggregate_phase(phase, keys).get(), truth().get()) ==
+          "A HAVING is stated on a partial aggregate with keys");
+  }
+  CHECK(refusal(leaf.get(), truth().get()) ==
+        "A HAVING is stated on a partial aggregate with keys");
+  CHECK(refusal(kept.get(), truth().get()) == "The aggregate has a HAVING");
+  // A Boolean over the aggregate's own columns: not its input's, and not those of the node
+  // that states the HAVING.
+  CHECK(refusal(partial.get(), column(partial.get(), 1).get()) ==
+        "HAVING predicate is not Boolean");
+  CHECK(refusal(partial.get(), large(leaf.get()).get()) ==
+        "HAVING predicate belongs to another input scope");
+  CHECK(refusal(partial.get(), large(kept.get()).get()) ==
+        "HAVING predicate belongs to another input scope");
+  CHECK(refusal(nullptr, predicate.get()) == "Aggregate or predicate is NULL");
+  CHECK(refusal(partial.get(), nullptr) == "Aggregate or predicate is NULL");
+  CHECK(sirius_plan_aggregate_having(partial.get(), predicate.get(), nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
 TEST_CASE(
   "C hash joins print their type: a left semi join keeps the probe's columns, a left outer "
   "join makes the build's nullable, a right semi and a right anti join keep the build's "

@@ -91,7 +91,10 @@ ExchangeSink x4 gather -> S3 [frag0#0]
 
 A stage that has every row of each group, as one whose input is hashed on the keys has, can
 state the aggregation in one phase from the raw rows: `AggregatePhase::single`. An aggregate
-with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
+with keys and no measure gives the distinct keys, in any phase. `PlanNode::having()` states the
+query's HAVING on a partial aggregate over a split scan, where the host knows that no group is in
+two files: the aggregate then drops the groups that it has whole in one row group and that fail
+the predicate, and the final aggregate and a filter still follow. A measure is a count of rows, a
 sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
 greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts the values of
 such a column that are not NULL: over a `choose()` whose other choice is

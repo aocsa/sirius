@@ -894,6 +894,28 @@ class PlanNode {
     }
   }
 
+  /// State the HAVING of the query on this partial aggregate: the result may leave out a group
+  /// for which `predicate`, over this node's columns, is not true, where it has every row of
+  /// the group in one batch of its input. The host states with it that no group has rows in two
+  /// files of the split scan under the aggregate, on any worker of its stage; the engine reads
+  /// from the footers which groups are whole in one row group, and every other group stays, so
+  /// the plan still merges the states and filters them. A node that is not a partial aggregate
+  /// with keys, one that has a HAVING, a predicate that is not Boolean, or one of another node
+  /// returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto kept = partial->having(*large);
+  /// if (!kept) return std::unexpected(kept.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> having(const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_aggregate_having(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// End a stage by sending this node's rows through exchange `exchange_id`, the number
   /// both ends of the exchange share. `stage` is a display name of the stage that receives.
   /// The result is a terminal and cannot be the input of another node. A key out of range

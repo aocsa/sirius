@@ -518,6 +518,35 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** State the HAVING of the query on a partial aggregate. The result is partial with one more
+ * property: it may leave out a group for which predicate is not TRUE, where it has every row of
+ * the group in one batch of its input. Its input, keys, measures and schema are those of
+ * partial, a SIRIUS_AGGREGATE_PARTIAL aggregate with at least one key and no HAVING. predicate
+ * is Boolean and reads the columns of partial, as sirius_expression_column(partial, ...) names
+ * them, or none.
+ *
+ * With it the host states that no group of the aggregate has rows in two files of the split scan
+ * it reads, over the splits of every worker of its stage. The engine knows a group whole where
+ * an Int64 or Int32 key, which the aggregate reads from that scan through filters and columns
+ * that a project node passes on, lies inside the key range of one row group and the row groups
+ * of each file hold key ranges that meet at most at their ends; it reads that from the footers.
+ * Any other group stays, and so does every group where a measure's state is not its value: an
+ * average, or a sum of an Int64 column. The plan still merges the states in a final aggregate
+ * and filters them by the predicate.
+ * @code{.c}
+ * sirius_expression *sum = NULL, *limit = NULL, *large = NULL;
+ * sirius_expression_column(partial, 1, &sum, NULL);
+ * sirius_expression_literal_float64(300, &limit, NULL);
+ * sirius_expression_compare(sum, SIRIUS_COMPARISON_GREATER, limit, &large, NULL);
+ * sirius_plan_node *kept = NULL;
+ * sirius_status status = sirius_plan_aggregate_having(partial, large, &kept, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_aggregate_having(const sirius_plan_node* partial,
+                                                         const sirius_expression* predicate,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Create a worker set. name is nonempty UTF-8 without NUL and is copied; size is at least 1.
  * out_set must not be NULL.
  * @code{.c}

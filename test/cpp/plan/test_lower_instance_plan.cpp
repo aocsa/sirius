@@ -8,6 +8,7 @@
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
 #include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -314,6 +315,84 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
   CHECK(total(first) < total(whole));
   auto const second = run({{path, half, size - half}}, 13);
   CHECK(total(first) + total(second) == total(whole));
+}
+
+TEST_CASE(
+  "a lowered partial aggregate that states a HAVING drops whole groups where the footers of "
+  "its scan show them",
+  "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  // 5 row groups in the order of l_orderkey: the key ranges of two of them meet at an end, so
+  // their mins and maxes are 8 values. Every row group has every l_partkey.
+  auto const path = (std::filesystem::path(SIRIUS_PROJECT_ROOT) /
+                     "test/cpp/integration/data/parquet/lineitem.parquet")
+                      .string();
+  ScanSplit splits[] = {{path, 0, std::filesystem::file_size(path)}};
+  Field fields[] = {{"l_partkey", DataType::int64, true}, {"l_orderkey", DataType::int64, true}};
+  auto const scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  auto const one = WorkerSet::create("all", 1).value();
+
+  /// The HAVING that the lowering gives a partial aggregate of @p rows by @p keys with
+  /// @p measure, which states that its second output column is more than 1.
+  auto const lowered = [&](const PlanNode& rows, std::vector<std::size_t> keys, Measure measure) {
+    Measure measures[] = {measure};
+    auto const partial = rows.aggregate(AggregatePhase::partial, keys, measures).value();
+    auto const stated =
+      partial
+        .having(partial.column(keys.size())
+                  .value()
+                  .compare(Comparison::greater, Expression::literal_int64(1).value())
+                  .value())
+        .value();
+    auto const plan =
+      Plan::create_instance("S1", one.at(0), stated.output("result").value()).value();
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(body->type == T::HASH_GROUP_BY);
+    return body->Cast<sirius::op::sirius_physical_grouped_aggregate>().complete_groups;
+  };
+  const Measure count{AggregateFunction::count_star, 0, "lines"};
+
+  con.BeginTransaction();
+  {
+    // The order key is the second key: the first one that the footers show in row groups
+    // whose ranges meet at most at their ends.
+    auto const by_order = lowered(scan, {0, 1}, count);
+    REQUIRE(by_order);
+    CHECK(by_order->key == 1);
+    CHECK(by_order->row_group_bounds->size() == 8);
+    // Through a filter and a column that a project node passes on.
+    auto const kept = scan
+                        .filter(scan.column(0)
+                                  .value()
+                                  .compare(Comparison::less, Expression::literal_int64(9).value())
+                                  .value())
+                        .value();
+    NamedExpression key_only[] = {{"k", kept.column(1).value()}};
+    auto const passed          = lowered(kept.project(key_only).value(), {0}, count);
+    REQUIRE(passed);
+    CHECK(passed->key == 0);
+    // No key that is whole in a row group, a key that the project computes, and a sum of
+    // Int64, whose state is not its value: nothing is dropped.
+    CHECK_FALSE(lowered(scan, {0}, count));
+    NamedExpression computed[] = {
+      {"k", kept.column(1).value().add(Expression::literal_int64(0).value()).value()}};
+    CHECK_FALSE(lowered(kept.project(computed).value(), {0}, count));
+    CHECK_FALSE(lowered(scan, {1}, {AggregateFunction::sum, 0, "parts"}));
+    // The engine's setting turns it off.
+    auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    auto& enabled   = sirius_ctx->get_config().get_operator_params().enable_complete_group_having;
+    enabled         = false;
+    CHECK_FALSE(lowered(scan, {1}, count));
+    enabled = true;
+  }
+  con.Rollback();
 }
 
 TEST_CASE("a lowered left outer join is a LEFT join whose first input probes", "[plan][lower_plan]")

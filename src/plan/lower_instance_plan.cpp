@@ -33,6 +33,7 @@
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_join_utils.hpp"
+#include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
@@ -657,6 +658,57 @@ void merge_filters(op::sirius_physical_hash_join& join,
     *bloom_keys);
 }
 
+/// The split scan, and its column, that column @p index of @p node is, through filters and the
+/// columns that a project node passes on.
+std::optional<std::pair<const sirius_plan_node*, std::size_t>> scan_column(
+  const sirius_plan_node& node, std::size_t index)
+{
+  if (std::holds_alternative<ir::parquet_split_scan>(node.value)) {
+    return std::pair{&node, index};
+  }
+  if (auto filter = std::get_if<ir::filter>(&node.value)) {
+    return scan_column(*filter->input, index);
+  }
+  if (auto project = std::get_if<ir::project>(&node.value)) {
+    auto reference = std::get_if<ir::column>(&project->columns[index]->value);
+    return reference ? scan_column(*project->input, reference->index) : std::nullopt;
+  }
+  return std::nullopt;
+}
+
+/// Gives @p local the HAVING that its node states, as distribute_plan() gives one to the partial
+/// aggregate under a HAVING: for the first Int64 or Int32 key it reads from a split scan in whose
+/// files the row groups hold key ranges that meet at most at their ends. distribute_plan() also
+/// all-gathers the key ranges of every worker's files; this worker has its own splits only, so
+/// that no group is in two files is the host's statement.
+void install_having(op::sirius_physical_grouped_aggregate& local,
+                    const ir::aggregate& aggregate,
+                    build_state& build)
+{
+  if (!build.sirius.get_config().get_operator_params().enable_complete_group_having) { return; }
+  auto const predicate = to_ast(*aggregate.having);
+  for (std::size_t key = 0; key < aggregate.keys.size(); ++key) {
+    auto const source = scan_column(*aggregate.input, aggregate.keys[key]);
+    if (!source) { continue; }
+    auto const& [scan, column] = *source;
+    std::set<std::string> files;
+    for (const auto& split : std::get<ir::parquet_split_scan>(scan->value).splits) {
+      files.insert(split.path);
+    }
+    if (planner::install_complete_group_having(
+          local,
+          *predicate,
+          key,
+          {files.begin(), files.end()},
+          scan->schema->fields[column].name,
+          [&scans = build.sirius.get_scan_manager()](const std::string& path) {
+            return scans.parquet_footer(path);
+          })) {
+      return;
+    }
+  }
+}
+
 /// A partial aggregate is the local half alone, whose output is the states. A final one is the
 /// merge half over its PARTITION, as the planner puts above a local half on the same worker. A
 /// single one is both halves, as the planner wraps a GROUP BY. With keys and no measure they give
@@ -722,7 +774,10 @@ operator_ptr aggregate_operator(const sirius_plan_node& node,
     auto local = duckdb::make_uniq<op::sirius_physical_grouped_aggregate>(
       std::move(types), std::move(measures), std::move(groups), 0);
     local->children.push_back(std::move(input));
-    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) { return local; }
+    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+      if (aggregate.having) { install_having(*local, aggregate, build); }
+      return local;
+    }
     // The merge copies the final schema of the local half. A wide integer sum's states are
     // INT64 or DECIMAL128, batch by batch, until the merge reconciles them.
     auto merge = duckdb::make_uniq<op::sirius_physical_grouped_aggregate_merge>(

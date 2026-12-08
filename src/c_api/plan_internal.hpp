@@ -173,6 +173,7 @@ struct aggregate {
   sirius_aggregate_phase phase;
   std::vector<size_t> keys;
   std::vector<measure> measures;
+  owner<sirius_expression> having = nullptr;  // over the output; sirius_plan_aggregate_having()
 };
 struct exchange_sink {
   owner<sirius_plan_node> input;

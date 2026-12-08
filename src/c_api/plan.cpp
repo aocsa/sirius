@@ -352,7 +352,9 @@ std::string node_text(const sirius_plan_node& node,
   }
   constexpr std::array phases{"partial", "final", "single"};
   return std::string("Aggregate ") + phases[value.phase - 1] + " keys=[" +
-         column_names(input, &value.keys) + "] measures=[" + measures + "]";
+         column_names(input, &value.keys) + "] measures=[" + measures + "]" +
+         (value.having ? " having=" + expression_text(*value.having, expressions, definitions)
+                       : "");
 }
 /// The lines of @p node and of what is under it: @p first before its own line, @p rest before
 /// the lines of its inputs.
@@ -1059,6 +1061,30 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
     }
     owner<sirius_schema> schema(new sirius_schema(std::move(output)));
     return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
+  });
+}
+sirius_status sirius_plan_aggregate_having(const sirius_plan_node* partial,
+                                           const sirius_expression* predicate,
+                                           sirius_plan_node** out_node,
+                                           sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(partial && predicate, "Aggregate or predicate is NULL");
+    auto* stated = std::get_if<aggregate>(&partial->value);
+    // Only the local half sees a group whole before an exchange, and only a group has a key.
+    require(stated && stated->phase == SIRIUS_AGGREGATE_PARTIAL && !stated->keys.empty(),
+            "A HAVING is stated on a partial aggregate with keys");
+    require(!stated->having, "The aggregate has a HAVING");
+    require(predicate->type == SIRIUS_TYPE_BOOLEAN, "HAVING predicate is not Boolean");
+    require(!predicate->scope || predicate->scope.get() == partial,
+            "HAVING predicate belongs to another input scope");
+    return new sirius_plan_node(acquire(partial->schema.get()),
+                                aggregate{acquire(stated->input.get()),
+                                          stated->phase,
+                                          stated->keys,
+                                          stated->measures,
+                                          acquire(predicate)},
+                                partial->depth);
   });
 }
 sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,

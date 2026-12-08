@@ -54,7 +54,17 @@ struct lowered_instance {
 /// - A partial aggregate becomes a HASH_GROUP_BY, whose output is the states. A final aggregate
 ///   becomes a PARTITION on its keys under a MERGE_GROUP_BY of the states it reads. Without keys
 ///   the two are an UNGROUPED_AGGREGATE and a MERGE_AGGREGATE. With keys and no measure they
-///   give the distinct keys.
+///   give the distinct keys. A partial aggregate that states a HAVING
+///   (sirius_plan_aggregate_having()) gets the op::complete_group_having that distribute_plan()
+///   gives the partial aggregate under a HAVING (planner::install_complete_group_having()): it
+///   drops the groups of a scan batch that are whole in one row group and fail the predicate.
+///   The key is the first Int64 or Int32 one that the aggregate reads from a split scan through
+///   filters and passed-on columns, where the footers of that scan's files, read when the
+///   fragment is built, show row groups whose key ranges meet at most at their ends.
+///   distribute_plan() also all-gathers the key ranges of every worker's files; a worker here
+///   has its own splits only, so that no group is in two files is the host's statement. Without
+///   such a key, with a measure whose state is not its value, or with
+///   `enable_complete_group_having` off, the aggregate drops no group.
 /// - A sort becomes an ORDER_BY under the operators that make one total order of it.
 /// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
 ///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join, a
