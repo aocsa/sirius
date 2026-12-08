@@ -173,20 +173,27 @@ input; the inputs are already declared when `operators` runs.
   (as-is);
   `DECIMAL` → `FLOAT64`; any other type throws. An out-of-range key column throws first.
 
-**`run()`**
+**`start()`, `wait()` and `run()`**
 
-- Requires every input closed; otherwise it throws and the fragment stays runnable. Waiting inside
-  the window would block every other query on the engine.
-- Opens a `StandaloneQueryScope`, rejects the plan if a table was pinned or unpinned since
-  `build()`, builds the `sirius_engine` on the window's query id, executes, and calls `finish()`
-  before returning. Another fragment's concurrent `run()` waits for the slot; a second `run()` of
-  the same fragment throws.
-- On an exception it poisons every output, then closes the window and rethrows; otherwise a peer
-  in `wait()` would block forever (the S2/S3 hazard in
+- `start()` requires every input closed; otherwise it throws and the fragment stays startable.
+  Waiting inside the window would block every other query on the engine. It then starts the run
+  on a thread of its own and returns: it waits neither for admission nor for rows.
+- The run opens a `StandaloneQueryScope`, rejects the plan if a table was pinned or unpinned
+  since `build()`, builds the `sirius_engine` on the window's query id, executes, and calls
+  `finish()`. A fragment without `fragment_spec::group` takes a query admission permit of its
+  own for the window, so another fragment's run waits for the slot. A fragment with a group
+  runs under the group's permit (see [Query groups](#query-groups)). A second `start()` of the
+  same fragment throws.
+- `wait()` blocks until the run is over and reports how it ended: `completed`, or `cancelled`
+  when the host ended the query normally. It throws the run's error, or the cause that stopped
+  the run. It returns no rows: a result fragment's are read with `take_result()`.
+- When the run fails it poisons every output, then closes the window; otherwise a peer in
+  `wait()` on an output would block forever (the S2/S3 hazard in
   [Streaming Sessions](streaming-sessions.md#execbatch_stream)). A result whose `QueryResult`
-  carries an error also fails the run. A failed `run()` is final, and `pull()` rethrows its cause.
-- After `run()` the engine owns the plan and the fragment owns the engine, so outputs stay
+  carries an error also fails the run. A failed run is final, and `pull()` rethrows its cause.
+- After the run the engine owns the plan and the fragment owns the engine, so outputs stay
   pullable; query-window cleanup does not destroy them.
+- `run()` is `start()` then `wait()`. It throws where `wait()` reports `cancelled`.
 
 Do not open a `StandaloneQueryScope` around `build()` or `run()`: on the same thread both fail
 with "nested execution window"; on another thread they wait for the slot.
@@ -235,9 +242,12 @@ struct exchange_edges  {                                                        
   `outputs` and `partitioning`.
 - **An exchange input takes no push, close or relay.** Its source attaches to the stream in
   `build()`: what the senders sent before is replayed into it, and what arrives later queues on
-  it. `run()` does not need it closed. It waits until `sender_count` workers have ended the stream,
-  and holds the query window while it waits. The source has no port, so what queues on it stays
-  outside any repository and cannot spill (#2376).
+  it. `start()` does not need it closed. The run waits until `sender_count` workers have ended the
+  stream, and holds the query window while it waits. A sender on the same worker runs meanwhile
+  on another connection: under the same permit when both are members of one
+  [query group](#query-groups), and otherwise only if the admission limit leaves it a permit of
+  its own. The source has no port, so what queues on it stays outside any repository and cannot
+  spill (#2376).
 - **A failed `build()` loses the input.** The source detaches when its plan is destroyed, and the
   exchange drops what arrives for a detached stream. Abort the query; do not build the fragment
   again.
@@ -250,18 +260,70 @@ struct exchange_edges  {                                                        
   Neither occurs in a plan that `distribute_plan()` rewrote, where every `EXCHANGE_SINK` is the
   child of its `EXCHANGE_SOURCE`.
 
-**The host ends the query.** A worker can run several fragments of one query, one after another.
-A fragment's window is therefore not tied to the query, and a fragment's end does not retire it:
-`exchange_service::forget()` would drop the rows that arrive for the query's next fragment on
-this worker.
+**A fragment's end does not end the query.** A worker can run several fragments of one query,
+one after another. A fragment's window is therefore not tied to the query, and a fragment's end
+does not retire it: `exchange_service::forget()` would drop the rows that arrive for the query's
+next fragment on this worker. The query ends on a worker when the
+[query group](#query-groups) of its fragments there ends, or, for fragments without a group,
+when their host says so.
 
-- `run()` of a fragment with an exchange output waits, up to a minute, until the exchange holds
+- The run of a fragment with an exchange output waits, up to a minute, until the exchange holds
   none of the batches the query sent. Then the window closes.
-- A failed `run()` aborts the query on every worker (`exchange_service::abort()`). A fragment that
-  waits for this one then fails with the abort.
+- A failed run aborts the query on every worker (`exchange_service::abort()`). A fragment that
+  waits for this one then fails with the abort. A run that its group stopped at a normal end of
+  the query fails the query's streams on this worker only (`exchange_service::stop()`): the
+  other workers' fragments of a query that had what it needed are not failed.
 - `exchange::end_query(service, query)` waits for sent batches the same way, then forgets the
-  query. The host calls it on each worker once the query's fragments there have returned, also
-  after an abort: `forget()` drops the abort too.
+  query, also after an abort: `forget()` drops the abort too. A query group calls it when it
+  ends, for the exchange and the query that its members' edges name, and nothing else in the
+  engine does. For fragments without a group, the host calls it on each worker once the query's
+  fragments there have returned.
+
+## Query groups
+
+**Files:** `src/exec/query_group.{hpp,cpp}`, `src/exec/query_admission.hpp`
+
+A host with its own scheduler sends a worker the fragments of one query one at a time, in any
+order. A query group is those fragments in one engine. `fragment_spec::group` names it: an id of
+the host's, which need not be the query number of the exchange edges, and `query_group_options`,
+which every member states alike: how many members the group expects and a timeout. A
+[lowered instance plan](#instance-plans) takes it from `instance_bindings::group`. Each member
+runs on a connection of its own, since a connection has one execution window at a time.
+
+| Event | What the group does |
+|---|---|
+| First `start()` | Makes the group and queues it for one `access::query` permit. |
+| Later `start()` | Joins. Refused on other options, beyond the expected count, or when the id has ended. A member that joins an admitted group runs at once. |
+| A member runs | In a `StandaloneQueryScope` of its own, opened with a member permit (`query_admission::member_permit()`): a ticket of its own, which is the window's id, and no slot. `admission_counts().active_queries` counts the group once. |
+| A member fails | The first failure is the group's cause. Every other member is stopped: one that waits for the permit wakes, one that runs gets its stop request. Each `wait()` throws that cause. |
+| `query_group_registry::cancel()` | Stops the group with the host's reason, as a failure or as a normal end. After a normal end a stopped member is `cancelled`, not failed. A cancel that finds no group records the id as ended, and how. |
+| Timeout | A watcher thread of the registry stops the group with a deadline error. |
+| Last member retires | Once the group is sealed (every expected member joined) or stopped, it ends: it ends the exchange queries its members named, releases the permit, and remembers the id as ended. |
+
+- **One permit.** A receiver that starts before its sender waits for rows under the group's
+  permit, and the sender joins and runs. Outside a group each fragment takes a permit of its
+  own, and a limit below the number of fragments a query has on the worker leaves a sender
+  waiting for admission behind its receiver.
+- **The group holds its permit until it is sealed.** Members that do not overlap, a sender that
+  finished before its receiver arrived for example, are still one admission. The timeout bounds
+  a group whose expected members never all arrive; without one, such a group keeps its permit
+  until the host cancels it.
+- **The group ends the query on the exchange.** A member with exchange edges names their
+  service and query number to the group (`query_group_member::uses_exchange()`). When the group
+  ends it calls `exchange::end_query()` once for each such pair, before it releases its permit,
+  whether it completed or was stopped.
+- **What the group knows of a member.** A window permit, a stop request, an outcome and the
+  exchange queries it named (`query_group_member`). It names no fragment and no connection, so
+  another kind of member can join the same group.
+- **Stopping a run.** A fragment's stop request interrupts its connection and fails the query of
+  its exchange edges: on every worker for a member's failure, a cancel as a failure or the
+  deadline, and on this worker only for a cancel at a normal end. The engine polls the interrupt
+  while it creates and awaits the query; a member that waits for rows ends when its streams
+  fail.
+- **A member that arrives after the end.** `start()` of a fragment whose group has ended, or
+  was cancelled before its first member, throws. Where the end was a normal one the fragment
+  is `cancelled` and fails its query's streams on this worker only; otherwise it has failed, and
+  aborts the query on every worker.
 
 ## Instance plans
 
@@ -368,16 +430,19 @@ keep it apart from the workers of a worker set.
   sends on, the sender's `EXCHANGE_SINK` becomes the child of the reader's `EXCHANGE_SOURCE`, as
   `distribute_plan()` places a worker's own sink. The worker then runs its part of the query as
   one plan in one execution window: one admission and one arrival ticket per query, and no
-  stage waits for a later one to be started. The host ends the query on the worker with
-  `exchange::end_query()` when the fragment has returned.
+  stage waits for a later one to be started. The fragment is a [query group](#query-groups) of
+  one member, which `instance_bindings::group` names and stages with an exchange edge require:
+  the group ends the query on the worker's exchange when the fragment's run is over.
   Stages of one worker can be two or more chains that do not feed one another, where a stage
   between them runs on other workers only. They are still one plan: with the stages given in
   dependency order, the last sink of an earlier chain goes under an exchange source of a later
   chain that only other workers send to. That source gets no row from it and keeps its pipeline
   open until the sink has finished, as the source of a worker that a gather does not target
   does. Without such a source the stages are refused when the fragment is built. A host that
-  lowers stage by stage (`lower_instance_plan()`) still gets a window per stage and must run
-  the stages in dependency order.
+  lowers stage by stage (`lower_instance_plan()`) still gets a window per stage. Without a group
+  it must run the stages in dependency order and end the query itself. With one group in the
+  bindings of every stage, and a connection per stage, it starts them in any order; the
+  lowering refuses a group of two or more members that states no timeout.
 - **One exchange, more than one reader.** An exchange has one stream and a stream one receiver,
   so the sources that share an exchange (`shared` set in the `sirius_exchange` of each) are all
   in one fragment: in one stage, or in stages of one worker that `lower_worker_plans()` takes together.
@@ -447,9 +512,11 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/exec/test_stream_bind_catalog.cpp` | `[stream_bind_catalog]` | Catalog verbs |
 | `test/cpp/exec/test_streaming_fragment.cpp` | `[integration][streaming_fragment]`, `[integration][streaming_fragment_control]` | Spec errors; relay preconditions (FRAG-7); failed runs and single-use calls (FRAG-8); hash partitioning (FRAG-9), with INTEGER and BIGINT senders (FRAG-9b); out-of-order builds and runs (FRAG-10); a window between `build()` and `run()` (FRAG-11); `run()` guards (FRAG-12); runs from two threads (FRAG-13) |
 | `test/cpp/exchange/test_exchange_fragment_edges.cpp` | `[exchange][fragment_edges]` | Exchange edges between fragments on the workers of one process: hash, gather, a `DECIMAL` hash key to two targets, a join of two exchange inputs, three senders run one after another, a failed sender, `end_query()`, spec errors |
-| `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals, with the one-column states of a `min`, a `max` and a count of a column; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange; a left outer join lowers to a `HASH_JOIN` of type `LEFT` whose first input probes; a right semi join lowers to a `HASH_JOIN` of type `RIGHT_SEMI` that keeps its build rows (`kept_build_streaming()`) and whose output is the build's columns, and a right anti join to one of type `RIGHT_ANTI` that does the same; a right outer join lowers to a `HASH_JOIN` of type `RIGHT` whose first input probes, that does not keep its build rows and that may stream its probe rows (`right_may_stream()`); a join that counts lowers to a `HASH_JOIN` of type `RIGHT` that counts the matches of its build key (`build_counts()`) and whose output is the key and the count; a null-aware left anti join lowers to a `PROJECTION` of the probe's columns over a `FILTER` on the `NOT` of the mark over a `HASH_JOIN` of type `MARK` with no delimiter types; a nested-loop join lowers to a `NESTED_LOOP_JOIN` of type `INNER` without conditions, whose first input probes, over the planner's `CONCAT` and `PARTITION`, and a filter above it to a `FILTER` over the join; a scan with a runtime filter lowers under a `DYNAMIC_FILTER` and its join publishes, the runtime filters the lowering refuses, and two stages of one worker that use one filter id |
+| `test/cpp/plan/test_lower_instance_plan.cpp` | `[plan][lower_plan]` | An instance plan's edges and refusals, with the one-column states of a `min`, a `max` and a count of a column; a lowered leaf stage is `HASH_GROUP_BY` over `GPU_SCAN` and sends the partial counts of its splits through its exchange; a left outer join lowers to a `HASH_JOIN` of type `LEFT` whose first input probes; a right semi join lowers to a `HASH_JOIN` of type `RIGHT_SEMI` that keeps its build rows (`kept_build_streaming()`) and whose output is the build's columns, and a right anti join to one of type `RIGHT_ANTI` that does the same; a right outer join lowers to a `HASH_JOIN` of type `RIGHT` whose first input probes, that does not keep its build rows and that may stream its probe rows (`right_may_stream()`); a join that counts lowers to a `HASH_JOIN` of type `RIGHT` that counts the matches of its build key (`build_counts()`) and whose output is the key and the count; a null-aware left anti join lowers to a `PROJECTION` of the probe's columns over a `FILTER` on the `NOT` of the mark over a `HASH_JOIN` of type `MARK` with no delimiter types; a nested-loop join lowers to a `NESTED_LOOP_JOIN` of type `INNER` without conditions, whose first input probes, over the planner's `CONCAT` and `PARTITION`, and a filter above it to a `FILTER` over the join; a scan with a runtime filter lowers under a `DYNAMIC_FILTER` and its join publishes, the runtime filters the lowering refuses, and two stages of one worker that use one filter id; and query groups of lowered fragments, each on a connection of its own: a worker's fragment as a group of one that ends the query on its exchange, two stages under one permit with the reader started first, a fragment of a logical plan and one of operators in one group, a normal-end cancel of members that wait for their input, the deadline, and a member that joins after a normal end of its query |
 | `test/cpp/plan/test_tpch_plans.cpp` | `[plan][tpch_plan]` | The three stages of query 1 on one worker as one fragment (`lower_worker_plans()`), two stages of a worker that do not feed each other as one fragment, and TPC-H queries 6, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 and 22, all 22 of them, stated with the plan API: one stage on one worker (all but queries 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 15, 16, 17, 18, 19, 20, 21 and 22), and stages on 4 workers (query 6: 4 scans with a partial sum, gathered to a final sum; query 1: 4 scans with partial aggregates, hashed on the keys to 4 final aggregates, gathered to a sort; query 2 in a hinted form: 4 scans of the parts of a size whose type is `LIKE '%BRASS'`, and one worker's nation and another's region, each broadcast to 4 joins that each scan supplier, are each broadcast to 4 workers that each scan partsupp, whose rows probe the parts and are cut to the region's suppliers by a left semi join, hashed on the part key and the cost; the same stages again, with scans of their own, have the partial `min` of the cost by part, hashed on the part key to 4 final ones under an `IS NOT NULL` filter, hashed on the part key and the least cost, a Float64, to 4 joins on the two keys, broadcast to 4 joins that each scan supplier and whose rows probe nation and region, each scanned and broadcast a third time, and keep their first 100 by four keys, gathered to a top-N; query 3: 4 scans each of lineitem, orders and customer, orders and customer hashed on the customer key to 4 joins, their rows and lineitem hashed on the order key to 4 joins with a one-phase sum by order, one of its keys an Int32, that keep their first 10, gathered to a top-N; query 4 in a hinted form: 4 scans of the quarter's order keys, broadcast to 4 left semi joins that each scan lineitem, with their distinct order keys as a partial aggregate without measures, hashed on the key to the final one, which is the build side of 4 left semi joins that the quarter's orders, scanned by 4 workers and hashed on the key, probe, with partial counts by priority, hashed on it to 4 final counts that sort, gathered to a sort; query 5 in a hinted form: one worker scans nation and region, each broadcast to 4 joins that each scan supplier, whose rows are broadcast to 4 joins that each scan lineitem; one worker scans region, gathered to one worker that joins nation to it, broadcast to 4 left semi joins that each scan customer, whose rows and the year's orders, scanned by 4 workers, are hashed on the customer key to 4 joins, broadcast to the lineitem joins, which probe them on two keys, the order key and the Int32 nation key, with partial sums by nation, hashed on its name to 4 final sums that sort, gathered to a sort; query 7 in a hinted form: one worker scans the two nations, broadcast to 4 joins that each scan supplier, broadcast to 4 joins that each scan the two years' lineitem and take the year of the ship date; the same worker scans the two nations again, broadcast to 4 joins that each scan customer, broadcast to 4 joins that each scan orders; the lines and the orders are hashed on the order key to 4 joins whose condition beyond the key, on the two nations' names, each side's under a name of its own, is a filter above the join, with partial sums by the two names and the year, hashed on the three to 4 final sums that sort, gathered to a sort; query 8 in a hinted form: one worker scans nation and one region, each broadcast to 4 joins that each scan customer, hashed on the customer key; one worker scans nation again, broadcast to 4 joins that each scan supplier, and their rows and the parts, scanned by 4 workers, are each broadcast to 4 joins that each scan lineitem, whose rows and the two years' orders, scanned by 4 workers, are hashed on the order key to 4 joins, hashed on the customer key to 4 joins with the customers, with two partial sums, one of them over a `CASE`, by the year of the order date, an Int64, hashed on the year to 4 final sums that divide and sort, gathered to a sort; query 9 in a hinted form: 4 scans of the keys of the parts whose name is `LIKE '%green%'`, broadcast to 4 joins that each scan lineitem, hashed on the supplier key and the part key; 4 scans of the same part keys and 4 of supplier, each broadcast to 4 workers that each scan partsupp, cut to the color's parts by a left semi join, and whose rows probe the suppliers, hashed on the same two keys to 4 joins on the two keys, whose rows and the orders, scanned by 4 workers, are hashed on the order key to 4 joins whose rows probe the nations, which one worker scans and broadcasts, with partial sums by the nation's name and the year of the order date, hashed on the String and the Int64 to 4 final sums that sort, the year descending, gathered to a sort; query 10 in a hinted form: 4 scans of orders, broadcast to 4 joins that each scan lineitem with partial sums by customer, hashed on the customer key to 4 final sums, broadcast to 4 joins that each scan customer and whose rows probe the nations, which one worker scans and broadcasts, on an Int32 key, with partial sums by the query's 7 keys, one of them a Float64, hashed on the keys to 4 final sums that keep their first 20, gathered to a top-N; query 11 with the benchmark's fraction in place of the recorded plan's: one worker scans the nation, broadcast to 4 joins that each scan supplier under a runtime filter, broadcast to 4 joins that each scan partsupp under a runtime filter with partial sums of the stock's value, a cost times an Int32 quantity cast to a Float64, by part, hashed on the part key; the same stages again, with scans of their own, have the partial sum of all of the value, gathered to one worker's final sum, which it broadcasts, times the fraction, to the 4 workers of the final sums by part, where a nested-loop join pairs each sum with that one row under a filter that is the HAVING, and which sort, gathered to a sort; query 12: 4 scans of orders and 4 of lineitem, hashed on the order key to 4 joins with partial counts, hashed on the ship mode to 4 final counts, gathered to a sort; query 12 with the lineitem rows broadcast to 4 joins that each scan orders; query 13 in a hinted form: 4 scans of the customer keys, hashed on the key, and 4 scans of the orders whose comment is `NOT LIKE '%special%requests%'`, a `NOT` of a `LIKE`, with partial counts of the orders by customer, hashed on the customer key to 4 left outer joins that the customers probe and whose build side is the final counts, under a `CASE` on `IS NULL` that makes the NULL count of a customer without an order 0, a one-phase sum of it by customer and partial counts of the customers by that sum, hashed on it to 4 final counts that sort, gathered to a sort; query 14: 4 scans of lineitem and 4 of part, the part key filtered with `IS NOT NULL`, hashed on the part key to 4 joins with partial sums, one of them over a `CASE` on a `LIKE`, gathered to a final sum and a division; query 15 in a form that returns one supplier: 4 scans of lineitem with partial sums by supplier, hashed on the supplier key to 4 final sums that each keep their largest, gathered to one worker that keeps the largest of them under a filter, broadcast from it to 4 joins that each scan supplier and sort, gathered to a sort; query 16: 4 scans of the parts that are not of a brand, whose type is `NOT LIKE 'MEDIUM PLATED%'` and whose size, an Int32, is one of 8, and 4 of the keys of the suppliers whose comment is `LIKE '%Customer%Complaints%'`, each broadcast to 4 workers that each scan partsupp under a runtime filter, whose rows probe the parts and are cut to the suppliers that are `NOT IN` the complaints by a null-aware left anti join, with their distinct supplier, brand, type and size as a partial aggregate without measures, hashed on the brand, the type and the size to 4 workers that have the final distinct keys under a one-phase count of the suppliers by the three and sort, gathered to a sort; query 17 in a hinted form: 4 scans of the keys of a brand's parts in one container, broadcast to 4 joins that each scan lineitem, hashed on the part key; 4 scans of the same part keys, filtered with `IS NOT NULL`, broadcast to 4 left semi joins that each scan lineitem again with partial averages of the quantity by part, hashed on the part key to 4 joins whose build side is the final averages and whose condition beyond the part key, the quantity under a fifth of the average, is a filter above the join, under partial sums, gathered to a final sum and a division; query 18 with the quantity above which an order counts lowered to 250: 4 scans of lineitem with partial sums by order, hashed on the order key to 4 final sums under a filter, broadcast to 4 joins that each scan orders, broadcast to 4 joins that each scan customer and keep the first 100 of their partial sums, hashed on the keys to 4 final sums that keep their first 100, gathered to a top-N; query 19: 4 scans of lineitem and 4 of part, its size an Int32 compared with Int32 literals, hashed on the part key to 4 joins whose condition beyond the part key is a filter above the join, under partial sums, gathered to a final sum; query 20: 4 scans of partsupp, its quantity an Int32, and 4 of the keys of the parts whose name is `LIKE 'antique%'`, each hashed on the part key, and 4 scans of a year's lines of lineitem with partial sums of the quantity by part and supplier, hashed on the two keys to 4 final sums, hashed on the part key to 4 workers that cut partsupp to the parts by a left semi join, whose rows probe the sums on the two keys and whose condition beyond them, the quantity cast to a Float64 above half of the sum, is a filter above the join; their supplier keys are hashed on the key, as are the rows of 4 joins that each scan supplier under a runtime filter and whose rows probe the nation, which one worker scans and broadcasts, to 4 right semi joins that the supplier keys probe and whose build side is the suppliers, which sort, gathered to a sort; query 21 in a hinted form: one worker scans the nation, broadcast to 4 joins that each scan supplier, broadcast to 4 left semi joins that each scan the late lines of lineitem, whose order keys and those of the F orders, scanned by 4 workers, are hashed on the order key to 4 left semi joins, broadcast to 4 left semi joins that each scan lineitem again with the partial `min` and `max` of the supplier by order and the `min`, the `max` and the count of a `CASE` that is the supplier of a late line and else a NULL, hashed on the order key to 4 final ones under the HAVING filter, which probe the nation's suppliers with their names, scanned and broadcast a second time, broadcast to 4 joins that each scan the F orders with partial sums of the counts by supplier name, hashed on the name to 4 final sums that keep their first 100, gathered to a top-N; and query 22 with the country codes of the recorded plan: 4 scans of the customer keys of orders, hashed on the key; 4 scans of the customers whose country code, the `substring` of the first two characters of the phone number, is one of 7, with the partial average, without keys, of their positive balances, gathered to one worker's final average, which it broadcasts to 4 workers that each scan the codes' customers again, where a nested-loop join pairs each with that one row under a filter that keeps the balances above the average, hashed on the customer key to 4 right anti joins that the orders probe and whose build side is the customers, with the partial count and sum of the balance of the customers without an order by country code, hashed on the code to 4 final ones that sort, gathered to a sort); the rows equal DuckDB's, the join of query 12 probes with orders and builds from lineitem as its plan says, a lowered leaf of query 6 is `UNGROUPED_AGGREGATE` over `PROJECTION`, `FILTER` and `GPU_SCAN`, the filter of query 19 lowers to a `FILTER` directly above its `HASH_JOIN`, the left semi joins of query 4 lower to `HASH_JOIN`s of type `SEMI` and its distinct keys to `MERGE_GROUP_BY` over `PARTITION` and `HASH_GROUP_BY`, an aggregate with keys and no measure returns DuckDB's `SELECT DISTINCT` rows in one phase and in two, a lowered top-N is `MERGE_TOP_N` over `TOP_N`, and a lowered one-phase aggregate is `MERGE_GROUP_BY` over `PARTITION` and `HASH_GROUP_BY`, or `MERGE_AGGREGATE` over `UNGROUPED_AGGREGATE`, with the rows of queries 1 and 6; a min and a max of a Float64 and of an Int64 column, by a key in two phases and in one, and without keys; a count of a `CASE` whose other choice is a NULL, next to a count of rows, the same three ways; a left outer join of the first customers with their orders, whose rows without a match have NULL order columns, on one worker that builds from a scan and on 4 workers whose joins read both inputs from hash exchanges; a right semi join of the orders with the first customers, which returns each customer that has an order one time though several orders match it, the same two ways; a right anti join of the orders with the first customers, which returns each customer that has no order and none that has one or several, the same two ways, and on the 4 workers with the orders of one customer only, where three of the joins read no order and return every customer they read; a right outer join of the orders with the first customers, which returns each customer with each of its orders, the customers without an order with NULL order columns, also those whose key a `CASE` makes NULL, and no order whose customer a `CASE` makes NULL, the same two ways, and with the orders of one customer only; a null-aware left anti join of the first customers with the orders, which returns DuckDB's `NOT IN` rows: the customers without an order where no key is NULL, none of the customers whose key a `CASE` makes NULL, no row where a `CASE` makes the customer of one order NULL, and every customer, also those of a NULL key, where no order is read, on one worker that builds from a scan and on 4 workers whose joins build from a broadcast exchange; a nested-loop join of the customers with the one row of the sum of all balances, an aggregate without keys, under a filter that keeps the balances above a part of the sum, on one worker and on 4 workers whose partial sums are gathered to one worker's final sum, which it broadcasts to 4 joins that each scan customer; a nested-loop join without a condition, which returns each of the first customers with each region, on one worker and on 4 workers whose joins build from a broadcast exchange and three of which have no probe row; an Int32 column compared with an Int32 literal, grouped by and sorted by; the year of a date, an Int64, grouped by and sorted by; a `substring` of a String in a filter, as projected columns and as group keys, also where the string ends before the length or before the start; a runtime filter of the keys of a few parts, built by a join and applied by the scan of lineitem under it, on one worker, where the join's publication is counted, and on 4 workers whose joins build from a broadcast exchange |
 | `test/cpp/plan/test_stage_files.cpp` | `[.][recorded_stages_nixl]` | Run by hand: one worker per process and GPU over NIXL runs the stages of a recorded StarRocks query, read from stage files that `test/cpp/starrocks/stages_from_fragments.py` writes from the frontend's fragments, with the runtime filters that a join builds for a scan of its own fragment. Each process lowers its stages to one fragment; the process with the output writes `result.tsv` |
+| `test/cpp/exec/test_query_group.cpp` | `[query_group]` | The group alone, over an admission monitor: one permit for all members, member permits that hold no slot, a member that joins an admitted group, the permit kept until the group is sealed, refused members, the first failure, a stop that wakes a waiting member, a normal end and what the registry remembers of it, a cancel before the first member, the deadline, groups admitted in turn |
+| `test/cpp/exec/test_streaming_fragment_group.cpp` | `[integration][streaming_fragment][query_group]` | `start()` and `wait()` of a fragment; two fragments of a group queued once behind another query; a cancel, a normal end and the deadline of a group; a fragment refused by an ended group |
 | `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
