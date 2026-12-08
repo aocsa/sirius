@@ -946,6 +946,29 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** sirius_plan_exchange_source() for an exchange that more than one exchange source reads. Each
+ of them reads every row that the exchange brings its worker, one time, and the rows cross the
+ exchange one time. The sources are in one stage, or in stages that the same workers run: the
+ workers the exchange's sink sends to. Every source of the exchange is made by this call, with
+ the same columns and senders. No runtime filter of the query crosses the exchange: a scan
+ whose stage sends into it applies only the filters that joins below it build. The node's kind
+ is SIRIUS_NODE_EXCHANGE_SOURCE.
+ ```c
+ sirius_plan_node *rows = NULL, *again = NULL;
+ sirius_status status =
+   sirius_plan_exchange_source_shared(2, state, leaves, "S1", 2, &rows, NULL);
+ if (status == SIRIUS_SUCCESS)
+   status = sirius_plan_exchange_source_shared(2, state, leaves, "S1", 2, &again, NULL);
+ ```*/
+    pub fn sirius_plan_exchange_source_shared(
+        exchange_id: u32,
+        schema: *const sirius_schema,
+        senders: *const sirius_worker_set,
+        stage: *const ::core::ffi::c_char,
+        stage_size: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Join two inputs on equal keys with a hash table of the second input, the build side; the
  first input, the probe side, is matched against it. probe_keys[i] and build_keys[i] are
  zero-based columns of one type, and key_count is at least 1. The two sides are not swapped.
