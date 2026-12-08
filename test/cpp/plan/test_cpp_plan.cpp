@@ -881,6 +881,51 @@ TEST_CASE("A C++ right outer join states the customers of TPC-H query 13 with or
   CHECK_FALSE(orders.hash_join(orders, key, key, JoinType::right_outer).has_value());
 }
 
+TEST_CASE("A C++ count join states the orders of each customer of TPC-H query 13 in one node",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[]    = {{"o_custkey", DataType::int64, false}};
+  Field customer_fields[] = {{"c_custkey", DataType::int64, false}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_fields).value()).value();
+  auto customer =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_fields).value())
+      .value();
+
+  // Each customer key with the number of its orders, 0 for a customer without one: the join
+  // returns no pair, so no aggregate by customer is above it.
+  std::size_t key[] = {0};
+  auto counts       = orders.hash_join_count(customer, key, key, "c_count").value();
+  CHECK(counts.kind() == PlanNodeKind::hash_join);
+  REQUIRE(counts.schema().size() == 2);
+  CHECK(counts.schema().field(0).value().name == "c_custkey");
+  CHECK(counts.schema().field(1).value().name == "c_count");
+  CHECK(counts.schema().field(1).value().type == DataType::int64);
+  CHECK_FALSE(counts.schema().field(1).value().nullable);
+  std::size_t count_key[] = {1};
+  Measure customers[]     = {{AggregateFunction::count_star, 0, "custdist"}};
+  auto distribution       = counts.aggregate(AggregatePhase::partial, count_key, customers).value();
+  CHECK(Plan::from_root(distribution).value().describe().value() ==
+        "Aggregate partial keys=[c_count] measures=[count(*)]\n"
+        "└─ HashJoin count [o_custkey] = build [c_custkey]\n"
+        "   ├─ Scan orders [o_custkey]  shards=explicit_splits\n"
+        "   └─ Scan customer [c_custkey]  shards=explicit_splits\n");
+
+  // One key, and a name for the count that is not the key's.
+  std::size_t two[] = {0, 0}, none[] = {0};
+  auto wide = orders.hash_join_count(customer, two, two, "c_count");
+  REQUIRE_FALSE(wide.has_value());
+  CHECK(wide.error().code == ErrorCode::invalid_argument);
+  CHECK(wide.error().message == "A count join has one key");
+  CHECK_FALSE(orders.hash_join_count(customer, two, none, "c_count").has_value());
+  auto named = orders.hash_join_count(customer, key, key, "c_custkey");
+  REQUIRE_FALSE(named.has_value());
+  CHECK(named.error().message == "Duplicate output column name");
+  CHECK_FALSE(orders.hash_join_count(customer, key, key, "").has_value());
+}
+
 TEST_CASE("A C++ nested-loop join and a filter over it state the HAVING of TPC-H query 11",
           "[cpp_plan][plan]")
 {

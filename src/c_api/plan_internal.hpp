@@ -151,6 +151,8 @@ struct hash_join {
   sirius_join_type type;
   std::vector<runtime_filter> filters;
   std::optional<filter_merge> merge = std::nullopt;
+  /// sirius_plan_hash_join_count(): the output is the build key and its count of matches.
+  bool count = false;
 };
 struct nested_loop_join {
   owner<sirius_plan_node> probe;

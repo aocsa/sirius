@@ -60,7 +60,10 @@ struct lowered_instance {
 ///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join, a
 ///   left outer join a LEFT join, and a right semi and a right anti join a RIGHT_SEMI and a
 ///   RIGHT_ANTI join that keep their build rows and stream their probe rows. A right outer join
-///   is a RIGHT join, which has its probe rows whole and streams its build rows. A null-aware left
+///   is a RIGHT join, which streams its probe rows through a build that fits and else has its
+///   probe rows whole and streams its build rows. A join that counts
+///   (sirius_plan_hash_join_count()) is that RIGHT join counting the matches of each build key
+///   (enable_build_counts()), whose output is the build key and the count. A null-aware left
 ///   anti join is a MARK join under a FILTER that keeps the rows whose mark is false and a
 ///   PROJECTION that drops the mark, as DuckDB states a NOT IN. A runtime filter it builds is a
 ///   dynamic filter of that build key, which it publishes to the scans of its probe input that

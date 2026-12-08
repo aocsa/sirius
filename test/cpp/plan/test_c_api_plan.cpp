@@ -1628,6 +1628,105 @@ TEST_CASE(
   }
 }
 
+TEST_CASE("A C count join returns the build key and the count of its matches, and has one key",
+          "[public_plan][plan]")
+{
+  const sirius_field order_fields[]    = {{"o_custkey", 9, SIRIUS_TYPE_INT64, 1},
+                                          {"o_orderkey", 10, SIRIUS_TYPE_INT64, 1}};
+  const sirius_field customer_fields[] = {{"c_name", 6, SIRIUS_TYPE_STRING, 1},
+                                          {"c_custkey", 9, SIRIUS_TYPE_INT64, 1}};
+  const sirius_scan_split split        = {"part-0.parquet", 14, 0, 100};
+  auto table                           = [&](const char* name, const sirius_field* fields) {
+    sirius_schema* raw_schema = nullptr;
+    REQUIRE(sirius_schema_create(fields, 2, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+    schema_handle columns(raw_schema, sirius_schema_release);
+    sirius_plan_node* out = nullptr;
+    REQUIRE(
+      sirius_plan_scan_parquet_splits(
+        name, std::string(name).size(), &split, 1, columns.get(), nullptr, 0, &out, nullptr) ==
+      SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto orders         = table("orders", order_fields);
+  auto customers      = table("customer", customer_fields);
+  sirius_error* error = nullptr;
+  auto message        = [](sirius_error* error) {
+    REQUIRE(error != nullptr);
+    std::string text(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return text;
+  };
+  auto count = [&](const sirius_plan_node* build,
+                   const size_t* probe_keys,
+                   const size_t* build_keys,
+                   size_t key_count,
+                   std::string_view name,
+                   sirius_error** error = nullptr) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_hash_join_count(orders.get(),
+                                              build,
+                                              probe_keys,
+                                              build_keys,
+                                              key_count,
+                                              name.data(),
+                                              name.size(),
+                                              &out,
+                                              error);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+
+  // Each customer key with the number of its orders: the build's key column, as the build
+  // declares it, then the count, and no column of the probe.
+  const size_t order_key = 0, customer_key = 1;
+  auto [status, counts] = count(customers.get(), &order_key, &customer_key, 1, "c_count");
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(counts.get()) == SIRIUS_NODE_HASH_JOIN);
+  CHECK(sirius_plan_node_input(counts.get()) == orders.get());
+  CHECK(sirius_plan_node_build_input(counts.get()) == customers.get());
+  auto* columns = sirius_plan_node_schema(counts.get());
+  REQUIRE(sirius_schema_field_count(columns) == 2);
+  sirius_field observed{};
+  REQUIRE(sirius_schema_field(columns, 0, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "c_custkey");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  CHECK(observed.nullable == 1);
+  REQUIRE(sirius_schema_field(columns, 1, &observed, nullptr) == SIRIUS_SUCCESS);
+  CHECK(std::string(observed.name, observed.name_size) == "c_count");
+  CHECK(observed.type == SIRIUS_TYPE_INT64);
+  CHECK(observed.nullable == 0);
+  CHECK(std::string(sirius_plan_describe(plan(counts.get()).get())) ==
+        "HashJoin count [o_custkey] = build [c_custkey]\n"
+        "├─ Scan orders [o_custkey, o_orderkey]  shards=explicit_splits\n"
+        "└─ Scan customer [c_name, c_custkey]  shards=explicit_splits\n");
+  // The probe's names are not in the output, so they may be the build's.
+  CHECK(count(orders.get(), &order_key, &order_key, 1, "c_count").first == SIRIUS_SUCCESS);
+
+  // The engine's join counts by one key.
+  const size_t two_keys[] = {0, 1};
+  CHECK(count(customers.get(), two_keys, two_keys, 2, "c_count", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A count join has one key");
+  CHECK(count(customers.get(), &order_key, &customer_key, 0, "c_count", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A count join has one key");
+  const size_t beyond = 2, name_column = 0;
+  CHECK(count(customers.get(), &order_key, &beyond, 1, "c_count", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Join key column is out of range");
+  CHECK(count(customers.get(), &order_key, &name_column, 1, "c_count", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Join key types differ");
+  CHECK(count(customers.get(), &order_key, &customer_key, 1, "c_custkey", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Duplicate output column name");
+  CHECK(count(customers.get(), &order_key, &customer_key, 1, "", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Expected nonempty bytes");
+  CHECK(count(nullptr, &order_key, &customer_key, 1, "c_count", &error).first ==
+        SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "Join input is NULL");
+}
+
 TEST_CASE("C nested-loop joins pair their inputs, and a filter over one is its condition",
           "[public_plan][plan]")
 {

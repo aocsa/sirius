@@ -808,9 +808,17 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     // build's, which is the node's schema. A null-aware left anti join is the engine's MARK
     // join, whose are the probe's columns and then the mark: true for a probe row with a match,
     // false for one without, and NULL for one without where its key or any build key is NULL.
+    // A join that counts is made as the RIGHT join it is, with the probe's columns and then the
+    // build's, and takes the node's schema when it is switched to counting.
     const bool not_in = join->type == SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI;
     auto joined_types = logical_types(*node.schema);
     if (not_in) { joined_types.push_back(sirius::logical_type::make(sirius::type_id::BOOLEAN)); }
+    if (join->count) {
+      joined_types = logical_types(*join->probe->schema);
+      for (auto const& type : logical_types(*join->build->schema)) {
+        joined_types.push_back(type);
+      }
+    }
     duckdb::LogicalDummyScan output(duckdb::TableIndex(0));
     output.types = sirius::to_duckdb_vec(joined_types);
     duckdb::vector<sirius::join_condition> conditions;
@@ -862,9 +870,19 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     auto* publisher = joined.get();
     // A right semi and a right anti join keep their build rows and stream their probe rows
     // through them, whatever the sizes of the two: the planner's wrapping reads this, so it is
-    // set first. The engine has no such form of a RIGHT join, which has its probe rows whole.
+    // set first. A RIGHT join streams its probe rows through a build that fits, as the wrapping
+    // sets it (operator_params.stream_right_joins), and else has the probe rows of a partition
+    // whole.
     if (join->type == SIRIUS_JOIN_RIGHT_SEMI || join->type == SIRIUS_JOIN_RIGHT_ANTI) {
       joined->set_kept_build_streaming(true);
+    }
+    // As the planner folds a count by the build key into a RIGHT join: the join counts the
+    // pairs of each build key, reads no column of a probe row, and counts 0 without a match.
+    if (join->count) {
+      joined->enable_build_counts({.build_key   = static_cast<cudf::size_type>(join->build_keys[0]),
+                                   .probe_value = std::nullopt,
+                                   .unmatched_fill = 0},
+                                  logical_types(*node.schema));
     }
     auto partitioned = planner::make_partitioned_join(std::move(joined), params, &build.sirius);
     if (join->merge) { merge_filters(*publisher, *join->merge, build); }

@@ -511,9 +511,11 @@ TEST_CASE("a lowered right outer join is a RIGHT join whose first input probes",
     REQUIRE(body->type == T::HASH_JOIN);
     auto const& join = body->Cast<sirius::op::sirius_physical_hash_join>();
     CHECK(join.join_type == duckdb::JoinType::RIGHT);
-    // The engine's RIGHT join reads its probe rows whole: only a join that returns the build's
-    // columns alone keeps its build rows.
+    // Only a join that returns the build's columns alone keeps its build rows. A RIGHT join may
+    // stream its probe rows through a build that fits, as the planner's wrapping sets it.
     CHECK_FALSE(join.kept_build_streaming());
+    CHECK(join.right_may_stream());
+    CHECK_FALSE(join.build_counts().has_value());
     // The probe's two columns, then the build's.
     CHECK(join.types.size() == 3);
     CHECK_FALSE(join.publishes_dynamic_filters());
@@ -526,6 +528,69 @@ TEST_CASE("a lowered right outer join is a RIGHT join whose first input probes",
     }
     CHECK(join.children[0]->children[0]->children[0]->types.size() == 2);
     CHECK(join.children[1]->children[0]->children[0]->types.size() == 1);
+  }
+  con.Rollback();
+}
+
+TEST_CASE("a lowered count join is a RIGHT join that counts its build matches",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit order_splits[]    = {{data + "/orders.parquet", 0, 100}};
+  ScanSplit customer_splits[] = {{data + "/customer.parquet", 0, 100}};
+  Field order_fields[]        = {{"o_custkey", DataType::int64, true}};
+  Field customer_fields[]     = {{"c_name", DataType::string, true},
+                                 {"c_custkey", DataType::int64, true}};
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  auto const customer = PlanNode::scan_parquet_splits(
+                          "customer", customer_splits, Schema::create(customer_fields).value())
+                          .value();
+  std::size_t order_key[] = {0}, customer_key[] = {1};
+  auto const plan =
+    Plan::create_instance("S1",
+                          WorkerSet::create("all", 1).value().at(0),
+                          orders.hash_join_count(customer, order_key, customer_key, "c_count")
+                            .value()
+                            .output("result")
+                            .value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(body->type == T::HASH_JOIN);
+    auto const& join = body->Cast<sirius::op::sirius_physical_hash_join>();
+    CHECK(join.join_type == duckdb::JoinType::RIGHT);
+    // It counts the pairs of the build's second column, reads no column of a probe row, and
+    // counts 0 for a key without a match. It streams its probe rows, as a counting join must.
+    REQUIRE(join.build_counts().has_value());
+    CHECK(join.build_counts()->build_key == 1);
+    CHECK_FALSE(join.build_counts()->probe_value.has_value());
+    CHECK(join.build_counts()->unmatched_fill == 0);
+    CHECK(join.right_may_stream());
+    CHECK_FALSE(join.kept_build_streaming());
+    // The build key, then the count.
+    REQUIRE(join.types.size() == 2);
+    CHECK(join.types[1].id() == sirius::type_id::BIGINT);
+    CHECK_FALSE(join.publishes_dynamic_filters());
+    // Under the planner's CONCAT and PARTITION: orders probes and customer builds.
+    REQUIRE(join.children.size() == 2);
+    for (auto const& side : join.children) {
+      REQUIRE(side->type == T::CONCAT);
+      REQUIRE(side->children[0]->type == T::PARTITION);
+      REQUIRE(side->children[0]->children[0]->type == T::GPU_SCAN);
+    }
+    CHECK(join.children[0]->children[0]->children[0]->types.size() == 1);
+    CHECK(join.children[1]->children[0]->children[0]->types.size() == 2);
   }
   con.Rollback();
 }

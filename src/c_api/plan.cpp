@@ -298,7 +298,8 @@ std::string node_text(const sirius_plan_node& node,
                                "right_anti",
                                "null_aware_left_anti",
                                "right_outer"};
-    return std::string("HashJoin ") + types[value->type - SIRIUS_JOIN_INNER] + " [" +
+    return std::string("HashJoin ") +
+           (value->count ? "count" : types[value->type - SIRIUS_JOIN_INNER]) + " [" +
            column_names(*value->probe->schema, &value->probe_keys) + "] = build [" +
            column_names(*value->build->schema, &value->build_keys) + "]" +
            (value->filters.empty()
@@ -1034,6 +1035,39 @@ sirius_status sirius_plan_hash_join_merged(const sirius_plan_node* probe,
       require(names.insert(column.name).second, "Duplicate output column name");
     }
     owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(std::move(schema), std::move(value), depth);
+  });
+}
+sirius_status sirius_plan_hash_join_count(const sirius_plan_node* probe,
+                                          const sirius_plan_node* build,
+                                          const size_t* probe_keys,
+                                          const size_t* build_keys,
+                                          size_t key_count,
+                                          const char* count_name,
+                                          size_t count_name_size,
+                                          sirius_plan_node** out_node,
+                                          sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(probe && build, "Join input is NULL");
+    require(!is_terminal(*probe) && !is_terminal(*build), "A terminal node cannot be an input");
+    // The engine's join counts the matches of one build key, which is all of its output.
+    require(probe_keys && build_keys && key_count == 1, "A count join has one key");
+    auto depth = 1 + std::max(probe->depth, build->depth);
+    require(depth <= max_depth, "Plan node depth exceeds 256");
+    const auto& left  = probe->schema->fields;
+    const auto& right = build->schema->fields;
+    require(*probe_keys < left.size() && *build_keys < right.size(),
+            "Join key column is out of range");
+    require(left[*probe_keys].type == right[*build_keys].type, "Join key types differ");
+    auto name = bytes(count_name, count_name_size);
+    require(is_valid_utf8(name), "Count name is not UTF-8");
+    require(name != right[*build_keys].name, "Duplicate output column name");
+    hash_join value{
+      acquire(probe), acquire(build), {*probe_keys}, {*build_keys}, SIRIUS_JOIN_RIGHT_OUTER, {}};
+    value.count = true;
+    owner<sirius_schema> schema(new sirius_schema(
+      std::vector<field>{right[*build_keys], {std::move(name), SIRIUS_TYPE_INT64, false}}));
     return new sirius_plan_node(std::move(schema), std::move(value), depth);
   });
 }

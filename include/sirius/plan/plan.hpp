@@ -988,6 +988,45 @@ class PlanNode {
     }
   }
 
+  /// The count of the rows of this node, the probe side, that match each key of @p build: a
+  /// hash join that returns no pair. Its columns are the key column of @p build, then
+  /// @p count_name, an Int64 that is never NULL: for each value of the build key, NULL among
+  /// them, the number of pairs of a row of @p build and a row of this node whose keys are equal
+  /// and not NULL, 0 where no row of this node matches. Where the keys of @p build are distinct
+  /// that is each of its rows' key with the number of rows of this node that match it; a key
+  /// that several rows of @p build have may be in more than one row, whose counts add up to
+  /// that number. It is the count of this node's key by the build key over a right outer
+  /// hash_join(), from the join alone. The sides are not swapped, and the join builds no runtime
+  /// filter. Key spans that are not of one key each, a key out of range, keys of different
+  /// types, or a @p count_name that is empty or the key column's name returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// std::size_t order_customer[] = {0}, customer_key[] = {0};
+  /// auto counts = orders->hash_join_count(*customers, order_customer, customer_key, "c_count");
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> hash_join_count(
+    const PlanNode& build,
+    std::span<const std::size_t> probe_keys,
+    std::span<const std::size_t> build_keys,
+    std::string_view count_name) const noexcept
+  {
+    if (probe_keys.size() != build_keys.size())
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_hash_join_count(handle_,
+                                                    build.handle_,
+                                                    probe_keys.data(),
+                                                    build_keys.data(),
+                                                    probe_keys.size(),
+                                                    count_name.data(),
+                                                    count_name.size(),
+                                                    &result,
+                                                    &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Inner nested-loop join of this node, the probe side, with @p build: each row of this node
   /// with each row of @p build, this node's columns, then the build's. The sides are not
   /// swapped. A condition on the pairs is a filter() of the result, whose predicate reads the

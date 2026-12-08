@@ -113,7 +113,9 @@ the whole build side, as a broadcast gives it. With `JoinType::right_anti` it is
 join: each build row that has no match in the probe side, with the build's columns only; the
 node still probes. With `JoinType::right_outer` it is a right outer join: each build row with
 each of its matches, or one time with NULL probe columns if it has none; the probe's columns are
-nullable in its output, and the node still probes. `Expression::substring()` gives the characters of a String expression from a
+nullable in its output, and the node still probes. `PlanNode::hash_join_count()` is a hash join
+that counts: each key of the build side with the number of rows of the node that match it, 0
+where there is none, and no pair of rows. `Expression::substring()` gives the characters of a String expression from a
 start, where the first character is 1, for a length: the first two of a phone number are its
 country code.
 
@@ -126,7 +128,8 @@ gives it, and the join builds no runtime filter.
 
 An inner or a left semi join can build runtime filters for the scans of its probe side in the
 same instance plan; a left outer join, which keeps the probe rows without a match, builds none,
-and neither does a right semi, a right anti, a null-aware left anti or a right outer join. A
+and neither does a right semi, a right anti, a null-aware left anti, a right outer or a count
+join. A
 `RuntimeFilter` is an id the host chooses and a column: on `hash_join()` a position in the key
 lists, on `PlanNode::scan_parquet_splits()` a column of the scan. With
 `SIRIUS_RUNTIME_FILTER_QUERY` in the `flags` of both ends the id names a filter of the query, and

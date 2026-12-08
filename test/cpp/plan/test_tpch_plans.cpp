@@ -7439,6 +7439,171 @@ TEST_CASE(
 }
 
 TEST_CASE(
+  "a lowered count join returns DuckDB's count by build key over a left join, with a 0 for the "
+  "keys without a match and for the NULL key",
+  "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // The first 300 customers, each key with the number of its orders. A third of them have no
+  // order: their count is 0. No key of the test's data is NULL, so a CASE makes the key of the
+  // first 30 customers a NULL, and the customer of the orders of the first 60: the NULL keys
+  // are one row, whose count is 0. With the orders of one customer only, the joins that this
+  // customer's key is not hashed to read no order, and with those of customer 0, which no
+  // order has, no join reads one.
+  Field order_columns[]    = {{"o_custkey", DataType::int64, true}};
+  Field customer_columns[] = {{"c_name", DataType::string, true},
+                              {"c_custkey", DataType::int64, true}};
+  auto const int64  = [](std::int64_t value) { return Expression::literal_int64(value).value(); };
+  auto const none   = Expression::literal_null(DataType::int64).value();
+  auto const orders = [&](std::vector<ScanSplit> splits,
+                          bool null_keys,
+                          std::optional<std::int64_t> of) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_columns).value())
+        .value();
+    auto const rows =
+      of
+        ? scan.filter(scan.column(0).value().compare(Comparison::equal, int64(*of)).value()).value()
+        : scan;
+    auto const key        = rows.column(0).value();
+    NamedExpression row[] = {
+      {"o_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(60)).value().choose(none, key).value()
+                 : key}};
+    return rows.project(row).value();
+  };
+  auto const customers = [&](std::vector<ScanSplit> splits, bool null_keys) {
+    auto const scan =
+      PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_columns).value())
+        .value();
+    auto const rows =
+      scan.filter(scan.column(1).value().compare(Comparison::less_equal, int64(300)).value())
+        .value();
+    auto const key        = rows.column(1).value();
+    NamedExpression row[] = {
+      {"c_name", rows.column(0).value()},
+      {"c_custkey",
+       null_keys ? key.compare(Comparison::less_equal, int64(30)).value().choose(none, key).value()
+                 : key}};
+    return rows.project(row).value();
+  };
+  std::size_t order_key[] = {0}, customer_key[] = {1};
+  SortKey order[]    = {{0}};
+  auto const counted = [&](const PlanNode& probe, const PlanNode& build) {
+    return probe.hash_join_count(build, order_key, customer_key, "c_count")
+      .value()
+      .sort(order)
+      .value();
+  };
+
+  struct rule {
+    bool null_keys;
+    std::optional<std::int64_t> of;
+    std::size_t keys;
+    std::size_t without_match;
+    std::uint64_t query;
+  };
+  // No NULL: the 100 customers without an order count 0. NULL keys: the 30 customers of a NULL
+  // key are one row, and the 30 after them count 0 as well, since the customer of their orders
+  // is NULL. The orders of one customer: the other 299 count 0. No order: all 300 do.
+  for (auto const& [null_keys, of, keys, without_match, query] : {rule{false, {}, 300, 100, 240},
+                                                                  rule{true, {}, 271, 111, 242},
+                                                                  rule{false, 1, 300, 299, 244},
+                                                                  rule{false, 0, 300, 300, 246}}) {
+    INFO("NULL keys " << null_keys << ", orders of customer " << (of ? *of : -1));
+    auto con            = cpu_connection();
+    auto const expected = rows_of(*con.Query(
+      std::string("SELECT k, count(o) FROM (SELECT ") +
+      (null_keys ? "CASE WHEN c_custkey <= 30 THEN NULL ELSE c_custkey END" : "c_custkey") +
+      " AS k FROM read_parquet('" + tpch().customer() +
+      "') WHERE c_custkey <= 300) LEFT JOIN (SELECT " +
+      (null_keys ? "CASE WHEN o_custkey <= 60 THEN NULL ELSE o_custkey END" : "o_custkey") +
+      " AS o FROM read_parquet('" + tpch().orders() + "')" +
+      (of ? " WHERE o_custkey = " + std::to_string(*of) : "") +
+      ") ON o = k GROUP BY k ORDER BY k"));
+    REQUIRE(expected.size() == keys);
+    REQUIRE(
+      static_cast<std::size_t>(std::count_if(expected.begin(), expected.end(), [](auto const& row) {
+        return row[1].template GetValue<std::int64_t>() == 0;
+      })) == without_match);
+    REQUIRE(static_cast<std::size_t>(std::count_if(
+              expected.begin(), expected.end(), [](auto const& row) { return row[0].IsNull(); })) ==
+            (null_keys ? 1 : 0));
+
+    // On one worker, whose join builds from a scan.
+    auto const one = WorkerSet::create("all", 1).value();
+    std::vector<stage> single;
+    single.push_back(
+      {Plan::create_instance("S1",
+                             one.at(0),
+                             counted(orders({share_of(tpch().orders(), 0, 1)}, null_keys, of),
+                                     customers({share_of(tpch().customer(), 0, 1)}, null_keys))
+                               .output("result")
+                               .value())
+         .value(),
+       0,
+       false});
+    check_rows(run_stages(single, 1, {}, query), expected);
+
+    // On 4 workers, as a shuffle join: both inputs are hashed on the customer key to 4 joins
+    // that sort, gathered to the root, which sorts again.
+    auto const order_scans    = WorkerSet::create("orders", 4).value();
+    auto const customer_scans = WorkerSet::create("customer", 4).value();
+    auto const joins          = WorkerSet::create("join", 4).value();
+    auto const root           = WorkerSet::create("root", 1).value();
+    std::vector<stage> stages;
+    std::optional<Schema> probe;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = orders({share_of(tpch().orders(), worker, 4)}, null_keys, of);
+      probe           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S1",
+                               order_scans.at(worker),
+                               rows.exchange_sink(1, Exchange::hash({0}, joins), "S3").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> build;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = customers({share_of(tpch().customer(), worker, 4)}, null_keys);
+      build           = rows.schema();
+      stages.push_back(
+        {Plan::create_instance("S2",
+                               customer_scans.at(worker),
+                               rows.exchange_sink(2, Exchange::hash({1}, joins), "S3").value())
+           .value(),
+         worker,
+         false});
+    }
+    std::optional<Schema> sorted;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const rows = counted(PlanNode::exchange_source(1, *probe, order_scans, "S1").value(),
+                                PlanNode::exchange_source(2, *build, customer_scans, "S2").value());
+      sorted          = rows.schema();
+      stages.push_back(
+        {Plan::create_instance(
+           "S3", joins.at(worker), rows.exchange_sink(3, Exchange::gather(root), "S4").value())
+           .value(),
+         worker,
+         true});
+    }
+    auto const result =
+      PlanNode::exchange_source(3, *sorted, joins, "S3").value().sort(order).value();
+    stages.push_back(
+      {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 0, true});
+    check_rows(run_stages(stages,
+                          4,
+                          {{"orders", {0, 1, 2, 3}},
+                           {"customer", {0, 1, 2, 3}},
+                           {"join", {0, 1, 2, 3}},
+                           {"root", {0}}},
+                          query + 1),
+               expected);
+  }
+}
+
+TEST_CASE(
   "a lowered null-aware left anti join returns DuckDB's NOT IN rows, and none of a NULL key",
   "[plan][tpch_plan]")
 {

@@ -663,6 +663,35 @@ SIRIUS_EXPORT sirius_status sirius_plan_hash_join_merged(const sirius_plan_node*
                                                          sirius_plan_node** out_node,
                                                          sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** Count the rows of the first input, the probe side, that match each key of the second, the
+ * build side: a hash join with a hash table of the build side that returns no pair.
+ * probe_keys[0] and build_keys[0] are zero-based columns of one type, and key_count is 1. The
+ * output is the build key column, then count_name, an Int64 that is never NULL: for each value
+ * of the build key, NULL among them, the number of pairs of a build row and a probe row whose
+ * keys are equal and not NULL, which is 0 where no probe row matches. Where the build keys are
+ * distinct that is each build row's key with the number of probe rows that match it. A key
+ * that several build rows have may be in more than one row of the output, whose counts add up
+ * to that number. It is the count of the probe key by the build key over a
+ * SIRIUS_JOIN_RIGHT_OUTER join, from the join alone. The two sides are not swapped, and the
+ * join builds no runtime filter. A worker counts the rows it reads: on a stage of several
+ * workers an exchange hashes both inputs on the key. count_name is nonempty UTF-8 without NUL,
+ * is copied, and is not the name of the key column. probe, build and out_node must not be NULL.
+ * @code{.c}
+ * size_t order_customer = 0, customer_key = 0;
+ * sirius_plan_node *counts = NULL;
+ * sirius_status status = sirius_plan_hash_join_count(
+ *   orders, customers, &order_customer, &customer_key, 1, "c_count", 7, &counts, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join_count(const sirius_plan_node* probe,
+                                                        const sirius_plan_node* build,
+                                                        const size_t* probe_keys,
+                                                        const size_t* build_keys,
+                                                        size_t key_count,
+                                                        const char* count_name,
+                                                        size_t count_name_size,
+                                                        sirius_plan_node** out_node,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Pair each row of the first input, the probe side, with each row of the second, the build
  * side: an inner nested-loop join without a condition. The output is the probe's columns, then
  * the build's, and their names are unique together. The two sides are not swapped. A condition
