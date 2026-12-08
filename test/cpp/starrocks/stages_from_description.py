@@ -115,6 +115,7 @@ JOINS = {
     "null_aware_left_anti": (True, False),
     "right_semi": (False, True),
     "right_anti": (False, True),
+    "right_outer": (True, True),
 }
 INPUTS = ("input", "probe", "build")
 RUNNER_EXCHANGE = 1000  # the runner's own stream of each query

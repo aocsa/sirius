@@ -260,7 +260,8 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
       {"left_outer", JoinType::left_outer},
       {"right_semi", JoinType::right_semi},
       {"right_anti", JoinType::right_anti},
-      {"null_aware_left_anti", JoinType::null_aware_left_anti}};
+      {"null_aware_left_anti", JoinType::null_aware_left_anti},
+      {"right_outer", JoinType::right_outer}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
     std::optional<FilterMerge> merge;
