@@ -193,7 +193,8 @@ construction accepts: object-store prefix matching currently cannot serve a key 
 not print that location's bucket or key.
 
 Beyond the filtered file scan, a plan can hold String fields, a scan over a list of
-byte-range splits (sirius_plan_scan_parquet_splits()), Float64, Date and Int32 fields, typed
+byte-range splits (sirius_plan_scan_parquet_splits()), a predicate of comparisons with literals
+that such a scan applies itself (sirius_plan_scan_predicate()), Float64, Date and Int32 fields, typed
 literals, a NULL of a stated type (sirius_expression_literal_null()),
 AND and OR (sirius_expression_logical()), arithmetic (sirius_expression_arithmetic(), with
 division for Float64 only), a LIKE pattern match (sirius_expression_like()), an IS NOT NULL

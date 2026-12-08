@@ -208,6 +208,34 @@ std::string column_names(const sirius_schema& schema, const std::vector<size_t>*
   }
   return result;
 }
+/// The predicate @p terms of a scan of @p schema, as ` where=[a >= 5 AND b IN ("x", "y")]`.
+std::string scan_predicate_text(const sirius_schema& schema, const std::vector<scan_term>& terms)
+{
+  if (terms.empty()) { return {}; }
+  auto text = [](const sirius_expression& literal) -> std::string {
+    if (auto value = std::get_if<int64_t>(&literal.value)) { return std::to_string(*value); }
+    if (auto value = std::get_if<int32_t>(&literal.value)) { return std::to_string(*value); }
+    if (auto value = std::get_if<double>(&literal.value)) { return absl::StrCat(*value); }
+    if (auto value = std::get_if<date>(&literal.value)) {
+      return "date '" + date_text(value->days) + "'";
+    }
+    return quoted(std::get<std::string>(literal.value));
+  };
+  std::string result;
+  for (const auto& term : terms) {
+    result += (result.empty() ? "" : " AND ") + absl::CHexEscape(schema.fields[term.column].name);
+    if (term.literals.size() == 1) {
+      constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
+      result += std::string(" ") + symbols[term.operation] + " " + text(*term.literals[0]);
+      continue;
+    }
+    for (size_t i = 0; i < term.literals.size(); ++i) {
+      result += (i ? ", " : " IN (") + text(*term.literals[i]);
+    }
+    result += ")";
+  }
+  return " where=[" + result + "]";
+}
 /// The keys of a sort or a top-N over @p schema, as `a asc, b desc nulls first`.
 std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_key>& keys)
 {
@@ -257,7 +285,7 @@ std::string node_text(const sirius_plan_node& node,
   }
   if (auto scan = std::get_if<parquet_split_scan>(&node.value)) {
     return "Scan " + absl::CHexEscape(scan->table) + " [" + column_names(*node.schema) +
-           "]  shards=explicit_splits" +
+           "]  shards=explicit_splits" + scan_predicate_text(*node.schema, scan->predicate) +
            (scan->filters.empty() ? ""
                                   : " filters=[" + filters_text(*node.schema, scan->filters) + "]");
   }
@@ -529,6 +557,99 @@ sirius_status sirius_plan_scan_parquet_splits(const char* table,
     return new sirius_plan_node(
       acquire(schema),
       parquet_split_scan{std::move(name), std::move(result), std::move(applied)},
+      1);
+  });
+}
+namespace {
+bool is_scan_literal(const sirius_expression& expression)
+{
+  return std::holds_alternative<int64_t>(expression.value) ||
+         std::holds_alternative<int32_t>(expression.value) ||
+         std::holds_alternative<double>(expression.value) ||
+         std::holds_alternative<date>(expression.value) ||
+         std::holds_alternative<std::string>(expression.value);
+}
+/// The term of a scan's predicate that @p expression is: a comparison of a column with a
+/// literal, the literal put on the right.
+scan_term scan_comparison_of(const sirius_expression& expression)
+{
+  constexpr auto refusal =
+    "A scan predicate term is not a comparison of a column with a literal or an IN list";
+  auto compared = std::get_if<comparison>(&expression.value);
+  require(compared != nullptr, refusal);
+  auto* left     = compared->left.get();
+  auto* right    = compared->right.get();
+  auto operation = compared->operation;
+  if (!std::holds_alternative<column>(left->value)) {
+    std::swap(left, right);
+    // 5 < a is a > 5.
+    constexpr std::array<sirius_comparison, 6> mirrored{SIRIUS_COMPARISON_EQUAL,
+                                                        SIRIUS_COMPARISON_NOT_EQUAL,
+                                                        SIRIUS_COMPARISON_GREATER,
+                                                        SIRIUS_COMPARISON_GREATER_EQUAL,
+                                                        SIRIUS_COMPARISON_LESS,
+                                                        SIRIUS_COMPARISON_LESS_EQUAL};
+    operation = mirrored[operation];
+  }
+  auto reference = std::get_if<column>(&left->value);
+  require(reference != nullptr, refusal);
+  require(left->type != SIRIUS_TYPE_BOOLEAN,
+          "A scan predicate column is not Int64, Int32, Float64, Date or String");
+  require(!std::holds_alternative<null_literal>(right->value), "A scan predicate literal is NULL");
+  require(is_scan_literal(*right), refusal);
+  scan_term term{reference->index, operation, {}};
+  term.literals.push_back(acquire(right));
+  return term;
+}
+/// Adds to @p list the literals of @p expression: equalities of the list's column with a
+/// literal, joined by OR.
+void scan_in_list_of(const sirius_expression& expression, scan_term& list)
+{
+  if (auto either = std::get_if<logical>(&expression.value);
+      either && either->operation == SIRIUS_LOGICAL_OR) {
+    scan_in_list_of(*either->left, list);
+    return scan_in_list_of(*either->right, list);
+  }
+  auto term = scan_comparison_of(expression);
+  require(term.operation == SIRIUS_COMPARISON_EQUAL &&
+            (list.literals.empty() || term.column == list.column),
+          "A scan predicate OR is not an IN list: equalities of one column with literals");
+  list.column = term.column;
+  list.literals.push_back(std::move(term.literals[0]));
+}
+/// Adds to @p terms the terms of the scan predicate @p expression, which AND joins.
+void scan_terms_of(const sirius_expression& expression, std::vector<scan_term>& terms)
+{
+  auto both = std::get_if<logical>(&expression.value);
+  if (both && both->operation == SIRIUS_LOGICAL_AND) {
+    scan_terms_of(*both->left, terms);
+    return scan_terms_of(*both->right, terms);
+  }
+  if (both) {
+    terms.push_back({0, SIRIUS_COMPARISON_EQUAL, {}});
+    return scan_in_list_of(expression, terms.back());
+  }
+  terms.push_back(scan_comparison_of(expression));
+}
+}  // namespace
+sirius_status sirius_plan_scan_predicate(const sirius_plan_node* scan,
+                                         const sirius_expression* predicate,
+                                         sirius_plan_node** out_node,
+                                         sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(scan && predicate, "Scan or predicate is NULL");
+    auto splits = std::get_if<parquet_split_scan>(&scan->value);
+    require(splits != nullptr, "A scan predicate is stated on a split scan");
+    require(splits->predicate.empty(), "The scan already has a predicate");
+    require(predicate->type == SIRIUS_TYPE_BOOLEAN, "Scan predicate is not Boolean");
+    require(!predicate->scope || predicate->scope.get() == scan,
+            "Scan predicate belongs to another input scope");
+    std::vector<scan_term> terms;
+    scan_terms_of(*predicate, terms);
+    return new sirius_plan_node(
+      acquire(scan->schema.get()),
+      parquet_split_scan{splits->table, splits->splits, splits->filters, std::move(terms)},
       1);
   });
 }

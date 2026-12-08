@@ -1047,6 +1047,166 @@ TEST_CASE("C split scans check their splits and print the scan line", "[public_p
         SIRIUS_INVALID_ARGUMENT);
 }
 
+TEST_CASE("C scan predicates are comparisons with literals and IN lists, joined by AND",
+          "[public_plan][plan]")
+{
+  const sirius_field fields[] = {{"l_shipdate", 10, SIRIUS_TYPE_DATE, 1},
+                                 {"l_discount", 10, SIRIUS_TYPE_FLOAT64, 1},
+                                 {"l_shipmode", 10, SIRIUS_TYPE_STRING, 1},
+                                 {"l_orderkey", 10, SIRIUS_TYPE_INT64, 1},
+                                 {"l_linenumber", 12, SIRIUS_TYPE_INT32, 1},
+                                 {"l_late", 6, SIRIUS_TYPE_BOOLEAN, 1}};
+  sirius_schema* raw_schema   = nullptr;
+  REQUIRE(sirius_schema_create(fields, 6, &raw_schema, nullptr) == SIRIUS_SUCCESS);
+  schema_handle columns(raw_schema, sirius_schema_release);
+  const sirius_scan_split split         = {"part-0.parquet", 14, 0, 100};
+  const sirius_runtime_filter applied[] = {{2, 3}};
+  auto split_scan                       = [&] {
+    sirius_plan_node* out = nullptr;
+    REQUIRE(sirius_plan_scan_parquet_splits(
+              "lineitem", 8, &split, 1, columns.get(), applied, 1, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto compared =
+    [](const expression_handle& left, sirius_comparison operation, const expression_handle& right) {
+      sirius_expression* out = nullptr;
+      REQUIRE(sirius_expression_compare(left.get(), operation, right.get(), &out, nullptr) ==
+              SIRIUS_SUCCESS);
+      return expression_handle(out, sirius_expression_release);
+    };
+  auto joined =
+    [](const expression_handle& left, sirius_logical operation, const expression_handle& right) {
+      sirius_expression* out = nullptr;
+      REQUIRE(sirius_expression_logical(left.get(), operation, right.get(), &out, nullptr) ==
+              SIRIUS_SUCCESS);
+      return expression_handle(out, sirius_expression_release);
+    };
+  auto date = [](int32_t days) {
+    sirius_expression* out = nullptr;
+    REQUIRE(sirius_expression_literal_date(days, &out, nullptr) == SIRIUS_SUCCESS);
+    return expression_handle(out, sirius_expression_release);
+  };
+  auto text = [](std::string_view value) {
+    sirius_expression* out = nullptr;
+    REQUIRE(sirius_expression_literal_string(value.data(), value.size(), &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return expression_handle(out, sirius_expression_release);
+  };
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_literal_float64(0.07, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle discount(raw, sirius_expression_release);
+  REQUIRE(sirius_expression_literal_int32(1, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle one(raw, sirius_expression_release);
+  REQUIRE(sirius_expression_literal_null(SIRIUS_TYPE_INT64, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle none(raw, sirius_expression_release);
+  auto message = [](sirius_error* error) {
+    REQUIRE(error != nullptr);
+    std::string result(sirius_error_message(error), sirius_error_message_size(error));
+    sirius_error_destroy(error);
+    return result;
+  };
+  auto with_predicate = [](const sirius_plan_node* node, const sirius_expression* predicate) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_scan_predicate(node, predicate, &out, nullptr);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  auto refusal = [&](const sirius_plan_node* node, const sirius_expression* predicate) {
+    auto* out           = reinterpret_cast<sirius_plan_node*>(uintptr_t{1});
+    sirius_error* error = nullptr;
+    CHECK(sirius_plan_scan_predicate(node, predicate, &out, &error) == SIRIUS_INVALID_ARGUMENT);
+    CHECK(out == nullptr);
+    return message(error);
+  };
+
+  auto lines    = split_scan();
+  auto shipdate = column(lines.get(), 0);
+  auto shipmode = column(lines.get(), 2);
+  auto orderkey = column(lines.get(), 3);
+  // A literal on the left, and an IN list as equalities of one column joined by OR.
+  auto modes = joined(joined(compared(shipmode, SIRIUS_COMPARISON_EQUAL, text("MAIL")),
+                             SIRIUS_LOGICAL_OR,
+                             compared(text("SHIP"), SIRIUS_COMPARISON_EQUAL, shipmode)),
+                      SIRIUS_LOGICAL_OR,
+                      compared(shipmode, SIRIUS_COMPARISON_EQUAL, text("AIR")));
+  auto terms =
+    joined(joined(joined(joined(compared(shipdate, SIRIUS_COMPARISON_GREATER_EQUAL, date(8766)),
+                                SIRIUS_LOGICAL_AND,
+                                compared(date(9131), SIRIUS_COMPARISON_GREATER, shipdate)),
+                         SIRIUS_LOGICAL_AND,
+                         compared(column(lines.get(), 1), SIRIUS_COMPARISON_LESS_EQUAL, discount)),
+                  SIRIUS_LOGICAL_AND,
+                  modes),
+           SIRIUS_LOGICAL_AND,
+           joined(compared(orderkey, SIRIUS_COMPARISON_NOT_EQUAL, literal(7)),
+                  SIRIUS_LOGICAL_AND,
+                  compared(column(lines.get(), 4), SIRIUS_COMPARISON_EQUAL, one)));
+  auto [status, pruned] = with_predicate(lines.get(), terms.get());
+  REQUIRE(status == SIRIUS_SUCCESS);
+  CHECK(sirius_plan_node_get_kind(pruned.get()) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  CHECK(sirius_plan_node_input(pruned.get()) == nullptr);
+  CHECK(sirius_plan_node_schema(pruned.get()) == columns.get());
+  CHECK(std::string(sirius_plan_describe(plan(pruned.get()).get())) ==
+        "Scan lineitem [l_shipdate, l_discount, l_shipmode, l_orderkey, l_linenumber, l_late]  "
+        "shards=explicit_splits where=[l_shipdate >= date '1994-01-01' AND "
+        "l_shipdate < date '1995-01-01' AND l_discount <= 0.07 AND "
+        "l_shipmode IN (\"MAIL\", \"SHIP\", \"AIR\") AND l_orderkey != 7 AND l_linenumber = 1] "
+        "filters=[rf2:l_orderkey]\n");
+
+  // What is above the scan reads the columns of the scan with the predicate.
+  auto above = compare(column(pruned.get(), 3).get(), literal(1).get());
+  CHECK(sirius_plan_node_input(filter(pruned.get(), above.get()).get()) == pruned.get());
+  sirius_plan_node* out = nullptr;
+  CHECK(sirius_plan_filter(
+          pruned.get(), compare(orderkey.get(), literal(1).get()).get(), &out, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+
+  constexpr std::string_view not_a_term =
+    "A scan predicate term is not a comparison of a column with a literal or an IN list";
+  constexpr std::string_view not_a_list =
+    "A scan predicate OR is not an IN list: equalities of one column with literals";
+  auto is_one = compared(orderkey, SIRIUS_COMPARISON_EQUAL, literal(1));
+  CHECK(refusal(lines.get(),
+                joined(is_one,
+                       SIRIUS_LOGICAL_OR,
+                       compared(column(lines.get(), 4), SIRIUS_COMPARISON_EQUAL, one))
+                  .get()) == not_a_list);
+  CHECK(refusal(
+          lines.get(),
+          joined(is_one, SIRIUS_LOGICAL_OR, compared(orderkey, SIRIUS_COMPARISON_LESS, literal(0)))
+            .get()) == not_a_list);
+  CHECK(refusal(lines.get(), compared(orderkey, SIRIUS_COMPARISON_EQUAL, orderkey).get()) ==
+        not_a_term);
+  CHECK(refusal(lines.get(), compared(literal(1), SIRIUS_COMPARISON_EQUAL, literal(1)).get()) ==
+        not_a_term);
+  CHECK(refusal(lines.get(), compared(orderkey, SIRIUS_COMPARISON_EQUAL, none).get()) ==
+        "A scan predicate literal is NULL");
+  raw = nullptr;
+  REQUIRE(sirius_expression_like(shipmode.get(), "M%", 2, &raw, nullptr) == SIRIUS_SUCCESS);
+  CHECK(refusal(lines.get(), expression_handle(raw, sirius_expression_release).get()) ==
+        not_a_term);
+  CHECK(refusal(lines.get(), column(lines.get(), 5).get()) == not_a_term);
+  CHECK(refusal(lines.get(), compare(column(lines.get(), 5).get(), truth().get()).get()) ==
+        "A scan predicate column is not Int64, Int32, Float64, Date or String");
+  CHECK(refusal(lines.get(), orderkey.get()) == "Scan predicate is not Boolean");
+  // The literal has the column's type, as every comparison's operands.
+  raw = nullptr;
+  CHECK(
+    sirius_expression_compare(orderkey.get(), SIRIUS_COMPARISON_EQUAL, one.get(), &raw, nullptr) ==
+    SIRIUS_INVALID_ARGUMENT);
+
+  auto other = split_scan();
+  CHECK(refusal(other.get(), is_one.get()) == "Scan predicate belongs to another input scope");
+  CHECK(refusal(pruned.get(), above.get()) == "The scan already has a predicate");
+  auto file = scan(columns.get());
+  CHECK(refusal(file.get(), compare(column(file.get(), 3).get(), literal(1).get()).get()) ==
+        "A scan predicate is stated on a split scan");
+  CHECK(refusal(nullptr, is_one.get()) == "Scan or predicate is NULL");
+  CHECK(refusal(lines.get(), nullptr) == "Scan or predicate is NULL");
+  CHECK(sirius_plan_scan_predicate(lines.get(), is_one.get(), nullptr, nullptr) ==
+        SIRIUS_INVALID_ARGUMENT);
+}
+
 TEST_CASE("C aggregates print their phase, keys and measures", "[public_plan][plan]")
 {
   const sirius_field fields[] = {{"RainToday", 9, SIRIUS_TYPE_STRING, 1},

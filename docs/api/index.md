@@ -97,6 +97,13 @@ greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts 
 such a column that are not NULL: over a `choose()` whose other choice is
 `Expression::literal_null()`, the rows that meet a condition.
 
+`PlanNode::scan_predicate()` gives a split scan a predicate that the scan applies itself: it
+reads no row group that the file's statistics rule out and returns only the rows for which the
+predicate is true, so no filter node is over it. The predicate is terms joined by `and_()`. A
+term compares one column with a literal of its type, or is an IN list: equalities of one column
+with literals, joined by `or_()`. The columns are Int64, Int32, Float64, Date or String. Any
+other condition is refused there and stays a `filter()` above the scan.
+
 `PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
 table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that
 has a match, one time, with the probe's columns only. With `JoinType::left_outer` it is a left

@@ -112,10 +112,16 @@ struct runtime_filter {
   size_t column;  // of a scan's schema, or a position in a join's key lists
   uint32_t flags;
 };
+struct scan_term {
+  size_t column;  // of the scan's schema
+  sirius_comparison operation;
+  std::vector<owner<sirius_expression>> literals;  // more than one: an IN list, with `equal`
+};
 struct parquet_split_scan {
   std::string table;
   std::vector<split> splits;
   std::vector<runtime_filter> filters;
+  std::vector<scan_term> predicate;  // joined by AND
 };
 struct filter {
   owner<sirius_plan_node> input;

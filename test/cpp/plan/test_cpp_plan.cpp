@@ -134,6 +134,33 @@ TEST_CASE("A C++ split scan reads named string columns from byte ranges", "[cpp_
   CHECK_FALSE(PlanNode::scan_parquet_splits("FILES", {}, schema).has_value());
 }
 
+TEST_CASE("A C++ split scan takes a predicate of comparisons with literals", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"l_shipdate", DataType::date, true}, {"l_comment", DataType::string, true}};
+  auto schema    = Schema::create(fields).value();
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}};
+  auto scan          = PlanNode::scan_parquet_splits("lineitem", splits, schema).value();
+  auto shipdate      = scan.column(0).value();
+  auto in_1994 =
+    shipdate.compare(Comparison::greater_equal, Expression::literal_date(8766).value())
+      .value()
+      .and_(shipdate.compare(Comparison::less, Expression::literal_date(9131).value()).value())
+      .value();
+  auto pruned = scan.scan_predicate(in_1994).value();
+  CHECK(pruned.kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(pruned.schema().size() == 2);
+  CHECK(Plan::from_root(pruned).value().describe().value() ==
+        "Scan lineitem [l_shipdate, l_comment]  shards=explicit_splits "
+        "where=[l_shipdate >= date '1994-01-01' AND l_shipdate < date '1995-01-01']\n");
+
+  // A LIKE stays a filter above the scan.
+  auto refused = scan.scan_predicate(scan.column(1).value().like("%special%").value());
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK(pruned.filter(pruned.column(1).value().like("%special%").value()).has_value());
+}
+
 TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][plan]")
 {
   using namespace sirius;

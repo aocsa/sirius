@@ -764,6 +764,30 @@ class PlanNode {
     }
   }
 
+  /// This split scan with a predicate it applies itself: it reads no row group that the file's
+  /// statistics rule out and returns only the rows for which the predicate is true. The result
+  /// is a scan of the same splits, schema and runtime filters; expressions above it reference
+  /// the result. The predicate references this node and is one term or terms joined by AND. A
+  /// term compares one column with one non-NULL literal of its type, on either side, or is
+  /// equalities of one column with literals joined by OR (an IN list). Column types: Int64,
+  /// Int32, Float64, Date, String. Any other predicate, a node that is not a split scan, or a
+  /// scan that has a predicate returns ErrorCode::invalid_argument: state it as a filter().
+  /// @code{.cpp}
+  /// auto recent = scan->column(0).value().compare(sirius::Comparison::greater, *ten);
+  /// auto pruned = scan->scan_predicate(*recent);
+  /// if (!pruned) return std::unexpected(pruned.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> scan_predicate(
+    const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_scan_predicate(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Reference the column at a zero-based position in this node's output. The
   /// expression retains this node and inherits the field's type and nullability.
   /// An index at or beyond schema().size() returns ErrorCode::invalid_argument.
