@@ -50,12 +50,20 @@ fail it; the fragment that merges the states still filters them. One of its keys
 "disjoint_files_on" column of the scan it reads, through filters and columns that a project
 passes on: no group is in two files.
 
+More than one exchange source may read one exchange, in one fragment or in several: each
+states `"shared": true` and reads every row the exchange brings its worker, and the rows are
+sent one time. The sink's "target_set" names one of the reading fragments.
+
 The script stops with a message on a field, node or expression it does not know, and on:
 
 - a fragment without workers or with one process twice, or two fragments of one name;
-- an exchange that two fragments send on, that its target fragment does not read exactly once,
-  that another fragment reads, or that is read and never sent on; a gather to a fragment of
-  more than one worker; a receiver listed before its sender;
+- an exchange that two fragments send on, that its target fragment does not read, or that is
+  read and never sent on; a gather to a fragment of more than one worker; a reader listed
+  before its sender;
+- an exchange that more than one exchange source reads where not every one states "shared", a
+  source that states it and is the only one, a reader of it whose workers are not the target
+  fragment's (a hash sends a row to one of those), and a runtime filter of the query that
+  crosses it: the scan would drop the rows for every reader;
 - no output or more than one, or an output on more than one worker;
 - a column position outside its input: of an expression, a join, aggregate, sort or hash key, a
   measure or a runtime filter, and an exchange source whose columns are not as many as its
@@ -92,7 +100,7 @@ NODES = {
         {"table", "columns"},
         {"runtime_filters", "splits", "disjoint_files_on", "predicate"},
     ),
-    "exchange_source": ({"exchange", "columns"}, set()),
+    "exchange_source": ({"exchange", "columns"}, {"shared"}),
     "join": (
         {"type", "probe", "build", "probe_keys", "build_keys"},
         {"runtime_filters", "filter_merge", "count"},
@@ -213,7 +221,8 @@ class Fragment:
             die(
                 f"fragment {self.name}: 'workers' is not a list of processes, each once"
             )
-        # The exchanges the tree reads, with the number of columns of each source.
+        # The exchange of each source of the tree, its number of columns, and whether it
+        # states the exchange shared.
         self.sources = []
         # The splits of each scan of the tree, one list per worker.
         self.splits = {}
@@ -278,10 +287,18 @@ class Fragment:
             self.splits[id(n)] = self.scan_splits(n, where)
             return width, filters
         if op == "exchange_source":
-            self.sources.append((n["exchange"], len(n["columns"])))
+            shared = n.get("shared", False)
+            if not isinstance(shared, bool):
+                die(f"{where} {n['exchange']}: 'shared' is not true or false")
+            self.sources.append((n["exchange"], len(n["columns"]), shared))
             sender = self.sent.get(n["exchange"])
             if sender is None or not sender.open_filters:
                 return len(n["columns"]), set()
+            if shared:
+                die(
+                    f"{where} {n['exchange']}: runtime filter {min(sender.open_filters)} "
+                    f"crosses it from fragment {sender.name}, and the exchange is shared"
+                )
             if sender.workers != self.workers:
                 die(
                     f"{where} {n['exchange']}: runtime filter {min(sender.open_filters)} "
@@ -522,6 +539,11 @@ def main(argv):
     outputs = [f for f in fragments if f.terminal["kind"] == "output"]
     if len(outputs) != 1 or len(outputs[0].workers) != 1:
         die(f"not one output on one worker: {[f.name for f in outputs]}")
+    # The sources of each exchange: the fragment, its number of columns, whether it is shared.
+    readers = {}
+    for fragment in fragments:
+        for exchange, width, shared in fragment.sources:
+            readers.setdefault(exchange, []).append((fragment, width, shared))
     # The fragment that sends on each exchange.
     senders = {}
     for at, fragment in enumerate(fragments):
@@ -537,29 +559,40 @@ def main(argv):
         senders[exchange] = fragment.name
         if target not in order:
             die(f"{where}: no fragment is named {target}")
-        if order[target] <= at:
-            die(f"{where}: its receiver {target} is not listed after it")
         receiver = fragments[order[target]]
         if fragment.terminal["mode"] == "gather" and len(receiver.workers) != 1:
             die(f"{where}: a gather to the {len(receiver.workers)} workers of {target}")
-        widths = [width for source, width in receiver.sources if source == exchange]
-        if len(widths) != 1:
-            die(f"{where}: {target} reads it {len(widths)} times")
-        if widths[0] != fragment.width:
+        reads = readers.get(exchange, [])
+        if all(reader is not receiver for reader, _, _ in reads):
+            die(f"{where}: {target} does not read it")
+        marked = sum(shared for _, _, shared in reads)
+        if len(reads) > 1 and marked != len(reads):
             die(
-                f"{where}: {target} reads {widths[0]} column(s) of the {fragment.width} sent"
+                f"{where}: {len(reads)} exchange sources read it, and not every one "
+                "states 'shared'"
             )
+        if len(reads) == 1 and marked:
+            die(f"{where}: its one exchange source states 'shared'")
+        for reader, width, _ in reads:
+            if order[reader.name] <= at:
+                die(f"{where}: its reader {reader.name} is not listed after it")
+            # A hash sends each row to one worker of the target, and a reader that does not
+            # run there never sees it.
+            if reader.workers != receiver.workers:
+                die(
+                    f"{where}: its reader {reader.name} has not the workers of {target}, "
+                    "which it is sent to"
+                )
+            if width != fragment.width:
+                die(
+                    f"{where}: {reader.name} reads {width} column(s) of the "
+                    f"{fragment.width} sent"
+                )
     for fragment in fragments:
-        for exchange, _ in fragment.sources:
+        for exchange, _, _ in fragment.sources:
             if exchange not in senders:
                 die(
                     f"fragment {fragment.name}: no fragment sends on exchange {exchange}"
-                )
-            target = fragments[order[senders[exchange]]].terminal["target_set"]
-            if target != fragment.name:
-                die(
-                    f"fragment {fragment.name}: reads exchange {exchange}, which "
-                    f"{senders[exchange]} sends to {target}"
                 )
 
     # The numbers a filter merge takes are no exchange's and no other merge's.

@@ -247,10 +247,12 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     return predicate ? ok(scan.scan_predicate(expression(predicate, scan))) : scan;
   }
   if (op == "exchange_source") {
+    auto* shared = yyjson_obj_get(n, "shared");
     return ok(PlanNode::exchange_source(static_cast<std::uint32_t>(number(n, "exchange")),
                                         schema_of(n),
                                         sets.at(text(n, "sender_set")),
-                                        text(n, "sender_stage")));
+                                        text(n, "sender_stage"),
+                                        shared != nullptr && yyjson_get_bool(shared)));
   }
   if (op == "join") {
     auto const probe      = node(member(n, "probe"), sets);
