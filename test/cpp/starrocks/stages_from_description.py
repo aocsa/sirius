@@ -52,6 +52,7 @@ The script stops with a message on a field, node or expression it does not know,
   inputs, builds, or the reverse. The two are in one fragment, unless both state
   `"scope": "query"`: the scan's fragment may then send, through one or more exchanges, into
   the probe input of the join's fragment, and every fragment on that way has the join's workers;
+- a join of type "count" without a "count", the name of its count, or a "count" on any other;
 - a join's "filter_merge" without a runtime filter, or one whose numbers, "exchange" and one
   more for each further key position its filters name, are an exchange of the description,
   another merge's or the runner's 1000;
@@ -80,7 +81,7 @@ NODES = {
     "exchange_source": ({"exchange", "columns"}, set()),
     "join": (
         {"type", "probe", "build", "probe_keys", "build_keys"},
-        {"runtime_filters", "filter_merge"},
+        {"runtime_filters", "filter_merge", "count"},
     ),
     "nested_loop_join": ({"probe", "build"}, set()),
     "filter": ({"input", "predicate"}, set()),
@@ -107,7 +108,8 @@ EXPRESSIONS = {
     "cmp": (("l", "r"), {"op"}),
     "arith": (("l", "r"), {"op"}),
 }
-# Whether a join's output has its probe's columns, and its build's.
+# Whether a join's output has its probe's columns, and its build's. A "count" join's is its
+# build keys and then the count, which its "count" names.
 JOINS = {
     "inner": (True, True),
     "left_outer": (True, True),
@@ -116,6 +118,7 @@ JOINS = {
     "right_semi": (False, True),
     "right_anti": (False, True),
     "right_outer": (True, True),
+    "count": (False, False),
 }
 INPUTS = ("input", "probe", "build")
 RUNNER_EXCHANGE = 1000  # the runner's own stream of each query
@@ -296,6 +299,12 @@ class Fragment:
                         f"{where}: builds a runtime filter of the query from hash exchange "
                         f"{source['exchange']} without a 'filter_merge'"
                     )
+            if (n["type"] == "count") != ("count" in n):
+                die(
+                    f"{where}: 'count' names the count of a count join, and of no other"
+                )
+            if n["type"] == "count":
+                return len(n["build_keys"]) + 1, probe_filters | build_filters
             keeps_probe, keeps_build = JOINS[n["type"]]
             return (
                 probe * keeps_probe + build * keeps_build,

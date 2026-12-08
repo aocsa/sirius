@@ -255,6 +255,9 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     auto const build      = node(member(n, "build"), sets);
     auto const probe_keys = positions(n, "probe_keys");
     auto const build_keys = positions(n, "build_keys");
+    if (text(n, "type") == "count") {
+      return ok(probe.hash_join_count(build, probe_keys, build_keys, text(n, "count")));
+    }
     static const std::map<std::string, JoinType> types{
       {"inner", JoinType::inner},
       {"left_semi", JoinType::left_semi},
