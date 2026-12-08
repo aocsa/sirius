@@ -1,17 +1,17 @@
-use std::{num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::ToSocketAddrs, num::NonZeroU32, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
 use backon::{ExponentialBuilder, Retryable};
 use clap::Parser;
-#[cfg(feature = "sirius-engine")]
-use sirius_starrocks_cn::SiriusEngine;
 #[cfg(not(feature = "sirius-engine"))]
 use sirius_starrocks_cn::StubExecutor;
 use sirius_starrocks_cn::{
-    BackendServer, BrpcServer, ComputeNodeConfig, FeConfig, FragmentExecutor, HeartbeatServer,
-    SharedHeartbeatState, register_node, report_to_frontend_once, start_backend_server,
-    start_heartbeat_server,
+    BackendServer, BrpcServer, ComputeNodeConfig, ExchangeWorld, FeConfig, FragmentExecutor,
+    HeartbeatServer, SharedHeartbeatState, register_node, report_to_frontend_once,
+    start_backend_server, start_heartbeat_server,
 };
+#[cfg(feature = "sirius-engine")]
+use sirius_starrocks_cn::{EngineTransport, SiriusEngine};
 use tokio::task::{JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, instrument, warn};
@@ -58,6 +58,17 @@ struct EngineConfig {
     /// Path to a Sirius YAML config file. When unset, built-in engine defaults are used.
     #[arg(long)]
     sirius_config: Option<PathBuf>,
+
+    /// Every CN's engine exchange listener as host:port, in worker order, the same list on every
+    /// CN. With --brpc-peers this starts the CN in exchange mode: fragments exchange through the
+    /// engine's exchange, and the CN waits at start-up until every CN's engine is connected.
+    #[arg(long, value_delimiter = ',')]
+    exchange_peers: Vec<String>,
+
+    /// Every CN's brpc address as host:port, in the order of --exchange-peers. This CN's worker is
+    /// where its own address (--advertise-host and --brpc-port) is in the list.
+    #[arg(long, value_delimiter = ',')]
+    brpc_peers: Vec<String>,
 }
 
 impl Args {
@@ -68,9 +79,24 @@ impl Args {
         // up the GPU engine on its dedicated thread (fail-fast: a bad config or GPU failure exits
         // before FE can route work here); otherwise it is a stub. The handle is held for the
         // process lifetime and torn down after the servers stop, below.
+        let exchange = ExchangeWorld::from_flags(
+            &self.engine.exchange_peers,
+            &self.engine.brpc_peers,
+            &self.compute_node,
+        )
+        .map_err(|err| anyhow!(err))?;
+        #[cfg(feature = "sirius-engine")]
+        let transport = match &exchange {
+            Some(world) => EngineTransport::Exchange {
+                peers: world.peers().to_vec(),
+                worker: world.worker(),
+            },
+            None => EngineTransport::None,
+        };
         #[cfg(feature = "sirius-engine")]
         let executor: Arc<dyn FragmentExecutor> = Arc::new(
-            SiriusEngine::start(self.engine.sirius_config.clone()).map_err(|err| anyhow!(err))?,
+            SiriusEngine::start(self.engine.sirius_config.clone(), transport)
+                .map_err(|err| anyhow!(err))?,
         );
         #[cfg(not(feature = "sirius-engine"))]
         let executor: Arc<dyn FragmentExecutor> = {
@@ -90,7 +116,7 @@ impl Args {
         // BackendService exposes the shallow CN RPC skeleton on the normal thrift port.
         let backend_server = start_backend_server(&self.compute_node)?;
         // BRPC PInternalService dispatches plan fragments on the brpc port.
-        let brpc_runtime = BrpcRuntime::start(&self.compute_node, executor.clone())?;
+        let brpc_runtime = BrpcRuntime::start(&self.compute_node, executor.clone(), exchange)?;
         self.registration
             .register_node_with_retries(&self.fe, &self.compute_node)
             .await?;
@@ -114,9 +140,10 @@ impl Args {
         .wait_until_shutdown()
         .await;
 
-        // The servers have stopped by the time `wait_until_shutdown` returns, so no in-flight RPC
-        // can touch the engine. Drop the executor last for an ordered teardown — the engine closes
-        // its thread and tears down the context (joined) here.
+        // The servers have stopped. Drop the executor last for an ordered teardown: unless a
+        // fragment still running on its own thread, or a blocking task the BRPC runtime abandoned
+        // at its shutdown timeout, holds a clone, the engine closes its thread and tears down the
+        // context (joined) here.
         #[cfg(feature = "sirius-engine")]
         info!("tearing down Sirius engine");
         drop(executor);
@@ -130,6 +157,12 @@ impl Args {
 fn warn_engine_disabled(engine: &EngineConfig) {
     if engine.sirius_config.is_some() {
         warn!("--sirius-config ignored: built without the `sirius-engine` feature");
+    }
+    if !engine.exchange_peers.is_empty() {
+        warn!(
+            "--exchange-peers without the `sirius-engine` feature: fragments are dispatched as \
+             in exchange mode, and the stub executor exchanges nothing"
+        );
     }
 }
 
@@ -258,6 +291,9 @@ struct BrpcRuntime {
     shutdown: CancellationToken,
     /// Blocking task that owns the current-thread runtime and BRPC listener.
     join: tokio::task::JoinHandle<Result<()>>,
+    /// The Arrow Flight server's task, when the CN has an `arrow_flight_port`. It stops on the
+    /// same token.
+    flight: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
 impl BrpcRuntime {
@@ -266,22 +302,44 @@ impl BrpcRuntime {
     fn start(
         compute_node: &ComputeNodeConfig,
         executor: Arc<dyn FragmentExecutor>,
+        exchange: Option<ExchangeWorld>,
     ) -> Result<Self> {
         let listener = BrpcServer::bind(compute_node.bind_host.as_str(), compute_node.brpc_port)?;
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
+        let server = BrpcServer::with_executor(executor, exchange);
+        let flight = match compute_node.arrow_flight_port {
+            Some(port) => {
+                let host = compute_node.bind_host.as_str();
+                let listen = (host, port)
+                    .to_socket_addrs()
+                    .ok()
+                    .and_then(|mut addrs| addrs.next())
+                    .ok_or_else(|| anyhow!("no address for the Arrow Flight server at {host}"))?;
+                let stopped = shutdown.clone().cancelled_owned();
+                Some(tokio::spawn(server.serve_arrow_flight(listen, stopped)))
+            }
+            None => None,
+        };
         let join = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .build()
                 .map_err(|err| anyhow!("failed to create BRPC service runtime: {err}"))?;
-            runtime.block_on(
-                BrpcServer::with_executor(executor)
-                    .serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
-            )
+            let served = runtime.block_on(
+                server.serve_with_listener_shutdown(listener, server_shutdown.cancelled_owned()),
+            );
+            // Dropping the runtime would join every spawn_blocking task, and a fetch_data poll
+            // waits up to RESULT_WAIT (600 s) on a result that may never come.
+            runtime.shutdown_timeout(Duration::from_secs(5));
+            served
         });
 
-        Ok(Self { shutdown, join })
+        Ok(Self {
+            shutdown,
+            join,
+            flight,
+        })
     }
 }
 
@@ -321,6 +379,14 @@ impl RunningComputeNode {
                 .unwrap_or_else(|err| Err(anyhow!("BRPC service task failed: {err}")));
             ("BRPC", result)
         });
+        if let Some(flight) = self.brpc_runtime.flight {
+            servers.spawn(async move {
+                let result = flight
+                    .await
+                    .unwrap_or_else(|err| Err(anyhow!("Arrow Flight server task failed: {err}")));
+                ("Arrow Flight", result)
+            });
+        }
 
         let mut registration_task = self.registration_task;
         let mut report_task = self.report_task;

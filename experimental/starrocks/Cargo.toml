@@ -15,9 +15,11 @@ anyhow = "1"
 # Pinned to the arrow version `parquet` already pulls in, so the engine→CN result interchange
 # (Arrow C Data Interface) and the parquet schema reader share one arrow build.
 arrow-array = "60"
+arrow-flight = { version = "60", features = ["flight-sql"] }
 arrow-schema = "60"
 backon = { version = "1", default-features = false, features = ["tokio-sleep"] }
 clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 # Keep the generated protobuf stack on ProtoX and Prost 0.14.
 prost = "0.14"
@@ -34,6 +36,8 @@ thiserror = "2"
 thrift = "0.25"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+# The version arrow-flight serves on.
+tonic = "0.14"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -50,9 +54,11 @@ sirius-engine = ["dep:sirius-ffi"]
 [dependencies]
 anyhow.workspace = true
 arrow-array.workspace = true
+arrow-flight.workspace = true
 arrow-schema.workspace = true
 backon.workspace = true
 clap.workspace = true
+futures.workspace = true
 mysql_async.workspace = true
 parquet.workspace = true
 prost.workspace = true
@@ -65,6 +71,7 @@ thiserror.workspace = true
 thrift.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -80,6 +87,8 @@ quote.workspace = true
 syn.workspace = true
 
 [dev-dependencies]
+# The Arrow Flight SQL client example writes its rows as tab-separated text.
+arrow-csv = "60"
 # The engine integration test builds a local_files Substrait plan + a parquet fixture.
 substrait.workspace = true
 tempfile = "3"
