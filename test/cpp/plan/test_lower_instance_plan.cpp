@@ -4,6 +4,8 @@
 // the ranks of one process over the loopback fabric.
 
 #include "exchange/loopback_workers.hpp"
+#include "exchange/transport.hpp"
+#include "exec/query_group.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
@@ -26,8 +28,10 @@
 #include <utils/sirius_test_env.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -35,14 +39,19 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
 
 using Catch::Matchers::ContainsSubstring;
+using sirius::exec::fragment_outcome;
+using sirius::exec::group_membership;
 using sirius::plan::instance_bindings;
 using sirius::plan::lower_instance_plan;
 using sirius::test::exchange_utils::loopback_workers;
+using sirius::test::exchange_utils::next_group_id;
+using namespace std::chrono_literals;
 
 namespace {
 
@@ -86,14 +95,15 @@ sirius::Plan leaf_stage(std::vector<sirius::ScanSplit> splits)
 }
 
 /// Builds @p stages, in dependency order, as one fragment of the rank of @p bindings under a
-/// query number of its own, and gives @p check the operators as the lowering made them. An
-/// exchange source is built by its fragment, which declares it.
+/// query number and a group of its own, and gives @p check the operators as the lowering made them.
+/// An exchange source is built by its fragment, which declares it.
 void build_stages(duckdb::Connection& con,
                   instance_bindings& bindings,
                   std::span<const sirius_plan* const> stages,
                   const std::function<void(sirius::op::sirius_physical_operator&)>& check = {})
 {
   ++bindings.query;
+  bindings.group = sirius::exec::group_membership{next_group_id(), {}};
   auto spec      = sirius::plan::lower_worker_plans(stages, bindings).spec;
   spec.operators = [operators = std::move(spec.operators), &check](duckdb::ClientContext& context) {
     auto body = operators(context);
@@ -108,6 +118,146 @@ void build_stages(duckdb::Connection& con,
   } const at_end{con};
   fragment.build();
 }
+
+duckdb::Connection engine_connection()
+{
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  return sirius::test::g_integration_env->make_connection();
+}
+
+/// The repository's lineitem, in 5 row groups.
+const std::string& lineitem()
+{
+  static const std::string path = (std::filesystem::path(SIRIUS_PROJECT_ROOT) /
+                                   "test/cpp/integration/data/parquet/lineitem.parquet")
+                                    .string();
+  return path;
+}
+
+/// S2 of the count that leaf_stage() starts: the one worker of `merges` merges the states that
+/// the worker of `leaves` sends through exchange @p exchange, and has the query's output.
+sirius::Plan merge_stage(std::uint32_t exchange = 3)
+{
+  using namespace sirius;
+  Field state[]      = {{"l_returnflag", DataType::string, true}, {"cnt", DataType::int64, false}};
+  std::size_t keys[] = {0};
+  Measure merged[]   = {{AggregateFunction::count_star, 1, "cnt"}};
+  auto merges        = WorkerSet::create("merges", 1).value();
+  auto output        = PlanNode::exchange_source(exchange,
+                                          Schema::create(state).value(),
+                                          Exchange::hash({0}, merges),
+                                          WorkerSet::create("leaves", 1).value())
+                  .value()
+                  .aggregate(AggregatePhase::final, keys, merged)
+                  .value()
+                  .output("result")
+                  .value();
+  return Plan::create_instance(merges.at(0), output).value();
+}
+
+template <class Predicate>
+bool await(Predicate done)
+{
+  auto const end = std::chrono::steady_clock::now() + 10s;
+  while (!done() && std::chrono::steady_clock::now() < end) {
+    std::this_thread::sleep_for(1ms);
+  }
+  return done();
+}
+
+/// A fragment on a connection of its own, built. Its transaction lasts until the member goes.
+struct member {
+  explicit member(sirius::exec::fragment_spec spec) : con(engine_connection())
+  {
+    con.BeginTransaction();
+    fragment = std::make_unique<sirius::exec::streaming_fragment>(*con.context, std::move(spec));
+    fragment->build();
+  }
+  ~member()
+  {
+    fragment.reset();
+    try {
+      con.Rollback();
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    }
+  }
+
+  duckdb::Connection con;
+  std::unique_ptr<sirius::exec::streaming_fragment> fragment;
+};
+
+/// Hears whether a query failed on a rank: the receiver of a stream of it that no fragment uses.
+struct failure_listener final : sirius::exchange::inbound {
+  std::atomic<bool> heard{false};
+
+  void on_batch(sirius::exchange::worker_t,
+                std::uint64_t,
+                std::shared_ptr<cucascade::data_batch>) override
+  {
+  }
+  void on_end(sirius::exchange::worker_t) override {}
+  void on_error(std::exception_ptr) override { heard = true; }
+  [[nodiscard]] bool failed() const { return heard; }
+};
+
+/// The ranks of one world in the test engine, for the two stages of the count by l_returnflag,
+/// and DuckDB's own answer on the CPU. Declared before the members that use its services.
+struct group_world {
+  explicit group_world(sirius::exchange::worker_t world)
+    : runtime(
+        engine_connection().context->registered_state->Get<duckdb::SiriusContext>("sirius_state")),
+      ranks(world, *runtime->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0))
+  {
+    auto reference = engine_connection();
+    REQUIRE_FALSE(reference.Query("SET gpu_execution = false")->HasError());
+    auto rows = reference.Query("SELECT l_returnflag, count(*) FROM read_parquet('" + lineitem() +
+                                "') GROUP BY l_returnflag");
+    REQUIRE_FALSE(rows->HasError());
+    expected = counts(*rows);
+    REQUIRE(expected.size() > 1);
+  }
+
+  /// For a fragment of @p query on @p rank, which has the one worker of both stages.
+  [[nodiscard]] instance_bindings bindings(sirius::exchange::worker_t rank,
+                                           std::uint64_t query) const
+  {
+    instance_bindings bindings;
+    bindings.worker_ranks = {{"leaves", {rank}}, {"merges", {rank}}};
+    bindings.service      = ranks.all[rank].service;
+    bindings.query        = query;
+    return bindings;
+  }
+
+  [[nodiscard]] sirius::exchange::exchange_service& service(sirius::exchange::worker_t rank)
+  {
+    return *ranks.all[rank].service;
+  }
+
+  /// How the run of @p of ended. One that is not over in a minute fails @p query on @p rank.
+  sirius::exec::fragment_outcome outcome(member& of,
+                                         sirius::exchange::worker_t rank,
+                                         std::uint64_t query)
+  {
+    auto waited = std::async(std::launch::async, [&] { return of.fragment->wait(); });
+    if (waited.wait_for(std::chrono::minutes{1}) != std::future_status::ready) {
+      service(rank).abort(query, "the test's fragment did not end in a minute");
+    }
+    return waited.get();
+  }
+
+  [[nodiscard]] std::shared_ptr<failure_listener> listen(sirius::exchange::worker_t rank,
+                                                         std::uint64_t query)
+  {
+    auto listener = std::make_shared<failure_listener>();
+    service(rank).attach(sirius::exchange::make_stream_id(query, 99), listener);
+    return listener;
+  }
+
+  duckdb::shared_ptr<duckdb::SiriusContext> runtime;
+  loopback_workers ranks;
+  std::map<std::string, std::int64_t> expected;
+};
 
 }  // namespace
 
@@ -1368,4 +1518,192 @@ TEST_CASE("exchange sources that share an exchange lower to one source under a C
                       "that no stage of this worker reads"));
 
   bindings.service.reset();
+}
+
+// One connection per member, as the fragments of one query on a worker have: a connection runs
+// one execution window at a time.
+
+TEST_CASE("a worker's fragment is a query group of one, which ends the query on its exchange",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(1);
+  instance_bindings bindings = world.bindings(0, 31);
+  bindings.group             = group_membership{next_group_id(), {}};
+  auto const s1 = leaf_stage({{lineitem(), 0, std::filesystem::file_size(lineitem())}});
+  auto const s2 = merge_stage();
+  const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
+
+  // Whatever number of members the host states, the worker's one fragment is the group.
+  bindings.group->options.expected_members = 4;
+  auto lowered                             = sirius::plan::lower_worker_plans(stages, bindings);
+  REQUIRE(lowered.spec.group.has_value());
+  CHECK(lowered.spec.group->id == bindings.group->id);
+  CHECK(lowered.spec.group->options.expected_members == 1);
+  auto alone = bindings;
+  alone.group.reset();
+  CHECK_THROWS_WITH(sirius::plan::lower_worker_plans(stages, alone),
+                    ContainsSubstring("need a query group"));
+
+  member one(std::move(lowered.spec));
+  CHECK_FALSE(world.service(0).has_retired(bindings.query));
+  one.fragment->start();
+  REQUIRE(world.outcome(one, 0, bindings.query) == fragment_outcome::completed);
+  // The group ended with its one member, and ended the query on the exchange the fragment used.
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  CHECK(world.service(0).has_retired(bindings.query));
+  auto result = one.fragment->take_result();
+  REQUIRE_FALSE(result->HasError());
+  CHECK(counts(*result) == world.expected);
+
+  // Its id has ended: a second fragment of the worker is refused.
+  bindings.query = 32;
+  member late(sirius::plan::lower_worker_plans(stages, bindings).spec);
+  CHECK_THROWS_WITH(late.fragment->start(), ContainsSubstring("has ended"));
+}
+
+TEST_CASE("two stages of a query group run under one permit, the reader started first",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(1);
+  // One permit: admitted on its own, the reader would keep the sender out for ever.
+  REQUIRE(world.runtime->get_config().max_concurrent_queries() == 1);
+  instance_bindings bindings = world.bindings(0, 33);
+  bindings.group             = group_membership{next_group_id(), {2, 0ms}};
+  auto const s1 = leaf_stage({{lineitem(), 0, std::filesystem::file_size(lineitem())}});
+  auto const s2 = merge_stage();
+  CHECK_THROWS_WITH(lower_instance_plan(*s2.c_plan(), bindings),
+                    ContainsSubstring("expects 2 members and states no timeout"));
+  bindings.group->options.timeout = 60s;
+
+  // The reader is built first, so its source is attached before the first batch arrives.
+  member reader(lower_instance_plan(*s2.c_plan(), bindings).spec);
+  member sender(lower_instance_plan(*s1.c_plan(), bindings).spec);
+  reader.fragment->start();
+  REQUIRE(await([&] { return world.runtime->admission_counts().active_queries == 1; }));
+  sender.fragment->start();
+  CHECK(world.outcome(sender, 0, bindings.query) == fragment_outcome::completed);
+  REQUIRE(world.outcome(reader, 0, bindings.query) == fragment_outcome::completed);
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  // Both members named the query; the group ended it once, after the last of them.
+  CHECK(world.service(0).has_retired(bindings.query));
+  auto result = reader.fragment->take_result();
+  REQUIRE_FALSE(result->HasError());
+  CHECK(counts(*result) == world.expected);
+}
+
+TEST_CASE("a fragment of a logical plan and one of operators run in one query group",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(1);
+  instance_bindings bindings = world.bindings(0, 34);
+  bindings.group             = group_membership{next_group_id(), {2, 60s}};
+
+  sirius::exec::fragment_spec receive;
+  receive.plan_source     = sirius::test::sql_plan_source("SELECT * FROM sirius_stream_source(0)");
+  receive.inputs[0].names = {"l_returnflag", "cnt"};
+  receive.inputs[0].types = sirius::from_duckdb_vec(
+    duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::VARCHAR, duckdb::LogicalType::BIGINT});
+  receive.inputs[0].exchange = sirius::exec::exchange_input{3, 1};
+  receive.edges              = sirius::exec::exchange_edges{bindings.service, bindings.query};
+  receive.group              = bindings.group;
+  auto const s1 = leaf_stage({{lineitem(), 0, std::filesystem::file_size(lineitem())}});
+
+  member reader(std::move(receive));
+  member sender(lower_instance_plan(*s1.c_plan(), bindings).spec);
+  reader.fragment->start();
+  sender.fragment->start();
+  CHECK(world.outcome(sender, 0, bindings.query) == fragment_outcome::completed);
+  REQUIRE(world.outcome(reader, 0, bindings.query) == fragment_outcome::completed);
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.service(0).has_retired(bindings.query));
+  auto result = reader.fragment->take_result();
+  REQUIRE_FALSE(result->HasError());
+  // The sender's states, one row per key: the leaf scanned the file as one split.
+  CHECK(counts(*result) == world.expected);
+}
+
+TEST_CASE("a cancel at a normal end stops the members of a group that wait for their input",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(2);
+  instance_bindings bindings = world.bindings(0, 35);
+  bindings.group             = group_membership{next_group_id(), {2, 60s}};
+  auto const peer            = world.listen(1, bindings.query);
+
+  // Two readers, and no sender: each waits on its exchange.
+  member first(lower_instance_plan(*merge_stage(3).c_plan(), bindings).spec);
+  member second(lower_instance_plan(*merge_stage(4).c_plan(), bindings).spec);
+  first.fragment->start();
+  second.fragment->start();
+  REQUIRE(await([&] { return world.runtime->admission_counts().active_queries == 1; }));
+  std::this_thread::sleep_for(200ms);
+
+  world.runtime->query_groups().cancel(
+    bindings.group->id,
+    std::make_exception_ptr(sirius::invalid_input_exception("QUERY_FINISHED")),
+    true);
+  CHECK(world.outcome(first, 0, bindings.query) == fragment_outcome::cancelled);
+  CHECK(world.outcome(second, 0, bindings.query) == fragment_outcome::cancelled);
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  CHECK(world.service(0).has_retired(bindings.query));
+  // The query had what it needed: the other worker hears no failure.
+  std::this_thread::sleep_for(200ms);
+  CHECK_FALSE(peer->failed());
+}
+
+TEST_CASE("the deadline of a group fails a member that never gets its input",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(2);
+  instance_bindings bindings = world.bindings(0, 36);
+  bindings.group             = group_membership{next_group_id(), {2, 300ms}};
+  auto const peer            = world.listen(1, bindings.query);
+
+  member reader(lower_instance_plan(*merge_stage().c_plan(), bindings).spec);
+  reader.fragment->start();
+  CHECK_THROWS_WITH(world.outcome(reader, 0, bindings.query),
+                    ContainsSubstring("reached its deadline of 300 ms"));
+  // Stopped, so the group does not wait for its second member.
+  CHECK(world.runtime->query_groups().live_groups() == 0);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  CHECK(world.service(0).has_retired(bindings.query));
+  // A failure, which the other worker hears.
+  CHECK(await([&] { return peer->failed(); }));
+}
+
+TEST_CASE("a member that joins after a normal end of its query is cancelled on this worker only",
+          "[plan][lower_plan][query_group]")
+{
+  group_world world(2);
+  instance_bindings bindings = world.bindings(0, 37);
+  bindings.group             = group_membership{next_group_id(), {2, 60s}};
+  auto const peer            = world.listen(1, bindings.query);
+
+  // The host ended the query before this worker's first fragment of it started.
+  world.runtime->query_groups().cancel(
+    bindings.group->id,
+    std::make_exception_ptr(sirius::invalid_input_exception("QUERY_FINISHED")),
+    true);
+  member late(lower_instance_plan(*merge_stage().c_plan(), bindings).spec);
+  CHECK_THROWS_WITH(late.fragment->start(), ContainsSubstring("has ended"));
+  CHECK(late.fragment->wait() == fragment_outcome::cancelled);
+  CHECK(world.runtime->admission_counts().active_queries == 0);
+  std::this_thread::sleep_for(200ms);
+  CHECK_FALSE(peer->failed());
+
+  // After a cancel that was a failure, the refused member fails its query on every worker.
+  bindings.query  = 38;
+  bindings.group  = group_membership{next_group_id(), {2, 60s}};
+  auto const told = world.listen(1, bindings.query);
+  world.runtime->query_groups().cancel(
+    bindings.group->id,
+    std::make_exception_ptr(sirius::invalid_input_exception("the host gave up")),
+    false);
+  member refused(lower_instance_plan(*merge_stage().c_plan(), bindings).spec);
+  CHECK_THROWS_WITH(refused.fragment->start(), ContainsSubstring("has ended"));
+  CHECK_THROWS_WITH(refused.fragment->wait(), ContainsSubstring("has ended"));
+  CHECK(await([&] { return told->failed(); }));
 }

@@ -44,6 +44,7 @@ using sirius::exec::streaming_fragment;
 using sirius::plan::instance_bindings;
 using sirius::plan::lower_instance_plan;
 using sirius::test::exchange_utils::loopback_workers;
+using sirius::test::exchange_utils::next_group_id;
 
 namespace {
 
@@ -8561,6 +8562,7 @@ TEST_CASE("the stages of one worker run as one fragment that ends the query", "[
   bindings.worker_ranks = {{"scan", {0}}, {"final", {0}}, {"root", {0}}};
   bindings.service      = ranks.all[0].service;
   bindings.query        = 13;
+  bindings.group        = sirius::exec::group_membership{next_group_id(), {}};
 
   // In any order: the stage no other reads is the root.
   const sirius_plan* stages[] = {s2.c_plan(), s3.c_plan(), s1.c_plan()};
@@ -8578,7 +8580,8 @@ TEST_CASE("the stages of one worker run as one fragment that ends the query", "[
     fragment.build();
     run_receiver(fragment, *ranks.all[0].service, bindings.query);
     rows = rows_of(*fragment.take_result());
-    sirius::exchange::end_query(*ranks.all[0].service, bindings.query);
+    // The fragment's group ended the query on this rank.
+    CHECK(ranks.all[0].service->has_retired(bindings.query));
   }
   con.Rollback();
   check_rows(rows, q1_expected());
@@ -8653,7 +8656,9 @@ TEST_CASE("a worker's stages that are two chains run as one fragment", "[plan][t
     // Worker 0 runs A and B as one fragment: A's sink goes under B's source, which only worker 1
     // sends to.
     const sirius_plan* both[] = {a.c_plan(), b.c_plan()};
-    auto lowered              = sirius::plan::lower_worker_plans(both, on(0));
+    auto fused                = on(0);
+    fused.group               = sirius::exec::group_membership{next_group_id(), {}};
+    auto lowered              = sirius::plan::lower_worker_plans(both, fused);
     CHECK_FALSE(lowered.spec.exchange_output.has_value());
     streaming_fragment one(*con.context, std::move(lowered.spec));
     sender.build();
@@ -8662,7 +8667,9 @@ TEST_CASE("a worker's stages that are two chains run as one fragment", "[plan][t
     sender.run();
     run_receiver(one, *ranks.all[0].service, 14);
     on_left = rows_of(*one.take_result());
-    sirius::exchange::end_query(*ranks.all[0].service, 14);
+    // The fragment's group ended the query on worker 0. Worker 1's fragments have none.
+    CHECK(ranks.all[0].service->has_retired(14));
+    CHECK_FALSE(ranks.all[1].service->has_retired(14));
     run_receiver(receiver, *ranks.all[1].service, 14);
     on_right = rows_of(*receiver.take_result());
   }
@@ -8896,6 +8903,7 @@ TEST_CASE("two stages of one worker each build a runtime filter of the same id",
   bindings.worker_ranks = {{"lines", {0}}, {"root", {0}}};
   bindings.service      = ranks.all[0].service;
   bindings.query        = 233;
+  bindings.group        = sirius::exec::group_membership{next_group_id(), {}};
 
   const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
   auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
@@ -8907,7 +8915,8 @@ TEST_CASE("two stages of one worker each build a runtime filter of the same id",
     fragment.build();
     run_receiver(fragment, *ranks.all[0].service, bindings.query);
     rows = rows_of(*fragment.take_result());
-    sirius::exchange::end_query(*ranks.all[0].service, bindings.query);
+    // The fragment's group ended the query on this rank.
+    CHECK(ranks.all[0].service->has_retired(bindings.query));
   }
   con.Rollback();
   // Each join published its own filter: the build side of S2's is the exchange source that
@@ -8966,6 +8975,7 @@ TEST_CASE("a scan applies the runtime filter that a join of the stage it sends t
   bindings.worker_ranks = {{"lines", {0}}, {"root", {0}}};
   bindings.service      = ranks.all[0].service;
   bindings.query        = 234;
+  bindings.group        = sirius::exec::group_membership{next_group_id(), {}};
 
   const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan()};
   auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
@@ -8977,7 +8987,8 @@ TEST_CASE("a scan applies the runtime filter that a join of the stage it sends t
     fragment.build();
     run_receiver(fragment, *ranks.all[0].service, bindings.query);
     rows = rows_of(*fragment.take_result());
-    sirius::exchange::end_query(*ranks.all[0].service, bindings.query);
+    // The fragment's group ended the query on this rank.
+    CHECK(ranks.all[0].service->has_retired(bindings.query));
   }
   con.Rollback();
   auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
@@ -9036,6 +9047,7 @@ TEST_CASE("a join merges the runtime filter it builds from a hashed build input"
   bindings.worker_ranks = {{"scans", {0}}, {"joins", {0}}};
   bindings.service      = ranks.all[0].service;
   bindings.query        = 235;
+  bindings.group        = sirius::exec::group_membership{next_group_id(), {}};
 
   const sirius_plan* stages[] = {s1.c_plan(), s2.c_plan(), s3.c_plan()};
   auto const before           = sirius_ctx->get_dynamic_filter_stats_snapshot();
@@ -9047,7 +9059,8 @@ TEST_CASE("a join merges the runtime filter it builds from a hashed build input"
     fragment.build();
     run_receiver(fragment, *ranks.all[0].service, bindings.query);
     rows = rows_of(*fragment.take_result());
-    sirius::exchange::end_query(*ranks.all[0].service, bindings.query);
+    // The fragment's group ended the query on this rank.
+    CHECK(ranks.all[0].service->has_retired(bindings.query));
   }
   con.Rollback();
   auto const after = sirius_ctx->get_dynamic_filter_stats_snapshot();
@@ -9123,6 +9136,7 @@ TEST_CASE("two exchange sources that share an exchange each read its rows", "[pl
   /// lineitem and of part together.
   auto const run = [&](std::vector<const sirius_plan*> stages, std::size_t scans) {
     ++bindings.query;
+    bindings.group = sirius::exec::group_membership{next_group_id(), {}};
     auto spec      = sirius::plan::lower_worker_plans(stages, bindings).spec;
     spec.operators = [operators = std::move(spec.operators),
                       scans](duckdb::ClientContext& context) {
@@ -9147,7 +9161,7 @@ TEST_CASE("two exchange sources that share an exchange each read its rows", "[pl
       fragment.build();
       run_receiver(fragment, *ranks.all[0].service, bindings.query);
       rows = rows_of(*fragment.take_result());
-      sirius::exchange::end_query(*ranks.all[0].service, bindings.query);
+      CHECK(ranks.all[0].service->has_retired(bindings.query));
     }
     con.Rollback();
     return rows;

@@ -1345,15 +1345,31 @@ lowered_instance lower(std::span<const sirius_plan* const> plans, const instance
 
 lowered_instance lower_instance_plan(const sirius_plan& plan, const instance_bindings& bindings)
 {
+  if (bindings.group && bindings.group->options.expected_members > 1 &&
+      bindings.group->options.timeout.count() <= 0) {
+    throw sirius::invalid_input_exception(
+      "lower_instance_plan: query group " + std::to_string(bindings.group->id) + " expects " +
+      std::to_string(bindings.group->options.expected_members) + " members and states no timeout");
+  }
   const sirius_plan* one[] = {&plan};
-  return lower(one, bindings);
+  auto lowered             = lower(one, bindings);
+  lowered.spec.group       = bindings.group;
+  return lowered;
 }
 
 lowered_instance lower_worker_plans(std::span<const sirius_plan* const> plans,
                                     const instance_bindings& bindings)
 {
   if (plans.empty()) { throw sirius::invalid_input_exception("lower_worker_plans: no stage"); }
-  return lower(plans, bindings);
+  auto lowered = lower(plans, bindings);
+  if (lowered.spec.edges && !bindings.group) {
+    throw sirius::invalid_input_exception(
+      "lower_worker_plans: stages that read or send on the exchange need a query group, which "
+      "ends the query on this worker");
+  }
+  lowered.spec.group = bindings.group;
+  if (lowered.spec.group) { lowered.spec.group->options.expected_members = 1; }
+  return lowered;
 }
 
 }  // namespace sirius::plan

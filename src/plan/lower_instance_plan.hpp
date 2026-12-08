@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,6 +38,10 @@ struct instance_bindings {
   std::shared_ptr<exchange::exchange_service> service;
   /// The host's number for the query, the same on every rank (see exec::exchange_edges).
   std::uint64_t query = 0;
+  /// The query group the fragment's run joins on this rank (see exec::fragment_spec::group).
+  /// Its id is the host's, and need not be `query`. Unset: the fragment is admitted alone, and
+  /// the host ends the query on this rank (exchange::end_query()).
+  std::optional<exec::group_membership> group;
 };
 
 struct lowered_instance {
@@ -100,9 +105,15 @@ struct lowered_instance {
 ///   its target set, or a gather to the rank of its one target. An output makes a result
 ///   fragment.
 ///
+/// The fragment joins the group of @p bindings, if they state one: the stages of a query that a
+/// rank runs as a fragment each are the members of one group, which admits them once, stops them
+/// together and ends the query on the rank's exchange after the last of them.
+///
 /// @throws sirius::invalid_input_exception if @p plan is not an instance plan, a target set has
-///         no ranks in @p bindings or a different number of them, or a sender set that has ranks
-///         in @p bindings puts two workers on one rank.
+///         no ranks in @p bindings or a different number of them, a sender set that has ranks
+///         in @p bindings puts two workers on one rank, or the group of @p bindings expects two
+///         or more members and states no timeout: a member that never joins would then hold the
+///         group's admission permit for ever.
 /// @throws sirius::not_implemented_exception naming a node the lowering has no operator for (a
 ///         single-file scan), and on a final aggregate whose input is not its keys followed by
 ///         one state per measure.
@@ -126,8 +137,9 @@ struct lowered_instance {
 /// Lowers every stage of one query that one worker runs, as one fragment. Where a stage reads
 /// an exchange that another of these stages sends on, that stage's sink goes under the source,
 /// so the worker runs its part of the query as one plan in one execution window: it is admitted
-/// once, and no stage of it waits for a later one to be started. The host ends the query on the
-/// worker when the fragment has returned (exchange::end_query()).
+/// once, and no stage of it waits for a later one to be started. The fragment is the one member
+/// of the group of @p bindings, whatever number of members they state, so the query ends on the
+/// worker's exchange when the fragment's run is over.
 ///
 /// The stages can be two or more chains that do not feed one another on this worker, where a
 /// stage between them runs on other workers only. They are still one plan: @p plans must then
@@ -137,7 +149,8 @@ struct lowered_instance {
 /// until the sink has finished.
 ///
 /// @throws what lower_instance_plan() throws for a stage.
-/// @throws sirius::invalid_input_exception on no stage, two stages with an output, two that send
+/// @throws sirius::invalid_input_exception on stages with an exchange source or sink and no
+///         group in @p bindings, no stage, two stages with an output, two that send
 ///         on one exchange or two that read one that is not shared, stages that feed one another
 ///         in a circle, and a filter merge whose exchange numbers are not below 2^20 or are
 ///         another merge's or an exchange's that a stage of the worker reads or sends on. Also

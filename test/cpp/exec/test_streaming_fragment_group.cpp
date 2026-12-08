@@ -152,7 +152,7 @@ TEST_CASE_METHOD(group_fixture,
     std::this_thread::sleep_for(50ms);
     REQUIRE(runtime->admission_counts().queued_queries == 1);
     REQUIRE(runtime->query_groups().live_groups() == 1);
-    std::move(holder).finish();
+    holder.finish();
   }
   REQUIRE(one.fragment->wait() == fragment_outcome::completed);
   REQUIRE(two.fragment->wait() == fragment_outcome::completed);
@@ -204,7 +204,7 @@ TEST_CASE_METHOD(group_fixture,
     REQUIRE_THROWS_WITH(two.fragment->wait(), ContainsSubstring("the host gave up"));
     REQUIRE(runtime->admission_counts().queued_queries == 0);
     REQUIRE(runtime->query_groups().live_groups() == 0);
-    std::move(holder).finish();
+    holder.finish();
   }
   REQUIRE_THROWS_WITH(one.fragment->pull(0), ContainsSubstring("the host gave up"));
   // The engine admits the next query.
@@ -226,7 +226,7 @@ TEST_CASE_METHOD(group_fixture,
     runtime->query_groups().cancel(
       group.id, std::make_exception_ptr(sirius::invalid_input_exception("QUERY_FINISHED")), true);
     REQUIRE(one.fragment->wait() == fragment_outcome::cancelled);
-    std::move(holder).finish();
+    holder.finish();
   }
   REQUIRE(runtime->query_groups().live_groups() == 0);
   REQUIRE(runtime->admission_counts().active_queries == 0);
@@ -242,7 +242,7 @@ TEST_CASE_METHOD(group_fixture,
     query_window holder(*runtime, *con->context, "group_test_holder");
     one.fragment->start();
     REQUIRE_THROWS_WITH(one.fragment->wait(), ContainsSubstring("reached its deadline of 100 ms"));
-    std::move(holder).finish();
+    holder.finish();
   }
   REQUIRE(runtime->query_groups().live_groups() == 0);
   REQUIRE(runtime->admission_counts().active_queries == 0);

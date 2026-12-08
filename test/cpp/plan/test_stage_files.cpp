@@ -15,7 +15,6 @@
 //   SIRIUS_STAGE_DIR=<folder with query.json> sirius_unittest '[stage_check]'
 
 #include "exchange/exchange_service.hpp"
-#include "exchange/fragment_edges.hpp"
 #include "exchange/transport.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "log/sink.hpp"
@@ -154,6 +153,8 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
 
   bindings.service = service;
   bindings.query   = query;
+  // The fragment is all of the query on this worker: its group ends the query here.
+  bindings.group   = sirius::exec::group_membership{query, {}};
   auto const limit = std::chrono::minutes{
     std::getenv("SIRIUS_STAGE_MINUTES") ? std::stoul(std::getenv("SIRIUS_STAGE_MINUTES")) : 60};
   con.BeginTransaction();
@@ -167,8 +168,6 @@ TEST_CASE("one worker per process runs the recorded stages of a query over NIXL"
       service->abort(query, "the fragment did not return in time");
     }
     run.get();
-    // The fragment is all of the query on this worker, and this is its host.
-    sirius::exchange::end_query(*service, query);
     auto const seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::printf("worker %u: %zu stage(s) ran in %.1f s\n", worker, plans.size(), seconds);
@@ -222,6 +221,7 @@ TEST_CASE("the stage files of a folder build and lower without a run", "[.][stag
   sirius::plan::instance_bindings bindings;
   auto const sets = worker_sets_of(query_json, bindings);
   bindings.query  = number(query_json, "query");
+  bindings.group  = sirius::exec::group_membership{bindings.query, {}};
 
   // As the runner builds them: each worker's stages in the order of the stage list.
   std::map<worker_t, std::vector<sirius::Plan>> plans;
