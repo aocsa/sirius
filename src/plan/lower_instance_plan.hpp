@@ -59,7 +59,8 @@ struct lowered_instance {
 /// - A hash join becomes a HASH_JOIN whose first input probes and whose second builds, with
 ///   the planner's PARTITION and CONCAT under each side. A left semi join is a SEMI join, a
 ///   left outer join a LEFT join, and a right semi and a right anti join a RIGHT_SEMI and a
-///   RIGHT_ANTI join that keep their build rows and stream their probe rows. A null-aware left
+///   RIGHT_ANTI join that keep their build rows and stream their probe rows. A right outer join
+///   is a RIGHT join, which has its probe rows whole and streams its build rows. A null-aware left
 ///   anti join is a MARK join under a FILTER that keeps the rows whose mark is false and a
 ///   PROJECTION that drops the mark, as DuckDB states a NOT IN. A runtime filter it builds is a
 ///   dynamic filter of that build key, which it publishes to the scans of its probe input that

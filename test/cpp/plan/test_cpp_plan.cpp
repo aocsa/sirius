@@ -839,6 +839,48 @@ TEST_CASE("A C++ right anti join and a substring state the customers of TPC-H qu
   CHECK(filtering.error().message == "A right anti join builds no runtime filter");
 }
 
+TEST_CASE("A C++ right outer join states the customers of TPC-H query 13 with orders probing",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[]    = {{"o_custkey", DataType::int64, false},
+                             {"o_orderkey", DataType::int64, false}};
+  Field customer_fields[] = {{"c_custkey", DataType::int64, false}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_fields).value()).value();
+  auto customer =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_fields).value())
+      .value();
+
+  // Every customer, with each of its orders or NULLs: the probe's columns are nullable, and the
+  // count of the order keys, which skips the NULLs, is 0 for a customer without an order.
+  std::size_t key[] = {0};
+  auto joined       = orders.hash_join(customer, key, key, JoinType::right_outer).value();
+  REQUIRE(joined.schema().size() == 3);
+  CHECK(joined.schema().field(0).value().nullable);
+  CHECK(joined.schema().field(1).value().name == "o_orderkey");
+  CHECK(joined.schema().field(1).value().nullable);
+  CHECK(joined.schema().field(2).value().name == "c_custkey");
+  CHECK_FALSE(joined.schema().field(2).value().nullable);
+  std::size_t customer_key[] = {2};
+  Measure count[]            = {{AggregateFunction::count, 1, "c_count"}};
+  auto counts = joined.aggregate(AggregatePhase::single, customer_key, count).value();
+  CHECK(Plan::from_root(counts).value().describe().value() ==
+        "Aggregate single keys=[c_custkey] measures=[count(o_orderkey)]\n"
+        "└─ HashJoin right_outer [o_custkey] = build [c_custkey]\n"
+        "   ├─ Scan orders [o_custkey, o_orderkey]  shards=explicit_splits\n"
+        "   └─ Scan customer [c_custkey]  shards=explicit_splits\n");
+
+  // A right outer join builds no runtime filter, and the names of both sides are in its output.
+  RuntimeFilter built[] = {{5, 0}};
+  auto filtering        = orders.hash_join(customer, key, key, JoinType::right_outer, built);
+  REQUIRE_FALSE(filtering.has_value());
+  CHECK(filtering.error().code == ErrorCode::invalid_argument);
+  CHECK(filtering.error().message == "A right outer join builds no runtime filter");
+  CHECK_FALSE(orders.hash_join(orders, key, key, JoinType::right_outer).has_value());
+}
+
 TEST_CASE("A C++ nested-loop join and a filter over it state the HAVING of TPC-H query 11",
           "[cpp_plan][plan]")
 {

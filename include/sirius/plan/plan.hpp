@@ -73,8 +73,9 @@ enum class AggregatePhase : sirius_aggregate_phase {
 /// left_semi each probe row that has a match in the build input, one time, left_outer each
 /// probe row with each of its matches, or one time with NULL build columns if it has none,
 /// right_semi each build row that has a match in the probe input, one time, right_anti each
-/// build row that has none, and null_aware_left_anti, SQL's NOT IN, each probe row that has no
-/// match in the build input, or no row if a build key is NULL.
+/// build row that has none, null_aware_left_anti, SQL's NOT IN, each probe row that has no
+/// match in the build input, or no row if a build key is NULL, and right_outer each build row
+/// with each of its matches, or one time with NULL probe columns if it has none.
 /// @code{.cpp}
 /// auto type = sirius::JoinType::left_semi;
 /// @endcode
@@ -84,7 +85,8 @@ enum class JoinType : sirius_join_type {
   left_outer           = SIRIUS_JOIN_LEFT_OUTER,
   right_semi           = SIRIUS_JOIN_RIGHT_SEMI,
   right_anti           = SIRIUS_JOIN_RIGHT_ANTI,
-  null_aware_left_anti = SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI
+  null_aware_left_anti = SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI,
+  right_outer          = SIRIUS_JOIN_RIGHT_OUTER
 };
 /// One aggregate measure. In the partial phase, count_star ignores the column, sum adds an
 /// Int64 or Float64 input column, min and max give the least and the greatest value of one,
@@ -928,7 +930,9 @@ class PlanNode {
   /// join is SQL's NOT IN: each row of this node that has no match, but no row at all if a key
   /// of @p build is NULL, and no row of this node whose key is NULL unless @p build has no row:
   /// this node's columns only. It has one key, and each worker of a stage reads the whole of
-  /// @p build, as a broadcast gives it. The sides are not swapped. Key spans of different sizes
+  /// @p build, as a broadcast gives it. A right outer join gives the inner join's rows and each
+  /// row of @p build without a match, one time, with NULL columns of this node: the inner
+  /// join's columns, this node's nullable. The sides are not swapped. Key spans of different sizes
   /// or no key, a key out of range, keys of different types, more than one key of a null-aware
   /// left anti join, or, where the columns of both sides are in the output, a column name on
   /// both sides returns ErrorCode::invalid_argument.
@@ -936,10 +940,10 @@ class PlanNode {
   /// The join builds each of @p filters from the build input's values of the key at the
   /// filter's column, for the scans of this node that name the same id
   /// (scan_parquet_splits()). A column that is not a key position, an id named twice, or a
-  /// filter on a left outer, a right semi, a right anti or a null-aware left anti join, which
-  /// build none, returns ErrorCode::invalid_argument. With @p merge the workers of the join's
-  /// stage merge those filters; a merge without a filter or without build rows returns
-  /// ErrorCode::invalid_argument.
+  /// filter on a left outer, a right semi, a right anti, a null-aware left anti or a right
+  /// outer join, which build none, returns ErrorCode::invalid_argument. With @p merge the
+  /// workers of the join's stage merge those filters; a merge without a filter or without
+  /// build rows returns ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, order_key, line_key);

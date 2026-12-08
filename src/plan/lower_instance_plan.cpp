@@ -847,7 +847,8 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
                                duckdb::JoinType::LEFT,
                                duckdb::JoinType::RIGHT_SEMI,
                                duckdb::JoinType::RIGHT_ANTI,
-                               duckdb::JoinType::MARK};
+                               duckdb::JoinType::MARK,
+                               duckdb::JoinType::RIGHT};
     // children[0] probes and children[1] builds: the sides stay as the plan states them.
     auto joined = planner::make_hash_join(
       output,
@@ -861,7 +862,7 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     auto* publisher = joined.get();
     // A right semi and a right anti join keep their build rows and stream their probe rows
     // through them, whatever the sizes of the two: the planner's wrapping reads this, so it is
-    // set first.
+    // set first. The engine has no such form of a RIGHT join, which has its probe rows whole.
     if (join->type == SIRIUS_JOIN_RIGHT_SEMI || join->type == SIRIUS_JOIN_RIGHT_ANTI) {
       joined->set_kept_build_streaming(true);
     }

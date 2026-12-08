@@ -287,6 +287,7 @@ pub const SIRIUS_JOIN_LEFT_OUTER: _bindgen_ty_11 = 3;
 pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_11 = 4;
 pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_11 = 5;
 pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_11 = 6;
+pub const SIRIUS_JOIN_RIGHT_OUTER: _bindgen_ty_11 = 7;
 pub type _bindgen_ty_11 = ::core::ffi::c_uint;
 /** How a hash join merges the runtime filters it builds across the workers of its stage: each
  worker builds a filter of one size from its share of the build input, and every worker's
@@ -914,16 +915,19 @@ unsafe extern "C" {
  no match in the build input, but no row at all if a build key is NULL, and no probe row whose
  key is NULL unless the build input is empty. Its output is the probe's columns only and
  key_count is 1. A NULL build key counts where the join sees it, so each worker of a stage
- reads the whole build input, as a broadcast gives it. Any other type is refused.
+ reads the whole build input, as a broadcast gives it. SIRIUS_JOIN_RIGHT_OUTER returns each
+ build row with each of its matches, and one time with NULL probe columns if it has none: the
+ output is the inner join's, with the probe's columns nullable, and the first input still
+ probes. Any other type is refused.
 
  filters are the runtime filters the join builds, for the scans of its probe input that name
  the same ids (sirius_plan_scan_parquet_splits()). column is less than key_count, and the join
  names an id once. An inner and a left semi join build filters; a left outer join keeps the
- probe rows without a match, so it builds none, and a right semi, a right anti and a
- null-aware left anti join build none either: for the four filter_count is zero. filters may
- be NULL when filter_count is zero. Each worker builds a filter from the build input it reads:
- where an exchange hashed that input across the workers, state the join with
- sirius_plan_hash_join_merged().
+ probe rows without a match, so it builds none, and a right semi, a right anti, a
+ null-aware left anti and a right outer join build none either: for the five filter_count is
+ zero. filters may be NULL when filter_count is zero. Each worker builds a filter from the
+ build input it reads: where an exchange hashed that input across the workers, state the
+ join with sirius_plan_hash_join_merged().
  ```c
  size_t order_key = 0, line_key = 0;
  sirius_plan_node *joined = NULL;

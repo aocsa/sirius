@@ -1413,7 +1413,8 @@ TEST_CASE("C one-phase aggregates give final values, and an Int32 is a key but n
 TEST_CASE(
   "C hash joins print their type: a left semi join keeps the probe's columns, a left outer "
   "join makes the build's nullable, a right semi and a right anti join keep the build's "
-  "columns, and a null-aware left anti join the probe's",
+  "columns, a null-aware left anti join the probe's, and a right outer join makes the probe's "
+  "nullable",
   "[public_plan][plan]")
 {
   const sirius_field order_fields[] = {{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1},
@@ -1572,7 +1573,48 @@ TEST_CASE(
     sirius_error_destroy(error);
   }
 
-  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI + 1u}) {
+  // Every order, with the count of its lines or a NULL, where the counts probe and the orders
+  // build: the probe's columns are nullable in the output, whatever the probe declares.
+  {
+    sirius_plan_node* out = nullptr;
+    REQUIRE(sirius_plan_hash_join(counts.get(),
+                                  orders.get(),
+                                  SIRIUS_JOIN_RIGHT_OUTER,
+                                  &key,
+                                  &key,
+                                  1,
+                                  nullptr,
+                                  0,
+                                  &out,
+                                  nullptr) == SIRIUS_SUCCESS);
+    node_handle right_outer(out, sirius_plan_node_release);
+    CHECK(sirius_plan_node_input(right_outer.get()) == counts.get());
+    CHECK(sirius_plan_node_build_input(right_outer.get()) == orders.get());
+    auto* padded_probe = sirius_plan_node_schema(right_outer.get());
+    REQUIRE(sirius_schema_field_count(padded_probe) == 4);
+    for (size_t i : {0, 1}) {
+      REQUIRE(sirius_schema_field(padded_probe, i, &observed, nullptr) == SIRIUS_SUCCESS);
+      CHECK(observed.type == SIRIUS_TYPE_INT64);
+      CHECK(observed.nullable == 1);
+    }
+    CHECK(std::string(observed.name, observed.name_size) == "lines");
+    REQUIRE(sirius_schema_field(padded_probe, 3, &observed, nullptr) == SIRIUS_SUCCESS);
+    CHECK(std::string(observed.name, observed.name_size) == "o_orderpriority");
+    CHECK(std::string(sirius_plan_describe(plan(right_outer.get()).get())) ==
+          "HashJoin right_outer [l_orderkey] = build [o_orderkey]\n"
+          "├─ Scan line_counts [l_orderkey, lines]  shards=explicit_splits\n"
+          "└─ Scan orders [o_orderkey, o_orderpriority]  shards=explicit_splits\n");
+    // The build's columns stay as the build declares them, and the names of both sides are in
+    // the output.
+    auto [build_status, build_kept] = join(counts.get(), SIRIUS_JOIN_RIGHT_OUTER);
+    REQUIRE(build_status == SIRIUS_SUCCESS);
+    REQUIRE(sirius_schema_field(sirius_plan_node_schema(build_kept.get()), 3, &observed, nullptr) ==
+            SIRIUS_SUCCESS);
+    CHECK(observed.nullable == 0);
+    CHECK(join(orders.get(), SIRIUS_JOIN_RIGHT_OUTER).first == SIRIUS_INVALID_ARGUMENT);
+  }
+
+  for (sirius_join_type unknown : {0u, SIRIUS_JOIN_RIGHT_OUTER + 1u}) {
     sirius_plan_node* out = nullptr;
     sirius_error* error   = nullptr;
     CHECK(sirius_plan_hash_join(
@@ -1823,6 +1865,9 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   CHECK(join(SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "A null-aware left anti join builds no runtime filter");
   CHECK(join(SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, nullptr, 0).first == SIRIUS_SUCCESS);
+  CHECK(join(SIRIUS_JOIN_RIGHT_OUTER, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A right outer join builds no runtime filter");
+  CHECK(join(SIRIUS_JOIN_RIGHT_OUTER, nullptr, 0).first == SIRIUS_SUCCESS);
 
   // A join's filter names a position in its key lists, not a column.
   const sirius_runtime_filter not_a_key[] = {{5, 1}};
