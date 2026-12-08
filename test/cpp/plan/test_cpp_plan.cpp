@@ -395,6 +395,33 @@ TEST_CASE("A C++ split scan reads named string columns from byte ranges", "[cpp_
   CHECK_FALSE(PlanNode::scan_parquet_splits("FILES", {}, schema).has_value());
 }
 
+TEST_CASE("A C++ split scan takes a predicate of comparisons with literals", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"l_shipdate", DataType::date32, true}, {"l_comment", DataType::string, true}};
+  auto schema    = Schema::create(fields).value();
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}};
+  auto scan          = PlanNode::scan_parquet_splits("lineitem", splits, schema).value();
+  auto shipdate      = scan.column(0).value();
+  auto in_1994 =
+    shipdate.compare(Comparison::greater_equal, Expression::literal_date32(8766).value())
+      .value()
+      .and_(shipdate.compare(Comparison::less, Expression::literal_date32(9131).value()).value())
+      .value();
+  auto pruned = scan.scan_predicate(in_1994).value();
+  CHECK(pruned.kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(pruned.schema().size() == 2);
+  CHECK(Plan::from_root(pruned).value().describe().value() ==
+        "Scan lineitem [l_shipdate, l_comment]  shards=explicit_splits "
+        "where=[l_shipdate >= date32 '1994-01-01' AND l_shipdate < date32 '1995-01-01']\n");
+
+  // A LIKE stays a filter above the scan.
+  auto refused = scan.scan_predicate(scan.column(1).value().like("%special%").value());
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error().code == ErrorCode::invalid_argument);
+  CHECK(pruned.filter(pruned.column(1).value().like("%special%").value()).has_value());
+}
+
 TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][plan]")
 {
   using namespace sirius;
@@ -437,6 +464,57 @@ TEST_CASE("A C++ final aggregate reads the state of a partial one", "[cpp_plan][
   CHECK_FALSE(scan.aggregate(AggregatePhase::single, {}, {}).has_value());
 }
 
+TEST_CASE("A C++ partial aggregate states the HAVING of TPC-H query 18", "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field fields[] = {{"l_orderkey", DataType::int64, true}, {"l_quantity", DataType::float64, true}};
+  ScanSplit splits[] = {{"part-0.parquet", 0, 100}};
+  auto scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  std::size_t keys[] = {0};
+  Measure sum[]      = {{AggregateFunction::sum, 1, "sum_qty"}};
+  auto partial       = scan.aggregate(AggregatePhase::partial, keys, sum).value();
+  auto const large   = [](const PlanNode& node) {
+    return node.column(1)
+      .value()
+      .compare(Comparison::greater, Expression::literal_float64(300).value())
+      .value();
+  };
+
+  // The orders of more than 300 items: the scan's aggregate drops the others that it has
+  // whole, and the merge of the states is filtered by the same predicate over its own columns.
+  auto kept = partial.having(large(partial)).value();
+  CHECK(kept.kind() == PlanNodeKind::aggregate);
+  CHECK(kept.input().value().kind() == PlanNodeKind::parquet_split_scan);
+  CHECK(kept.schema().size() == 2);
+  auto merged = kept.aggregate(AggregatePhase::final, keys, sum).value();
+  CHECK(Plan::from_root(merged.filter(large(merged)).value()).value().describe().value() ==
+        "e1 = $1\n"
+        "e2 = 300\n"
+        "e0 = e1 > e2\n"
+        "e4 = $1\n"
+        "e5 = 300\n"
+        "e3 = e4 > e5\n"
+        "Filter(e0)\n"
+        "└─ Aggregate final keys=[l_orderkey] measures=[sum(sum_qty)]\n"
+        "   └─ Aggregate partial keys=[l_orderkey] measures=[sum(l_quantity)] having=e3\n"
+        "      └─ Scan lineitem [l_orderkey, l_quantity]  shards=explicit_splits\n");
+
+  // Only a partial aggregate with keys takes one, and only over its own columns.
+  for (auto const& refused : {merged.having(large(merged)),
+                              scan.aggregate(AggregatePhase::single, keys, sum)
+                                .value()
+                                .having(Expression::literal_boolean(true).value()),
+                              kept.having(large(kept)),
+                              partial.having(large(scan)),
+                              partial.having(partial.column(1).value())}) {
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().code == ErrorCode::invalid_argument);
+  }
+  CHECK(partial.having(large(scan)).error().message ==
+        "HAVING predicate belongs to another input scope");
+}
+
 TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][plan]")
 {
   using namespace sirius;
@@ -475,6 +553,12 @@ TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][
     PlanNode::exchange_source(2, final_aggregate.schema(), Exchange::gather(frag0), frag1).value();
   CHECK(source.kind() == PlanNodeKind::exchange_source);
   CHECK_FALSE(source.input().has_value());
+  auto shared =
+    PlanNode::exchange_source(2, final_aggregate.schema(), Exchange::gather(frag0).shared(), frag1)
+      .value();
+  CHECK(shared.kind() == PlanNodeKind::exchange_source);
+  CHECK(Plan::from_root(shared.output("result").value()).value().describe().value() ==
+        "Output \"result\"\n└─ ExchangeSource x2 gather <- S2 senders=frag1[2] shared\n");
   auto s3 = Plan::create_instance(frag0.at(0), source.output("result").value()).value();
   CHECK(s3.root().kind() == PlanNodeKind::output);
 
@@ -519,6 +603,12 @@ TEST_CASE("C++ instance plans print the stages of the target plan", "[cpp_plan][
     PlanNode::exchange_source(8, arriving, Exchange::hash({1, 0}, frag1), frag2).value();
   CHECK(Plan::from_root(hashed).value().describe().value() ==
         "ExchangeSource x8 hash(cnt, RainToday) <- S8 senders=frag2[4]\n");
+  // A sink of an exchange that more than one source reads says so as well.
+  CHECK(Plan::from_root(partial.exchange_sink(1, Exchange::hash({0}, frag1).shared()).value())
+          .value()
+          .describe()
+          .value()
+          .starts_with("ExchangeSink x1 hash(RainToday) -> frag1[2] shared\n"));
   CHECK_FALSE(WorkerSet::create("frag9", 0).has_value());
 }
 
@@ -1161,6 +1251,51 @@ TEST_CASE("A C++ right outer join states the customers of TPC-H query 13 with or
   CHECK_FALSE(orders.hash_join(orders, JoinType::right, key, key).has_value());
 }
 
+TEST_CASE("A C++ count join states the orders of each customer of TPC-H query 13 in one node",
+          "[cpp_plan][plan]")
+{
+  using namespace sirius;
+  Field order_fields[]    = {{"o_custkey", DataType::int64, false}};
+  Field customer_fields[] = {{"c_custkey", DataType::int64, false}};
+  ScanSplit splits[]      = {{"part-0.parquet", 0, 100}};
+  auto orders =
+    PlanNode::scan_parquet_splits("orders", splits, Schema::create(order_fields).value()).value();
+  auto customer =
+    PlanNode::scan_parquet_splits("customer", splits, Schema::create(customer_fields).value())
+      .value();
+
+  // Each customer key with the number of its orders, 0 for a customer without one: the join
+  // returns no pair, so no aggregate by customer is above it.
+  std::size_t key[] = {0};
+  auto counts       = orders.hash_join_count(customer, key, key, "c_count").value();
+  CHECK(counts.kind() == PlanNodeKind::hash_join);
+  REQUIRE(counts.schema().size() == 2);
+  CHECK(counts.schema().field(0).value().name == "c_custkey");
+  CHECK(counts.schema().field(1).value().name == "c_count");
+  CHECK(counts.schema().field(1).value().type == DataType::int64);
+  CHECK_FALSE(counts.schema().field(1).value().nullable);
+  std::size_t count_key[] = {1};
+  Measure customers[]     = {{AggregateFunction::count_star, 0, "custdist"}};
+  auto distribution       = counts.aggregate(AggregatePhase::partial, count_key, customers).value();
+  CHECK(Plan::from_root(distribution).value().describe().value() ==
+        "Aggregate partial keys=[c_count] measures=[count(*)]\n"
+        "└─ HashJoin count [o_custkey] = build [c_custkey]\n"
+        "   ├─ Scan orders [o_custkey]  shards=explicit_splits\n"
+        "   └─ Scan customer [c_custkey]  shards=explicit_splits\n");
+
+  // One key, and a name for the count that is not the key's.
+  std::size_t two[] = {0, 0}, none[] = {0};
+  auto wide = orders.hash_join_count(customer, two, two, "c_count");
+  REQUIRE_FALSE(wide.has_value());
+  CHECK(wide.error().code == ErrorCode::invalid_argument);
+  CHECK(wide.error().message == "A count join has one key");
+  CHECK_FALSE(orders.hash_join_count(customer, two, none, "c_count").has_value());
+  auto named = orders.hash_join_count(customer, key, key, "c_custkey");
+  REQUIRE_FALSE(named.has_value());
+  CHECK(named.error().message == "Duplicate output column name");
+  CHECK_FALSE(orders.hash_join_count(customer, key, key, "").has_value());
+}
+
 TEST_CASE("A C++ nested-loop join and a filter over it state the HAVING of TPC-H query 11",
           "[cpp_plan][plan]")
 {
@@ -1259,6 +1394,24 @@ TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_p
   refused(lines.hash_join(orders, JoinType::inner, key, key, {.filters = twice}),
           "Duplicate runtime filter id");
 
+  // A filter of the query is printed as one at both ends. A flag the API does not know is
+  // refused.
+  RuntimeFilter of_query[]      = {{5, 0, FilterWait::never, FilterScope::query}};
+  RuntimeFilter applied_query[] = {{5, 0, FilterWait::build, FilterScope::query}};
+  RuntimeFilter unknown_bit[]   = {{5, 0, FilterWait::never, static_cast<FilterScope>(2)}};
+  auto const crossing = PlanNode::scan_parquet_splits("lineitem", splits, columns, applied_query)
+                          .value()
+                          .hash_join(orders, JoinType::inner, key, key, {.filters = of_query})
+                          .value();
+  CHECK(Plan::from_root(crossing).value().describe().value() ==
+        "HashJoin inner [l_orderkey] = build [o_orderkey] builds=[rf5@query:o_orderkey]\n"
+        "├─ Scan lineitem [l_orderkey, l_suppkey]  shards=explicit_splits "
+        "filters=[rf5@query:l_orderkey]\n"
+        "└─ Scan orders [o_orderkey, o_custkey]  shards=explicit_splits\n");
+  refused(PlanNode::scan_parquet_splits("lineitem", splits, columns, unknown_bit),
+          "Unknown runtime filter flag");
+  refused(lines.hash_join(orders, JoinType::inner, key, key, {.filters = unknown_bit}),
+          "Unknown runtime filter flag");
   // The wait is the scan's to state, as never or build: a join's filter states none.
   RuntimeFilter unknown_wait[] = {{5, 0, static_cast<FilterWait>(2)}};
   RuntimeFilter waiting[]      = {{5, 0, FilterWait::build}};
@@ -1266,6 +1419,23 @@ TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_p
           "Unknown runtime filter wait");
   refused(lines.hash_join(orders, JoinType::inner, key, key, {.filters = waiting}),
           "A runtime filter states its wait on the scan that applies it");
+
+  // A join that merges its filters across the workers of its stage says so.
+  auto const merged = lines
+                        .hash_join(orders,
+                                   JoinType::inner,
+                                   key,
+                                   key,
+                                   {.filters = built, .merge = FilterMerge{40, 1'500'000'000}})
+                        .value();
+  CHECK(Plan::from_root(merged).value().describe().value().starts_with(
+    "HashJoin inner [l_orderkey] = build [o_orderkey] builds=[rf5:o_orderkey] "
+    "merge=x40 rows=1500000000\n"));
+  refused(lines.hash_join(orders, JoinType::inner, key, key, {.merge = FilterMerge{40, 9}}),
+          "A filter merge needs a runtime filter of the join");
+  refused(lines.hash_join(
+            orders, JoinType::inner, key, key, {.filters = built, .merge = FilterMerge{40, 0}}),
+          "A filter merge needs the number of build rows");
 }
 
 TEST_CASE("C++ division, LIKE and IS NOT NULL state the expressions of TPC-H query 14",

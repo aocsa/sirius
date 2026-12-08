@@ -115,24 +115,33 @@ const _: () = {
         "Offset of field: sirius_scan_split::length",
     ][::core::mem::offset_of!(sirius_scan_split, length) - 24usize];
 };
+/** The id names one filter of the query. The hash join that builds it and a scan that applies
+ it can be in different stages of one worker: the scan's stage sends, through one or more
+ exchanges, into the join's probe input. Both ends set the bit.*/
+pub const SIRIUS_RUNTIME_FILTER_QUERY: _bindgen_ty_5 = 1;
+/// Bits of sirius_runtime_filter.flags.
+pub type _bindgen_ty_5 = ::core::ffi::c_uint;
 /** What the scan end of a runtime filter waits for. SIRIUS_FILTER_WAIT_NEVER: the scan starts
  at once and applies the filter to what it reads after the filter arrives.
  SIRIUS_FILTER_WAIT_BUILD: the scan produces no row before the hash join that builds the filter
  has its build input complete.*/
 pub type sirius_filter_wait = u32;
-pub const SIRIUS_FILTER_WAIT_NEVER: _bindgen_ty_5 = 0;
-pub const SIRIUS_FILTER_WAIT_BUILD: _bindgen_ty_5 = 1;
-pub type _bindgen_ty_5 = ::core::ffi::c_uint;
+pub const SIRIUS_FILTER_WAIT_NEVER: _bindgen_ty_6 = 0;
+pub const SIRIUS_FILTER_WAIT_BUILD: _bindgen_ty_6 = 1;
+pub type _bindgen_ty_6 = ::core::ffi::c_uint;
 /** One end of a runtime filter. id is chosen by the host and names the filter: a filter of one
- instance plan. On a scan, column is a zero-based column of the scan's schema. On a hash join,
- column is a zero-based position in its key lists: the filter holds the build input's values
- of that key. wait is stated on the scan end, as one of the two values above; on a hash join
- it is SIRIUS_FILTER_WAIT_NEVER. Factories copy the descriptors.*/
+ instance plan, or with SIRIUS_RUNTIME_FILTER_QUERY in flags a filter of the query. On a scan,
+ column is a zero-based column of the scan's schema. On a hash join, column is a zero-based
+ position in its key lists: the filter holds the build input's values of that key. wait is
+ stated on the scan end, as one of the two values above; on a hash join it is
+ SIRIUS_FILTER_WAIT_NEVER. flags is zero or bits of the list above. Factories copy the
+ descriptors.*/
 #[repr(C)]
 pub struct sirius_runtime_filter {
     pub id: u32,
     pub column: usize,
     pub wait: sirius_filter_wait,
+    pub flags: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -151,19 +160,22 @@ const _: () = {
     [
         "Offset of field: sirius_runtime_filter::wait",
     ][::core::mem::offset_of!(sirius_runtime_filter, wait) - 16usize];
+    [
+        "Offset of field: sirius_runtime_filter::flags",
+    ][::core::mem::offset_of!(sirius_runtime_filter, flags) - 20usize];
 };
 /// Fixed-width selector of a logical connective.
 pub type sirius_logical = u32;
-pub const SIRIUS_LOGICAL_AND: _bindgen_ty_6 = 0;
-pub const SIRIUS_LOGICAL_OR: _bindgen_ty_6 = 1;
-pub type _bindgen_ty_6 = ::core::ffi::c_uint;
+pub const SIRIUS_LOGICAL_AND: _bindgen_ty_7 = 0;
+pub const SIRIUS_LOGICAL_OR: _bindgen_ty_7 = 1;
+pub type _bindgen_ty_7 = ::core::ffi::c_uint;
 /// Fixed-width selector of an arithmetic operation.
 pub type sirius_arithmetic = u32;
-pub const SIRIUS_ARITHMETIC_ADD: _bindgen_ty_7 = 0;
-pub const SIRIUS_ARITHMETIC_SUBTRACT: _bindgen_ty_7 = 1;
-pub const SIRIUS_ARITHMETIC_MULTIPLY: _bindgen_ty_7 = 2;
-pub const SIRIUS_ARITHMETIC_DIVIDE: _bindgen_ty_7 = 3;
-pub type _bindgen_ty_7 = ::core::ffi::c_uint;
+pub const SIRIUS_ARITHMETIC_ADD: _bindgen_ty_8 = 0;
+pub const SIRIUS_ARITHMETIC_SUBTRACT: _bindgen_ty_8 = 1;
+pub const SIRIUS_ARITHMETIC_MULTIPLY: _bindgen_ty_8 = 2;
+pub const SIRIUS_ARITHMETIC_DIVIDE: _bindgen_ty_8 = 3;
+pub type _bindgen_ty_8 = ::core::ffi::c_uint;
 /** Borrowed descriptor of one output column of a project node: an expression and its name, as
  for a field name.*/
 #[repr(C)]
@@ -192,21 +204,21 @@ const _: () = {
 };
 /// Fixed-width aggregate function selector.
 pub type sirius_aggregate_function = u32;
-pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_8 = 1;
-pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_8 = 2;
-pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_8 = 3;
-pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_8 = 4;
-pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_8 = 5;
-pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_8 = 6;
-pub type _bindgen_ty_8 = ::core::ffi::c_uint;
+pub const SIRIUS_AGGREGATE_COUNT_STAR: _bindgen_ty_9 = 1;
+pub const SIRIUS_AGGREGATE_SUM: _bindgen_ty_9 = 2;
+pub const SIRIUS_AGGREGATE_AVG: _bindgen_ty_9 = 3;
+pub const SIRIUS_AGGREGATE_MIN: _bindgen_ty_9 = 4;
+pub const SIRIUS_AGGREGATE_MAX: _bindgen_ty_9 = 5;
+pub const SIRIUS_AGGREGATE_COUNT: _bindgen_ty_9 = 6;
+pub type _bindgen_ty_9 = ::core::ffi::c_uint;
 /** Fixed-width selector of the half of a two-phase aggregation a node computes, or of the
  whole of it: SIRIUS_AGGREGATE_SINGLE computes final values from raw rows in one stage. A host
  states it only where all rows of a group are on one worker.*/
 pub type sirius_aggregate_phase = u32;
-pub const SIRIUS_AGGREGATE_PARTIAL: _bindgen_ty_9 = 1;
-pub const SIRIUS_AGGREGATE_FINAL: _bindgen_ty_9 = 2;
-pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_9 = 3;
-pub type _bindgen_ty_9 = ::core::ffi::c_uint;
+pub const SIRIUS_AGGREGATE_PARTIAL: _bindgen_ty_10 = 1;
+pub const SIRIUS_AGGREGATE_FINAL: _bindgen_ty_10 = 2;
+pub const SIRIUS_AGGREGATE_SINGLE: _bindgen_ty_10 = 3;
+pub type _bindgen_ty_10 = ::core::ffi::c_uint;
 /** Borrowed description of one aggregate output column. name follows the rules of a field
  name; factories copy it.
 
@@ -246,27 +258,35 @@ const _: () = {
 };
 /// Fixed-width selector of how an exchange routes rows to its target workers.
 pub type sirius_exchange_mode = u32;
-pub const SIRIUS_EXCHANGE_HASH: _bindgen_ty_10 = 1;
-pub const SIRIUS_EXCHANGE_GATHER: _bindgen_ty_10 = 2;
-pub const SIRIUS_EXCHANGE_BROADCAST: _bindgen_ty_10 = 3;
-pub type _bindgen_ty_10 = ::core::ffi::c_uint;
+pub const SIRIUS_EXCHANGE_HASH: _bindgen_ty_11 = 1;
+pub const SIRIUS_EXCHANGE_GATHER: _bindgen_ty_11 = 2;
+pub const SIRIUS_EXCHANGE_BROADCAST: _bindgen_ty_11 = 3;
+pub type _bindgen_ty_11 = ::core::ffi::c_uint;
 /** Borrowed description of an exchange, which its sink and its sources state alike. HASH sends
  each row to the worker of targets chosen by a hash of the key columns, which are one or more
  distinct zero-based positions in the columns that cross the exchange, so equal keys reach the
  same worker. GATHER sends every row to the one worker of targets, which must have size 1, and
  takes no keys. BROADCAST sends every row to every worker of targets and takes no keys. targets
  is the set whose workers receive: the set of the stage that reads the exchange. Factories copy
- the keys and retain targets.*/
+ the keys and retain targets.
+
+ shared is 0, or 1 for an exchange that more than one exchange source reads. Each of them
+ reads every row that the exchange brings its worker, one time, and the rows cross the
+ exchange one time. The sources are in one stage, or in stages that the same workers run: the
+ workers of targets. Every source of the exchange states it shared, with the same columns and
+ senders. No runtime filter of the query crosses the exchange: a scan whose stage sends into it
+ applies only the filters that joins below it build. Any other value is refused.*/
 #[repr(C)]
 pub struct sirius_exchange {
     pub mode: sirius_exchange_mode,
     pub keys: *const usize,
     pub key_count: usize,
     pub targets: *const sirius_worker_set,
+    pub shared: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of sirius_exchange"][::core::mem::size_of::<sirius_exchange>() - 32usize];
+    ["Size of sirius_exchange"][::core::mem::size_of::<sirius_exchange>() - 40usize];
     [
         "Alignment of sirius_exchange",
     ][::core::mem::align_of::<sirius_exchange>() - 8usize];
@@ -282,29 +302,63 @@ const _: () = {
     [
         "Offset of field: sirius_exchange::targets",
     ][::core::mem::offset_of!(sirius_exchange, targets) - 24usize];
+    [
+        "Offset of field: sirius_exchange::shared",
+    ][::core::mem::offset_of!(sirius_exchange, shared) - 32usize];
 };
 /// Fixed-width selector of the rows a hash join returns.
 pub type sirius_join_type = u32;
-pub const SIRIUS_JOIN_INNER: _bindgen_ty_11 = 1;
-pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_11 = 2;
-pub const SIRIUS_JOIN_LEFT: _bindgen_ty_11 = 3;
-pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_11 = 4;
-pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_11 = 5;
-pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_11 = 6;
-pub const SIRIUS_JOIN_RIGHT: _bindgen_ty_11 = 7;
-pub type _bindgen_ty_11 = ::core::ffi::c_uint;
+pub const SIRIUS_JOIN_INNER: _bindgen_ty_12 = 1;
+pub const SIRIUS_JOIN_LEFT_SEMI: _bindgen_ty_12 = 2;
+pub const SIRIUS_JOIN_LEFT: _bindgen_ty_12 = 3;
+pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_12 = 4;
+pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_12 = 5;
+pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_12 = 6;
+pub const SIRIUS_JOIN_RIGHT: _bindgen_ty_12 = 7;
+pub type _bindgen_ty_12 = ::core::ffi::c_uint;
+/** How a hash join merges the runtime filters it builds across the workers of its stage: each
+ worker builds a filter of one size from its share of the build input, and every worker's
+ scans apply the union. It is for a build input that an exchange hashed across the workers,
+ where a worker's own filter lacks the keys of the others. exchange_id is the first of n
+ exchange numbers the merge takes, n being the number of key positions the join's filters
+ name; no exchange of the query and no other merge uses them. build_rows is the number of rows
+ of the build input over all workers, which sizes the filters; every worker states the same
+ merge.*/
+#[repr(C)]
+pub struct sirius_runtime_filter_merge {
+    pub exchange_id: u32,
+    pub build_rows: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of sirius_runtime_filter_merge",
+    ][::core::mem::size_of::<sirius_runtime_filter_merge>() - 16usize];
+    [
+        "Alignment of sirius_runtime_filter_merge",
+    ][::core::mem::align_of::<sirius_runtime_filter_merge>() - 8usize];
+    [
+        "Offset of field: sirius_runtime_filter_merge::exchange_id",
+    ][::core::mem::offset_of!(sirius_runtime_filter_merge, exchange_id) - 0usize];
+    [
+        "Offset of field: sirius_runtime_filter_merge::build_rows",
+    ][::core::mem::offset_of!(sirius_runtime_filter_merge, build_rows) - 8usize];
+};
 /** Borrowed options of sirius_plan_hash_join(). filters are the runtime filters the join
- builds, and may be NULL when filter_count is zero. Factories copy the descriptors.*/
+ builds, and may be NULL when filter_count is zero. merge is NULL, or how the join merges
+ those filters across the workers of its stage: filter_count and merge->build_rows are then at
+ least 1. Factories copy the descriptors.*/
 #[repr(C)]
 pub struct sirius_join_options {
     pub filters: *const sirius_runtime_filter,
     pub filter_count: usize,
+    pub merge: *const sirius_runtime_filter_merge,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     [
         "Size of sirius_join_options",
-    ][::core::mem::size_of::<sirius_join_options>() - 16usize];
+    ][::core::mem::size_of::<sirius_join_options>() - 24usize];
     [
         "Alignment of sirius_join_options",
     ][::core::mem::align_of::<sirius_join_options>() - 8usize];
@@ -314,6 +368,9 @@ const _: () = {
     [
         "Offset of field: sirius_join_options::filter_count",
     ][::core::mem::offset_of!(sirius_join_options, filter_count) - 8usize];
+    [
+        "Offset of field: sirius_join_options::merge",
+    ][::core::mem::offset_of!(sirius_join_options, merge) - 16usize];
 };
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
  its NULLs go. descending and nulls_first are exactly 0 or 1.*/
@@ -516,17 +573,18 @@ unsafe extern "C" {
  splits of one path must not overlap. No file is opened; preparation must bind the files and
  check their schemas. splits, schema, and out_node must not be NULL.
 
- filters are the runtime filters the scan applies, each at a column in range and with an id the
- scan names once. For each of them the scan keeps only the rows whose column can match a build
- key of the hash join that builds filter id: one in the same instance plan. A filter can let
- extra rows through, as the join still decides, and never drops a row that matches. The scan
- produces no row before the join of every filter that states SIRIUS_FILTER_WAIT_BUILD has its
- build input complete; a filter that states SIRIUS_FILTER_WAIT_NEVER holds the scan back for
- nothing and misses the rows read before it arrives. Any other wait is refused. filters may be
- NULL when filter_count is zero.
+ filters are the runtime filters the scan applies, each at a column in range and with an id
+ the scan names once. For each of them the scan keeps only the rows whose column can match a
+ build key of the hash join that builds filter id: one in the same instance plan, or for a
+ filter of the query one that this scan's stage sends into. A filter can let extra rows
+ through, as the join still decides, and never drops a row that matches. The scan produces no
+ row before the join of every filter that states SIRIUS_FILTER_WAIT_BUILD has its build input
+ complete; a filter that states SIRIUS_FILTER_WAIT_NEVER holds the scan back for nothing and
+ misses the rows read before it arrives. Any other wait is refused. filters may be NULL when
+ filter_count is zero.
  ```c
  sirius_scan_split split = {"data.parquet", 12, 0, 4096};
- sirius_runtime_filter filter = {7, 0, SIRIUS_FILTER_WAIT_BUILD};
+ sirius_runtime_filter filter = {7, 0, SIRIUS_FILTER_WAIT_BUILD, 0};
  sirius_plan_node *scan = NULL;
  sirius_status status =
    sirius_plan_scan_parquet_splits("weather", 7, &split, 1, schema, &filter, 1, &scan, NULL);
@@ -539,6 +597,25 @@ unsafe extern "C" {
         schema: *const sirius_schema,
         filters: *const sirius_runtime_filter,
         filter_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Describe a split scan that applies predicate itself: it reads no row group that the file's
+ statistics rule out and returns only the rows for which predicate is true. scan is a node of
+ sirius_plan_scan_parquet_splits() without a predicate; the result is a scan of the same
+ splits, schema and runtime filters, and the expressions above it are scoped to the result.
+ predicate is Boolean, scoped to scan, and is one term or terms joined by AND. A term compares
+ one column with one literal of the column's type, on either side, by any sirius_comparison;
+ or it is equalities of one column with literals, joined by OR (an IN list). Literals are not
+ NULL. Column types: Int64, Int32, Float64, Date32, String. Anything else is refused: state it
+ as a sirius_plan_filter() over the scan. scan, predicate, and out_node must not be NULL.
+ ```c
+ sirius_plan_node *pruned = NULL;
+ sirius_status status = sirius_plan_scan_predicate(scan, predicate, &pruned, NULL);
+ ```*/
+    pub fn sirius_plan_scan_predicate(
+        scan: *const sirius_plan_node,
+        predicate: *const sirius_expression,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
@@ -842,6 +919,35 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** State the HAVING of the query on a partial aggregate. The result is partial with one more
+ property: it may leave out a group for which predicate is not TRUE, where it has every row of
+ the group in one batch of its input. Its input, keys, measures and schema are those of
+ partial, a SIRIUS_AGGREGATE_PARTIAL aggregate with at least one key and no HAVING. predicate
+ is Boolean and reads the columns of partial, as sirius_expression_column(partial, ...) names
+ them, or none.
+
+ With it the host states that no group of the aggregate has rows in two files of the split scan
+ it reads, over the splits of every worker of its stage. The engine knows a group whole where
+ an Int64 or Int32 key, which the aggregate reads from that scan through filters and columns
+ that a project node passes on, lies inside the key range of one row group and the row groups
+ of each file hold key ranges that meet at most at their ends; it reads that from the footers.
+ Any other group stays, and so does every group where a measure's state is not its value: an
+ average, or a sum of an Int64 column. The plan still merges the states in a final aggregate
+ and filters them by the predicate.
+ ```c
+ sirius_expression *sum = NULL, *limit = NULL, *large = NULL;
+ sirius_expression_column(partial, 1, &sum, NULL);
+ sirius_expression_literal_float64(300, &limit, NULL);
+ sirius_expression_compare(sum, SIRIUS_COMPARISON_GREATER, limit, &large, NULL);
+ sirius_plan_node *kept = NULL;
+ sirius_status status = sirius_plan_aggregate_having(partial, large, &kept, NULL);
+ ```*/
+    pub fn sirius_plan_aggregate_having(
+        partial: *const sirius_plan_node,
+        predicate: *const sirius_expression,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Create a worker set. name is nonempty UTF-8 without NUL and is copied; size is at least 1.
  out_set must not be NULL.
  ```c
@@ -868,7 +974,7 @@ unsafe extern "C" {
  exchange->targets, and out_node must not be NULL.
  ```c
  size_t key = 0;
- sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, workers};
+ sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, workers, 0};
  sirius_plan_node *sink = NULL;
  sirius_status status = sirius_plan_exchange_sink(partial, 2, &hash, &sink, NULL);
  ```*/
@@ -887,7 +993,7 @@ unsafe extern "C" {
  senders, and out_node must not be NULL.
  ```c
  size_t key = 0;
- sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, workers};
+ sirius_exchange hash = {SIRIUS_EXCHANGE_HASH, &key, 1, workers, 0};
  sirius_plan_node *source = NULL;
  sirius_status status = sirius_plan_exchange_source(2, state, &hash, leaves, &source, NULL);
  ```*/
@@ -927,14 +1033,17 @@ unsafe extern "C" {
  SIRIUS_FILTER_WAIT_NEVER, as the wait is stated on the scan end, and the join names an id
  once. An inner and a left semi join build filters; a left join keeps the probe rows without a
  match, so it builds none, and a right semi, a right anti, a null-aware left anti and a right
- join build none either: for the five filter_count is zero.
+ join build none either: for the five filter_count is zero. Each worker builds a filter from
+ the build input it reads: where an exchange hashed that input across the workers, state
+ options->merge.
  ```c
  size_t order_key = 0, line_key = 0;
  sirius_plan_node *joined = NULL;
  sirius_status status = sirius_plan_hash_join(orders, lines, SIRIUS_JOIN_INNER, &order_key,
                                               &line_key, 1, NULL, &joined, NULL);
- sirius_runtime_filter filter = {7, 0, SIRIUS_FILTER_WAIT_NEVER};
- sirius_join_options merged = {&filter, 1};
+ sirius_runtime_filter filter = {7, 0, SIRIUS_FILTER_WAIT_NEVER, SIRIUS_RUNTIME_FILTER_QUERY};
+ sirius_runtime_filter_merge merge = {40, 1500000000};
+ sirius_join_options merged = {&filter, 1, &merge};
  sirius_plan_node *filtering = NULL;
  if (status == SIRIUS_SUCCESS)
    status = sirius_plan_hash_join(lines, orders, SIRIUS_JOIN_INNER, &line_key, &order_key, 1,
@@ -948,6 +1057,36 @@ unsafe extern "C" {
         build_keys: *const usize,
         key_count: usize,
         options: *const sirius_join_options,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Count the rows of the first input, the probe side, that match each key of the second, the
+ build side: a hash join with a hash table of the build side that returns no pair.
+ `probe_keys[0]` and `build_keys[0]` are zero-based columns of one type, and key_count is 1. The
+ output is the build key column, then count_name, an Int64 that is never NULL: for each value
+ of the build key, NULL among them, the number of pairs of a build row and a probe row whose
+ keys are equal and not NULL, which is 0 where no probe row matches. Where the build keys are
+ distinct that is each build row's key with the number of probe rows that match it. A key
+ that several build rows have may be in more than one row of the output, whose counts add up
+ to that number. It is the count of the probe key by the build key over a
+ SIRIUS_JOIN_RIGHT join, from the join alone. The two sides are not swapped, and the
+ join builds no runtime filter. A worker counts the rows it reads: on a stage of several
+ workers an exchange hashes both inputs on the key. count_name is nonempty UTF-8 without NUL,
+ is copied, and is not the name of the key column. probe, build and out_node must not be NULL.
+ ```c
+ size_t order_customer = 0, customer_key = 0;
+ sirius_plan_node *counts = NULL;
+ sirius_status status = sirius_plan_hash_join_count(
+   orders, customers, &order_customer, &customer_key, 1, "c_count", 7, &counts, NULL);
+ ```*/
+    pub fn sirius_plan_hash_join_count(
+        probe: *const sirius_plan_node,
+        build: *const sirius_plan_node,
+        probe_keys: *const usize,
+        build_keys: *const usize,
+        key_count: usize,
+        count_name: *const ::core::ffi::c_char,
+        count_name_size: usize,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;

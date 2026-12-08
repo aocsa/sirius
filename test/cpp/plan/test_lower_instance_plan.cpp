@@ -7,11 +7,14 @@
 #include "exec/streaming_fragment.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_operator.hpp"
 #include "plan/lower_instance_plan.hpp"
+#include "planner/distributed_plan.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
@@ -22,6 +25,7 @@
 #include <utils/pipeline_conversion_test_utils.hpp>
 #include <utils/sirius_test_env.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -314,6 +318,83 @@ TEST_CASE("a lowered leaf stage sends the partial counts of its splits through i
   CHECK(total(first) + total(second) == total(whole));
 }
 
+TEST_CASE(
+  "a lowered partial aggregate that states a HAVING drops whole groups where the footers of "
+  "its scan show them",
+  "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  // 5 row groups in the order of l_orderkey: the key ranges of two of them meet at an end, so
+  // their mins and maxes are 8 values. Every row group has every l_partkey.
+  auto const path = (std::filesystem::path(SIRIUS_PROJECT_ROOT) /
+                     "test/cpp/integration/data/parquet/lineitem.parquet")
+                      .string();
+  ScanSplit splits[] = {{path, 0, std::filesystem::file_size(path)}};
+  Field fields[] = {{"l_partkey", DataType::int64, true}, {"l_orderkey", DataType::int64, true}};
+  auto const scan =
+    PlanNode::scan_parquet_splits("lineitem", splits, Schema::create(fields).value()).value();
+  auto const one = WorkerSet::create("all", 1).value();
+
+  /// The HAVING that the lowering gives a partial aggregate of @p rows by @p keys with
+  /// @p measure, which states that its second output column is more than 1.
+  auto const lowered = [&](const PlanNode& rows, std::vector<std::size_t> keys, Measure measure) {
+    Measure measures[] = {measure};
+    auto const partial = rows.aggregate(AggregatePhase::partial, keys, measures).value();
+    auto const stated =
+      partial
+        .having(partial.column(keys.size())
+                  .value()
+                  .compare(Comparison::greater, Expression::literal_int64(1).value())
+                  .value())
+        .value();
+    auto const plan = Plan::create_instance(one.at(0), stated.output("result").value()).value();
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(body->type == T::HASH_GROUP_BY);
+    return body->Cast<sirius::op::sirius_physical_grouped_aggregate>().complete_groups;
+  };
+  const Measure count{AggregateFunction::count_star, 0, "lines"};
+
+  con.BeginTransaction();
+  {
+    // The order key is the second key: the first one that the footers show in row groups
+    // whose ranges meet at most at their ends.
+    auto const by_order = lowered(scan, {0, 1}, count);
+    REQUIRE(by_order);
+    CHECK(by_order->key == 1);
+    CHECK(by_order->row_group_bounds->size() == 8);
+    // Through a filter and a column that a project node passes on.
+    auto const kept = scan
+                        .filter(scan.column(0)
+                                  .value()
+                                  .compare(Comparison::less, Expression::literal_int64(9).value())
+                                  .value())
+                        .value();
+    NamedExpression key_only[] = {{"k", kept.column(1).value()}};
+    auto const passed          = lowered(kept.project(key_only).value(), {0}, count);
+    REQUIRE(passed);
+    CHECK(passed->key == 0);
+    // No key that is whole in a row group, a key that the project computes, and a sum of
+    // Int64, whose state is not its value: nothing is dropped.
+    CHECK_FALSE(lowered(scan, {0}, count));
+    NamedExpression computed[] = {
+      {"k", kept.column(1).value().add(Expression::literal_int64(0).value()).value()}};
+    CHECK_FALSE(lowered(kept.project(computed).value(), {0}, count));
+    CHECK_FALSE(lowered(scan, {1}, {AggregateFunction::sum, 0, "parts"}));
+    // The engine's setting turns it off.
+    auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    auto& enabled   = sirius_ctx->get_config().get_operator_params().enable_complete_group_having;
+    enabled         = false;
+    CHECK_FALSE(lowered(scan, {1}, count));
+    enabled = true;
+  }
+  con.Rollback();
+}
+
 TEST_CASE("a lowered left outer join is a LEFT join whose first input probes", "[plan][lower_plan]")
 {
   using namespace sirius;
@@ -505,8 +586,11 @@ TEST_CASE("a lowered right outer join is a RIGHT join whose first input probes",
     REQUIRE(body->type == T::HASH_JOIN);
     auto const& join = body->Cast<sirius::op::sirius_physical_hash_join>();
     CHECK(join.join_type == duckdb::JoinType::RIGHT);
-    // Only a join that returns the build's columns alone keeps its build rows.
+    // Only a join that returns the build's columns alone keeps its build rows. A RIGHT join may
+    // stream its probe rows through a build that fits, as the planner's wrapping sets it.
     CHECK_FALSE(join.kept_build_streaming());
+    CHECK(join.right_may_stream());
+    CHECK_FALSE(join.build_counts().has_value());
     // The probe's two columns, then the build's.
     CHECK(join.types.size() == 3);
     CHECK_FALSE(join.publishes_dynamic_filters());
@@ -519,6 +603,68 @@ TEST_CASE("a lowered right outer join is a RIGHT join whose first input probes",
     }
     CHECK(join.children[0]->children[0]->children[0]->types.size() == 2);
     CHECK(join.children[1]->children[0]->children[0]->types.size() == 1);
+  }
+  con.Rollback();
+}
+
+TEST_CASE("a lowered count join is a RIGHT join that counts its build matches",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit order_splits[]    = {{data + "/orders.parquet", 0, 100}};
+  ScanSplit customer_splits[] = {{data + "/customer.parquet", 0, 100}};
+  Field order_fields[]        = {{"o_custkey", DataType::int64, true}};
+  Field customer_fields[]     = {{"c_name", DataType::string, true},
+                                 {"c_custkey", DataType::int64, true}};
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, Schema::create(order_fields).value())
+      .value();
+  auto const customer = PlanNode::scan_parquet_splits(
+                          "customer", customer_splits, Schema::create(customer_fields).value())
+                          .value();
+  std::size_t order_key[] = {0}, customer_key[] = {1};
+  auto const plan =
+    Plan::create_instance(WorkerSet::create("all", 1).value().at(0),
+                          orders.hash_join_count(customer, order_key, customer_key, "c_count")
+                            .value()
+                            .output("result")
+                            .value())
+      .value();
+
+  con.BeginTransaction();
+  {
+    auto const body =
+      lower_instance_plan(*plan.c_plan(), instance_bindings{}).spec.operators(*con.context);
+    REQUIRE(body->type == T::HASH_JOIN);
+    auto const& join = body->Cast<sirius::op::sirius_physical_hash_join>();
+    CHECK(join.join_type == duckdb::JoinType::RIGHT);
+    // It counts the pairs of the build's second column, reads no column of a probe row, and
+    // counts 0 for a key without a match. It streams its probe rows, as a counting join must.
+    REQUIRE(join.build_counts().has_value());
+    CHECK(join.build_counts()->build_key == 1);
+    CHECK_FALSE(join.build_counts()->probe_value.has_value());
+    CHECK(join.build_counts()->unmatched_fill == 0);
+    CHECK(join.right_may_stream());
+    CHECK_FALSE(join.kept_build_streaming());
+    // The build key, then the count.
+    REQUIRE(join.types.size() == 2);
+    CHECK(join.types[1].id() == sirius::type_id::BIGINT);
+    CHECK_FALSE(join.publishes_dynamic_filters());
+    // Under the planner's CONCAT and PARTITION: orders probes and customer builds.
+    REQUIRE(join.children.size() == 2);
+    for (auto const& side : join.children) {
+      REQUIRE(side->type == T::CONCAT);
+      REQUIRE(side->children[0]->type == T::PARTITION);
+      REQUIRE(side->children[0]->children[0]->type == T::GPU_SCAN);
+    }
+    CHECK(join.children[0]->children[0]->children[0]->types.size() == 1);
+    CHECK(join.children[1]->children[0]->children[0]->types.size() == 2);
   }
   con.Rollback();
 }
@@ -819,8 +965,9 @@ TEST_CASE("a lowered runtime filter needs its scan under the probe input of its 
   auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
   loopback_workers ranks(
     2, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
-  bindings.service = ranks.all[0].service;
-  bindings.query   = 21;
+  bindings.worker_ranks["away"] = {1};
+  bindings.service              = ranks.all[0].service;
+  bindings.query                = 21;
   /// Builds the two stages as one fragment of rank 0, whose operators @p check sees.
   auto const build_both =
     [&](const Plan& s1,
@@ -832,6 +979,393 @@ TEST_CASE("a lowered runtime filter needs its scan under the probe input of its 
   // An id names a filter of one stage: the join of S2 builds no filter for the scan of S1.
   CHECK_THROWS_WITH(build_both(sender(on_key, root), receiver(built, 1)),
                     ContainsSubstring("a scan applies runtime filter 7"));
+
+  // With FilterScope::query at both ends the id names a filter of the query, and the
+  // join of S2 builds it for the scan of S1.
+  RuntimeFilter of_query[]       = {{7, 0, FilterWait::build, FilterScope::query}};
+  RuntimeFilter built_of_query[] = {{7, 0, FilterWait::never, FilterScope::query}};
+  build_both(sender(of_query, root), receiver(built_of_query, 1), [](auto& body) {
+    REQUIRE(body.type == T::HASH_JOIN);
+    CHECK(body.template Cast<sirius::op::sirius_physical_hash_join>().publishes_dynamic_filters());
+    // Under the join's probe CONCAT and PARTITION: the source of exchange 1, S1's sink under
+    // it, and the endpoint over S1's scan.
+    auto& source = *body.children[0]->children[0]->children[0];
+    REQUIRE(source.type == T::EXCHANGE_SOURCE);
+    REQUIRE(source.children[0]->type == T::EXCHANGE_SINK);
+    auto& endpoint = *source.children[0]->children[0];
+    REQUIRE(endpoint.type == T::DYNAMIC_FILTER);
+    auto& scan = *endpoint.children[0];
+    REQUIRE(scan.type == T::GPU_SCAN);
+    // S1's scan sends nothing before the build input of S2's join is complete.
+    auto const waiting = scan.get_next_task_hint();
+    REQUIRE(waiting.has_value());
+    CHECK(waiting->hint == sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+    CHECK(waiting->producer == body.children[1].get());
+    body.children[1]->finalize_operator();
+    auto const ready = scan.get_next_task_hint();
+    REQUIRE(ready.has_value());
+    CHECK(ready->hint == sirius::op::TaskCreationHint::READY);
+  });
+  // The two ends name the same filter only if both say that it is one of the query.
+  CHECK_THROWS_WITH(build_both(sender(of_query, root), receiver(built, 1)),
+                    ContainsSubstring("a hash join builds runtime filter 7"));
+  CHECK_THROWS_WITH(build_both(sender(on_key, root), receiver(built_of_query, 1)),
+                    ContainsSubstring("a scan applies runtime filter 7"));
+  CHECK_THROWS_WITH(build_both(sender(of_query, root), receiver({}, 1)),
+                    ContainsSubstring("a scan applies runtime filter 7 of the query"));
+  // S1 sends to another rank, and S2 reads exchange 2, which only other ranks send on: S1's sink
+  // is under that source only to run, and its filter is not one of S2's probe input.
+  auto const away = WorkerSet::create("away", 1).value();
+  CHECK_THROWS_WITH(
+    build_both(sender(of_query, away), receiver(built_of_query, 2)),
+    ContainsSubstring("runtime filter 7 crosses exchange 1, which no stage of this worker reads"));
   // The bindings were declared before the ranks: their service must not outlive its fabric.
+  bindings.service.reset();
+}
+
+TEST_CASE("a lowered join that states a merge merges its runtime filters across its stage",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit line_splits[]  = {{data + "/lineitem.parquet", 0, 100}};
+  ScanSplit order_splits[] = {{data + "/orders.parquet", 0, 100}};
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, true}};
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, true}};
+  auto const line_columns  = Schema::create(line_fields).value();
+  auto const order_columns = Schema::create(order_fields).value();
+  auto const scans         = WorkerSet::create("scans", 2).value();
+  auto const joins         = WorkerSet::create("joins", 2).value();
+  auto const one           = WorkerSet::create("one", 1).value();
+  auto const away          = WorkerSet::create("away", 1).value();
+  auto const root          = WorkerSet::create("root", 1).value();
+  std::size_t key[]        = {0};
+  // The scans wait for the build inputs; the joins state the filters they build.
+  RuntimeFilter of_query[]           = {{7, 0, FilterWait::build, FilterScope::query}};
+  RuntimeFilter both[]               = {{7, 0, FilterWait::build, FilterScope::query},
+                                        {8, 0, FilterWait::build, FilterScope::query}};
+  RuntimeFilter built_of_query[]     = {{7, 0, FilterWait::never, FilterScope::query}};
+  RuntimeFilter second[]             = {{8, 0, FilterWait::never, FilterScope::query}};
+  constexpr std::uint64_t build_rows = 1'000'000;
+
+  // The stages of rank 0 of two. S1 scans lineitem under the filter and S2 scans orders, each
+  // hashed on the order key to the two joins. S3 joins what the two exchanges bring: orders
+  // builds, so a worker's filter holds its share of the order keys only.
+  auto const lines_under = [&](std::span<const RuntimeFilter> filters) {
+    return Plan::create_instance(
+             scans.at(0),
+             PlanNode::scan_parquet_splits("lineitem", line_splits, line_columns, filters)
+               .value()
+               .exchange_sink(1, Exchange::hash({0}, joins))
+               .value())
+      .value();
+  };
+  auto const orders_to = [&](const WorkerSet& to) {
+    return Plan::create_instance(
+             scans.at(0),
+             PlanNode::scan_parquet_splits("orders", order_splits, order_columns)
+               .value()
+               .exchange_sink(2, Exchange::hash({0}, to))
+               .value())
+      .value();
+  };
+  auto const merged_join = [&](std::uint32_t build_exchange, FilterMerge merge) {
+    return PlanNode::exchange_source(1, line_columns, Exchange::hash({0}, joins), scans)
+      .value()
+      .hash_join(
+        PlanNode::exchange_source(build_exchange, order_columns, Exchange::hash({0}, joins), scans)
+          .value(),
+        JoinType::left_semi,
+        key,
+        key,
+        {.filters = built_of_query, .merge = merge})
+      .value();
+  };
+  auto const join_stage = [&](const WorkerSet& workers, const PlanNode& body) {
+    return Plan::create_instance(workers.at(0),
+                                 body.exchange_sink(3, Exchange::gather(root)).value())
+      .value();
+  };
+  auto const s1 = lines_under(of_query);
+  auto const s2 = orders_to(joins);
+  auto const s3 = join_stage(joins, merged_join(2, {40, build_rows}));
+
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    2, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"scans", {0, 1}}, {"joins", {0, 1}}, {"away", {1}}, {"root", {0}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 40;
+  auto const build =
+    [&](const Plan& lines,
+        const Plan& orders,
+        const Plan& join,
+        const std::function<void(sirius::op::sirius_physical_operator&)>& check = {}) {
+      const sirius_plan* stages[] = {lines.c_plan(), orders.c_plan(), join.c_plan()};
+      build_stages(con, bindings, stages, check);
+    };
+
+  build(s1, s2, s3, [&](auto& body) {
+    REQUIRE(body.type == T::HASH_JOIN);
+    auto& join          = body.template Cast<sirius::op::sirius_physical_hash_join>();
+    auto const& filters = join.dynamic_filter_plan();
+    REQUIRE(filters.cross_worker_merge());
+    // Blooms of one size on every worker: for the stated build rows, within the budget.
+    CHECK(filters.policy().fixed_bloom_keys ==
+          sirius::planner::merged_bloom_keys(
+            build_rows, filters.max_bloom_bytes_per_gpu(), 2, filters.admitted_keys().size()));
+    // The publication closes when the build input is complete, not when the join is: the other
+    // worker's merge waits for this worker's part.
+    auto const& targets = filters.probe_targets();
+    REQUIRE_FALSE(targets.empty());
+    for (auto const& target : targets) {
+      target.filter_set->freeze_registration();
+      REQUIRE_FALSE(target.filter_set->snapshot().terminal());
+    }
+    join.children.at(1)->finalize_operator();
+    CHECK(std::ranges::all_of(
+      targets, [](auto const& target) { return target.filter_set->snapshot().terminal(); }));
+  });
+
+  // The merge's numbers are streams of the query: no exchange's, no other merge's, below 2^20.
+  auto const refused = [&](const Plan& lines, const Plan& join, const std::string& message) {
+    const sirius_plan* stages[] = {lines.c_plan(), s2.c_plan(), join.c_plan()};
+    CHECK_THROWS_WITH(sirius::plan::lower_worker_plans(stages, bindings),
+                      ContainsSubstring(message));
+  };
+  refused(s1,
+          join_stage(joins, merged_join(2, {1, build_rows})),
+          "exchange number 1, which a stage of the worker reads or sends on");
+  refused(s1,
+          join_stage(joins, merged_join(2, {3, build_rows})),
+          "exchange number 3, which a stage of the worker reads or sends on");
+  refused(s1, join_stage(joins, merged_join(2, {1U << 20, build_rows})), "exchange number 1048576");
+  refused(
+    lines_under(both),
+    join_stage(
+      joins,
+      merged_join(2, {40, build_rows})
+        .hash_join(PlanNode::scan_parquet_splits("orders", order_splits, order_columns).value(),
+                   JoinType::left_semi,
+                   key,
+                   key,
+                   {.filters = second, .merge = FilterMerge{40, build_rows}})
+        .value()),
+    "exchange number 40, which another merge takes");
+
+  // The merge waits for every rank of the exchange, so the join's stage has a worker on each.
+  CHECK_THROWS_WITH(
+    build(s1, s2, join_stage(one, merged_join(2, {40, build_rows}))),
+    ContainsSubstring("across the 1 worker(s) of its stage, and the exchange has 2 rank(s)"));
+  // S2 sends to another rank only and the join's build input reads exchange 5, which only other
+  // ranks send on: S2's sink is under that source to run, and would keep the build input open.
+  CHECK_THROWS_WITH(
+    build(s1, orders_to(away), join_stage(joins, merged_join(5, {40, build_rows}))),
+    ContainsSubstring("under its build input, a stage that no stage of this worker reads"));
+  // A Bloom budget of 256 KiB holds 3 Blooms of under 2^16 keys, the smallest.
+  auto& params      = sirius_ctx->get_config().get_operator_params();
+  auto const before = std::exchange(params.scan_task_batch_size, 65536);
+  CHECK_THROWS_WITH(build(s1, s2, s3), ContainsSubstring("the Bloom budget of a GPU"));
+  params.scan_task_batch_size = before;
+
+  bindings.service.reset();
+}
+
+TEST_CASE("exchange sources that share an exchange lower to one source under a CTE and its scans",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  using T = sirius::op::SiriusPhysicalOperatorType;
+  REQUIRE(sirius::test::g_integration_env != nullptr);
+  if (!sirius::test::g_integration_env->is_active()) { sirius::test::g_integration_env->resume(); }
+  duckdb::Connection con(sirius::test::g_integration_env->make_connection());
+  auto const data =
+    (std::filesystem::path(SIRIUS_PROJECT_ROOT) / "test/cpp/integration/data/parquet").string();
+  ScanSplit line_splits[]        = {{data + "/lineitem.parquet", 0, 100}};
+  ScanSplit order_splits[]       = {{data + "/orders.parquet", 0, 100}};
+  Field line_fields[]            = {{"l_orderkey", DataType::int64, true}};
+  Field order_fields[]           = {{"o_orderkey", DataType::int64, true}};
+  Field date_fields[]            = {{"l_shipdate", DataType::date32, true}};
+  auto const line_columns        = Schema::create(line_fields).value();
+  auto const order_columns       = Schema::create(order_fields).value();
+  auto const all                 = WorkerSet::create("all", 1).value();
+  auto const away                = WorkerSet::create("away", 1).value();
+  std::size_t key[]              = {0};
+  RuntimeFilter of_query[]       = {{7, 0, FilterWait::build, FilterScope::query}};
+  RuntimeFilter built_of_query[] = {{7, 0, FilterWait::never, FilterScope::query}};
+
+  // The stages of the one rank. S1 scans lineitem and hashes it on the order key through
+  // exchange 1. S2 reads exchange 1 for its distinct keys, which it sends on exchange 2. S3
+  // reads exchange 1 again and keeps the rows with a key of exchange 2.
+  auto const lines = [&](std::span<const RuntimeFilter> filters) {
+    return PlanNode::scan_parquet_splits("lineitem", line_splits, line_columns, filters).value();
+  };
+  auto const sender = [&](const PlanNode& body) {
+    return Plan::create_instance(all.at(0), body.exchange_sink(1, Exchange::hash({0}, all)).value())
+      .value();
+  };
+  auto const read = [&](bool shared, const Schema& columns) {
+    return PlanNode::exchange_source(
+             1,
+             columns,
+             (shared ? Exchange::hash({0}, all).shared() : Exchange::hash({0}, all)),
+             all)
+      .value();
+  };
+  auto const distinct = [&](const PlanNode& rows) {
+    return Plan::create_instance(all.at(0),
+                                 rows.aggregate(AggregatePhase::single, key, {})
+                                   .value()
+                                   .exchange_sink(2, Exchange::hash({0}, all))
+                                   .value())
+      .value();
+  };
+  auto const kept = [&](const PlanNode& rows, std::span<const RuntimeFilter> filters) {
+    return Plan::create_instance(
+             all.at(0),
+             rows
+               .hash_join(
+                 PlanNode::exchange_source(2, line_columns, Exchange::hash({0}, all), all).value(),
+                 JoinType::left_semi,
+                 key,
+                 key,
+                 {.filters = filters})
+               .value()
+               .output("result")
+               .value())
+      .value();
+  };
+  auto const s1 = sender(lines({}));
+  auto const s2 = distinct(read(true, line_columns));
+  auto const s3 = kept(read(true, line_columns), {});
+
+  auto sirius_ctx = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+  loopback_workers ranks(
+    2, *sirius_ctx->get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0));
+  instance_bindings bindings;
+  bindings.worker_ranks = {{"all", {0}}, {"away", {1}}};
+  bindings.service      = ranks.all[0].service;
+  bindings.query        = 50;
+  auto const build =
+    [&](std::vector<const sirius_plan*> stages,
+        const std::function<void(sirius::op::sirius_physical_operator&)>& check = {}) {
+      build_stages(con, bindings, stages, check);
+    };
+  /// The operators of @p type in @p root and under it.
+  std::function<std::size_t(const sirius::op::sirius_physical_operator&, T)> count_of =
+    [&](const sirius::op::sirius_physical_operator& root, T type) {
+      std::size_t count = root.type == type ? 1 : 0;
+      for (auto const& child : root.children) {
+        count += count_of(*child, type);
+      }
+      return count;
+    };
+
+  build({s1.c_plan(), s2.c_plan(), s3.c_plan()}, [&](auto& body) {
+    // The CTE is the top of the worker's tree. Its definition is the one source of exchange 1,
+    // with S1's sink under it, and its consumer is S3's join.
+    REQUIRE(body.type == T::CTE);
+    auto& cte = body.template Cast<sirius::op::sirius_physical_cte>();
+    CHECK(cte.table_index == 1);
+    REQUIRE(cte.children.size() == 2);
+    REQUIRE(cte.children[0]->type == T::EXCHANGE_SOURCE);
+    REQUIRE(cte.children[0]->children.size() == 1);
+    CHECK(cte.children[0]->children[0]->type == T::EXCHANGE_SINK);
+    CHECK(cte.children[0]->children[0]->children[0]->type == T::GPU_SCAN);
+    auto& join = *cte.children[1];
+    REQUIRE(join.type == T::HASH_JOIN);
+    CHECK(cte.types == join.types);
+    // S3's read is under the join's probe CONCAT and PARTITION. S2's is under the HASH_GROUP_BY
+    // of its distinct keys, behind the source of exchange 2 on the build side.
+    auto& probe = *join.children[0]->children[0]->children[0];
+    CHECK(probe.type == T::CTE_SCAN);
+    auto& source = *join.children[1]->children[0]->children[0];
+    REQUIRE(source.type == T::EXCHANGE_SOURCE);
+    REQUIRE(source.children[0]->type == T::EXCHANGE_SINK);
+    auto& merge = *source.children[0]->children[0];
+    REQUIRE(merge.type == T::MERGE_GROUP_BY);
+    REQUIRE(merge.children[0]->type == T::PARTITION);
+    auto& group = *merge.children[0]->children[0];
+    REQUIRE(group.type == T::HASH_GROUP_BY);
+    auto& keys = *group.children[0];
+    CHECK(keys.type == T::CTE_SCAN);
+    // The build input is lowered first, so its scan is the first the CTE feeds.
+    REQUIRE(cte.cte_scans.size() == 2);
+    CHECK(&cte.cte_scans[0].get() == &keys);
+    CHECK(&cte.cte_scans[1].get() == &probe);
+    // The rows are scanned and received one time.
+    CHECK(count_of(body, T::GPU_SCAN) == 1);
+    CHECK(count_of(body, T::CTE_SCAN) == 2);
+    CHECK(count_of(body, T::EXCHANGE_SOURCE) == 2);
+  });
+
+  // Every source of an exchange that more than one reads says so, with the same columns, and a
+  // source that says so is not the only one.
+  auto const refused = [&](std::vector<const sirius_plan*> stages, const std::string& message) {
+    CHECK_THROWS_AS(sirius::plan::lower_worker_plans(stages, bindings),
+                    sirius::invalid_input_exception);
+    CHECK_THROWS_WITH(sirius::plan::lower_worker_plans(stages, bindings),
+                      ContainsSubstring(message));
+  };
+  auto const unmarked = distinct(read(false, line_columns));
+  refused({s1.c_plan(), unmarked.c_plan(), s3.c_plan()},
+          "exchange 1 is read by 2 exchange sources of the worker, and not every one states it "
+          "shared");
+  refused({s1.c_plan(), unmarked.c_plan(), kept(read(false, line_columns), {}).c_plan()},
+          "two stages of the worker read exchange 1");
+  refused({s1.c_plan(), s3.c_plan()},
+          "exchange 1 is stated shared, and one exchange source of the worker's stages reads it");
+  CHECK_THROWS_WITH(
+    lower_instance_plan(*s3.c_plan(), bindings),
+    ContainsSubstring("exchange 1 is stated shared, and one exchange source of the worker's "
+                      "stages reads it"));
+  auto const dates = Plan::create_instance(all.at(0),
+                                           read(true, Schema::create(date_fields).value())
+                                             .exchange_sink(2, Exchange::hash({0}, all))
+                                             .value())
+                       .value();
+  refused({s1.c_plan(), dates.c_plan(), s3.c_plan()},
+          "the exchange sources of exchange 1, which is stated shared, do not have the same "
+          "column types and number of senders");
+
+  // When the fragment is built: a runtime filter of the query does not cross a shared
+  // exchange, since the scan would drop the rows for S2 as well.
+  CHECK_THROWS_WITH(
+    build({sender(lines(of_query)).c_plan(),
+           s2.c_plan(),
+           kept(read(true, line_columns), built_of_query).c_plan()}),
+    ContainsSubstring(
+      "runtime filter 7 of the query crosses exchange 1, which more than one exchange source "
+      "reads"));
+  // The stage that sends on the exchange is not one of its readers.
+  CHECK_THROWS_WITH(build({sender(read(true, line_columns)).c_plan(), s3.c_plan()}),
+                    ContainsSubstring("the stage that sends on exchange 1 reads it"));
+  // S0 sends to another rank only, and S1 reads exchange 5, which only other ranks send on:
+  // S0's sink would go under that source, and so under the shared one.
+  auto const s0 =
+    Plan::create_instance(all.at(0),
+                          PlanNode::scan_parquet_splits("orders", order_splits, order_columns)
+                            .value()
+                            .exchange_sink(9, Exchange::gather(away))
+                            .value())
+      .value();
+  auto const fed = sender(
+    lines({})
+      .hash_join(PlanNode::exchange_source(5, order_columns, Exchange::gather(all), away).value(),
+                 JoinType::left_semi,
+                 key,
+                 key)
+      .value());
+  CHECK_THROWS_WITH(
+    build({s0.c_plan(), fed.c_plan(), s2.c_plan(), s3.c_plan()}),
+    ContainsSubstring("under exchange 1, which more than one exchange source reads, is a stage "
+                      "that no stage of this worker reads"));
+
   bindings.service.reset();
 }

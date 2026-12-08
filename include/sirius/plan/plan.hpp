@@ -135,25 +135,49 @@ enum class FilterWait : sirius_filter_wait {
   never = SIRIUS_FILTER_WAIT_NEVER,
   build = SIRIUS_FILTER_WAIT_BUILD
 };
+/// What the id of a runtime filter names: a filter of its stage, whose scan and hash join are in
+/// one instance plan, or a filter of the query, whose scan's stage can send, through one or more
+/// exchanges, into the probe input of the join's stage on the same worker. Both ends state it.
+/// @code{.cpp}
+/// auto scope = sirius::FilterScope::query;
+/// @endcode
+enum class FilterScope : std::uint32_t { stage = 0, query = SIRIUS_RUNTIME_FILTER_QUERY };
 /// One end of a runtime filter. The host chooses the id. On a scan the column is a column of the
 /// scan's schema; on a hash join it is a position in the key lists, and the filter holds the
 /// build input's values of that key. The wait is stated on the scan end; a hash join's is never.
 /// @code{.cpp}
 /// sirius::RuntimeFilter built{7, 0};
 /// sirius::RuntimeFilter applied{7, 0, sirius::FilterWait::build};
+/// sirius::RuntimeFilter across_stages{
+///   7, 0, sirius::FilterWait::build, sirius::FilterScope::query};
 /// @endcode
 struct RuntimeFilter {
-  std::uint32_t id{};    ///< Names the filter in its instance plan.
+  std::uint32_t id{};    ///< Names the filter in its instance plan, or in the query.
   std::size_t column{};  ///< Zero-based scan column, or position in a join's key lists.
-  FilterWait wait = FilterWait::never;  ///< What the scan end waits for.
+  FilterWait wait   = FilterWait::never;   ///< What the scan end waits for.
+  FilterScope scope = FilterScope::stage;  ///< Whether the id names a filter of the query.
 };
-/// The options of PlanNode::hash_join(): the runtime filters the join builds.
+/// How a hash join merges the runtime filters it builds across the workers of its stage, for a
+/// build input that an exchange hashed across them: each worker builds a filter of one size
+/// from its share, and every worker's scans apply the union. The merge takes one exchange number
+/// for each key position the join's filters name, from exchange_id on; no exchange of the query
+/// and no other merge uses them. Every worker states the same merge.
+/// @code{.cpp}
+/// sirius::FilterMerge merge{40, 1'500'000'000};
+/// @endcode
+struct FilterMerge {
+  std::uint32_t exchange_id{};  ///< The first exchange number of the merge.
+  std::uint64_t build_rows{};   ///< Rows of the build input over all workers, at least 1.
+};
+/// The options of PlanNode::hash_join(): the runtime filters the join builds, and how the
+/// workers of its stage merge them.
 /// @code{.cpp}
 /// sirius::RuntimeFilter filters[] = {{7, 0}};
-/// sirius::JoinOptions options{.filters = filters};
+/// sirius::JoinOptions options{.filters = filters, .merge = sirius::FilterMerge{40, 9}};
 /// @endcode
 struct JoinOptions {
   std::span<const RuntimeFilter> filters{};  ///< Borrowed for the call.
+  std::optional<FilterMerge> merge{};        ///< Needs a filter and at least 1 build row.
 };
 
 class WorkerSet;
@@ -276,6 +300,19 @@ class Exchange {
   {
     return Exchange(SIRIUS_EXCHANGE_BROADCAST, {}, std::move(targets));
   }
+  /// This exchange as one that more than one exchange source reads, in one stage or in stages
+  /// that the workers it sends to all run: each source reads every row the exchange brings its
+  /// worker, the rows cross the exchange one time, every source of the exchange states it
+  /// shared, and no runtime filter of the query crosses the exchange.
+  /// @code{.cpp}
+  /// auto read_twice = sirius::Exchange::hash({0}, *joins).shared();
+  /// @endcode
+  [[nodiscard]] Exchange shared() const
+  {
+    auto copy    = *this;
+    copy.shared_ = true;
+    return copy;
+  }
 
  private:
   Exchange(sirius_exchange_mode mode, std::vector<std::size_t> keys, WorkerSet targets) noexcept
@@ -285,6 +322,7 @@ class Exchange {
   sirius_exchange_mode mode_;
   std::vector<std::size_t> keys_;
   WorkerSet targets_;
+  bool shared_{false};
   friend class PlanNode;
 };
 
@@ -727,7 +765,8 @@ class PlanNode {
   /// that scan_parquet() rejects returns ErrorCode::invalid_argument.
   ///
   /// For each of @p filters the scan keeps only the rows whose column can match a build key of
-  /// the hash join that builds the filter of that id: one in the same instance plan. A
+  /// the hash join that builds the filter of that id: one in the same instance plan, or for a
+  /// filter of FilterScope::query one of another stage, which this scan's stage sends into. A
   /// filter can let extra rows through and never drops a row that matches. The scan produces no
   /// row before the join of every filter that states FilterWait::build has its build input
   /// complete; a filter that states FilterWait::never holds the scan back for nothing and
@@ -770,6 +809,30 @@ class PlanNode {
     } catch (const std::length_error&) {
       return std::unexpected(Error{ErrorCode::invalid_argument, {}});
     }
+  }
+
+  /// This split scan with a predicate it applies itself: it reads no row group that the file's
+  /// statistics rule out and returns only the rows for which the predicate is true. The result
+  /// is a scan of the same splits, schema and runtime filters; expressions above it reference
+  /// the result. The predicate references this node and is one term or terms joined by AND. A
+  /// term compares one column with one non-NULL literal of its type, on either side, or is
+  /// equalities of one column with literals joined by OR (an IN list). Column types: Int64,
+  /// Int32, Float64, Date32, String. Any other predicate, a node that is not a split scan, or a
+  /// scan that has a predicate returns ErrorCode::invalid_argument: state it as a filter().
+  /// @code{.cpp}
+  /// auto recent = scan->column(0).value().compare(sirius::Comparison::greater, *ten);
+  /// auto pruned = scan->scan_predicate(*recent);
+  /// if (!pruned) return std::unexpected(pruned.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> scan_predicate(
+    const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_scan_predicate(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
   }
 
   /// Reference the column at a zero-based position in this node's output. The
@@ -880,6 +943,28 @@ class PlanNode {
     }
   }
 
+  /// State the HAVING of the query on this partial aggregate: the result may leave out a group
+  /// for which `predicate`, over this node's columns, is not true, where it has every row of
+  /// the group in one batch of its input. The host states with it that no group has rows in two
+  /// files of the split scan under the aggregate, on any worker of its stage; the engine reads
+  /// from the footers which groups are whole in one row group, and every other group stays, so
+  /// the plan still merges the states and filters them. A node that is not a partial aggregate
+  /// with keys, one that has a HAVING, a predicate that is not Boolean, or one of another node
+  /// returns ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// auto kept = partial->having(*large);
+  /// if (!kept) return std::unexpected(kept.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> having(const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_aggregate_having(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// End a stage by sending this node's rows through exchange `exchange_id`, the number
   /// both ends of the exchange share. The stage is named after it: `S<exchange_id>`.
   /// The result is a terminal and cannot be the input of another node. A key out of range
@@ -949,13 +1034,20 @@ class PlanNode {
   /// (scan_parquet_splits()). A column that is not a key position, an id named twice, a wait
   /// other than FilterWait::never, which is stated on the scan end, or a filter on a left, a
   /// right semi, a right anti, a null-aware left anti or a right join, which build none,
-  /// returns ErrorCode::invalid_argument.
+  /// returns ErrorCode::invalid_argument. With a merge the workers of the join's stage merge
+  /// those filters; a merge without a filter or without build rows returns
+  /// ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, sirius::JoinType::inner, order_key, line_key);
   /// sirius::RuntimeFilter filters[] = {{7, 0}};
   /// auto filtering = orders->hash_join(
   ///   *lines, sirius::JoinType::inner, order_key, line_key, {.filters = filters});
+  /// auto merging = orders->hash_join(*lines,
+  ///                                  sirius::JoinType::inner,
+  ///                                  order_key,
+  ///                                  line_key,
+  ///                                  {.filters = filters, .merge = sirius::FilterMerge{40, 9}});
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> hash_join(
     const PlanNode& build,
@@ -968,7 +1060,10 @@ class PlanNode {
       return std::unexpected(Error{ErrorCode::invalid_argument, {}});
     try {
       const auto built = runtime_filters(options.filters);
-      const sirius_join_options stated{built.data(), built.size()};
+      const sirius_runtime_filter_merge merged{options.merge ? options.merge->exchange_id : 0,
+                                               options.merge ? options.merge->build_rows : 0};
+      const sirius_join_options stated{
+        built.data(), built.size(), options.merge ? &merged : nullptr};
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
       const auto status        = sirius_plan_hash_join(handle_,
@@ -985,6 +1080,45 @@ class PlanNode {
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error{ErrorCode::allocation_failure, {}});
     }
+  }
+
+  /// The count of the rows of this node, the probe side, that match each key of @p build: a
+  /// hash join that returns no pair. Its columns are the key column of @p build, then
+  /// @p count_name, an Int64 that is never NULL: for each value of the build key, NULL among
+  /// them, the number of pairs of a row of @p build and a row of this node whose keys are equal
+  /// and not NULL, 0 where no row of this node matches. Where the keys of @p build are distinct
+  /// that is each of its rows' key with the number of rows of this node that match it; a key
+  /// that several rows of @p build have may be in more than one row, whose counts add up to
+  /// that number. It is the count of this node's key by the build key over a right
+  /// hash_join(), from the join alone. The sides are not swapped, and the join builds no runtime
+  /// filter. Key spans that are not of one key each, a key out of range, keys of different
+  /// types, or a @p count_name that is empty or the key column's name returns
+  /// ErrorCode::invalid_argument.
+  /// @code{.cpp}
+  /// std::size_t order_customer[] = {0}, customer_key[] = {0};
+  /// auto counts = orders->hash_join_count(*customers, order_customer, customer_key, "c_count");
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> hash_join_count(
+    const PlanNode& build,
+    std::span<const std::size_t> probe_keys,
+    std::span<const std::size_t> build_keys,
+    std::string_view count_name) const noexcept
+  {
+    if (probe_keys.size() != build_keys.size())
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_hash_join_count(handle_,
+                                                    build.handle_,
+                                                    probe_keys.data(),
+                                                    build_keys.data(),
+                                                    probe_keys.size(),
+                                                    count_name.data(),
+                                                    count_name.size(),
+                                                    &result,
+                                                    &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
   }
 
   /// Inner nested-loop join of this node, the probe side, with @p build: each row of this node
@@ -1126,16 +1260,21 @@ class PlanNode {
   explicit PlanNode(sirius_plan_node* owned) noexcept : handle_(owned) {}
   static sirius_exchange c_exchange(const Exchange& exchange) noexcept
   {
-    return {
-      exchange.mode_, exchange.keys_.data(), exchange.keys_.size(), exchange.targets_.handle_};
+    return {exchange.mode_,
+            exchange.keys_.data(),
+            exchange.keys_.size(),
+            exchange.targets_.handle_,
+            exchange.shared_ ? 1u : 0u};
   }
   static std::vector<sirius_runtime_filter> runtime_filters(std::span<const RuntimeFilter> filters)
   {
     std::vector<sirius_runtime_filter> descriptors;
     descriptors.reserve(filters.size());
     for (const auto& filter : filters)
-      descriptors.push_back(
-        {filter.id, filter.column, static_cast<sirius_filter_wait>(filter.wait)});
+      descriptors.push_back({filter.id,
+                             filter.column,
+                             static_cast<sirius_filter_wait>(filter.wait),
+                             static_cast<std::uint32_t>(filter.scope)});
     return descriptors;
   }
   sirius_plan_node* handle_;

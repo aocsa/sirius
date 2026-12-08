@@ -16,9 +16,9 @@
 // states the exchange as its sink does:
 //
 //   { "op": "exchange_source", "exchange": 3, "columns": [...], "sender_set": "join",
-//     "mode": "hash", "keys": [0], "target_set": "final" }
+//     "mode": "hash", "keys": [0], "target_set": "final", "shared": true }
 //
-// "keys" is stated for a hash only.
+// "keys" is stated for a hash only, and "shared" where more than one source reads the exchange.
 // A runtime filter of a scan states "wait": "build" or "never", as without one.
 
 #pragma once
@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -195,17 +196,18 @@ inline sirius::Expression expression(yyjson_val* e, const sirius::PlanNode& inpu
 }
 
 /// The runtime filters of a scan or a join, whose @p column is "column" or "key"; none where
-/// the node has no "runtime_filters". A filter's "scope" is "stage", as without one.
+/// the node has no "runtime_filters". A filter's "scope" is "stage", as without one, or "query".
 /// A scan's filter states its "wait": "never", as without one, or "build"; a join's states none.
 inline std::vector<sirius::RuntimeFilter> runtime_filters(yyjson_val* n, const char* column)
 {
   std::vector<sirius::RuntimeFilter> filters;
   if (yyjson_obj_get(n, "runtime_filters") == nullptr) { return filters; }
   for (auto* filter : list(n, "runtime_filters")) {
+    auto scope = sirius::FilterScope::stage;
     if (yyjson_obj_get(filter, "scope") != nullptr) {
       auto const stated = text(filter, "scope");
       if (stated == "query") {
-        fail("a runtime filter of \"scope\": \"query\" is not supported");
+        scope = sirius::FilterScope::query;
       } else if (stated != "stage") {
         fail("unknown runtime filter scope '" + stated + "'");
       }
@@ -220,7 +222,7 @@ inline std::vector<sirius::RuntimeFilter> runtime_filters(yyjson_val* n, const c
       }
     }
     filters.push_back(
-      {static_cast<std::uint32_t>(number(filter, "id")), number(filter, column), wait});
+      {static_cast<std::uint32_t>(number(filter, "id")), number(filter, column), wait, scope});
   }
   return filters;
 }
@@ -251,28 +253,26 @@ inline sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     }
     auto const scan = ok(PlanNode::scan_parquet_splits(
       text(n, "table"), splits, schema_of(n), runtime_filters(n, "column")));
-    if (yyjson_obj_get(n, "predicate") != nullptr) {
-      fail("a scan's \"predicate\" is not supported");
-    }
-    return scan;
+    auto* predicate = yyjson_obj_get(n, "predicate");
+    return predicate ? ok(scan.scan_predicate(expression(predicate, scan))) : scan;
   }
   if (op == "exchange_source") {
-    auto* shared = yyjson_obj_get(n, "shared");
-    if (shared != nullptr && yyjson_get_bool(shared)) {
-      fail("an exchange source that states \"shared\" is not supported");
-    }
+    auto* shared        = yyjson_obj_get(n, "shared");
     auto const exchange = exchange_of(n, sets);
-    return ok(PlanNode::exchange_source(static_cast<std::uint32_t>(number(n, "exchange")),
-                                        schema_of(n),
-                                        exchange,
-                                        sets.at(text(n, "sender_set"))));
+    return ok(PlanNode::exchange_source(
+      static_cast<std::uint32_t>(number(n, "exchange")),
+      schema_of(n),
+      shared != nullptr && yyjson_get_bool(shared) ? exchange.shared() : exchange,
+      sets.at(text(n, "sender_set"))));
   }
   if (op == "join") {
     auto const probe      = node(member(n, "probe"), sets);
     auto const build      = node(member(n, "build"), sets);
     auto const probe_keys = positions(n, "probe_keys");
     auto const build_keys = positions(n, "build_keys");
-    if (text(n, "type") == "count") { fail("a join of \"type\": \"count\" is not supported"); }
+    if (text(n, "type") == "count") {
+      return ok(probe.hash_join_count(build, probe_keys, build_keys, text(n, "count")));
+    }
     static const std::map<std::string, JoinType> types{
       {"inner", JoinType::inner},
       {"left_semi", JoinType::left_semi},
@@ -283,11 +283,14 @@ inline sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
       {"right", JoinType::right}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
-    if (yyjson_obj_get(n, "filter_merge") != nullptr) {
-      fail("a join's \"filter_merge\" is not supported");
+    std::optional<FilterMerge> merge;
+    if (auto* merged = yyjson_obj_get(n, "filter_merge")) {
+      merge = FilterMerge{static_cast<std::uint32_t>(number(merged, "exchange")),
+                          number(merged, "build_rows")};
     }
     auto const filters = runtime_filters(n, "key");
-    return ok(probe.hash_join(build, type->second, probe_keys, build_keys, {.filters = filters}));
+    return ok(probe.hash_join(
+      build, type->second, probe_keys, build_keys, {.filters = filters, .merge = merge}));
   }
   if (op == "nested_loop_join") {
     return ok(node(member(n, "probe"), sets).nested_loop_join(node(member(n, "build"), sets)));
@@ -321,8 +324,9 @@ inline sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     auto const phase = phases.at(text(n, "phase"));
     auto const keys  = positions(n, "keys");
     auto const rows  = ok(input.aggregate(phase, keys, measures));
-    if (yyjson_obj_get(n, "having") != nullptr) {
-      fail("an aggregate's \"having\" is not supported");
+    // A partial aggregate's "having" reads the aggregate's own columns.
+    if (auto* having = yyjson_obj_get(n, "having")) {
+      return ok(rows.having(expression(having, rows)));
     }
     return rows;
   }
