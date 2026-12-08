@@ -139,6 +139,10 @@ struct top_n {
   std::vector<sort_key> keys;
   uint64_t limit;
 };
+struct filter_merge {
+  uint32_t exchange_id;
+  uint64_t build_rows;
+};
 struct hash_join {
   owner<sirius_plan_node> probe;
   owner<sirius_plan_node> build;
@@ -146,6 +150,7 @@ struct hash_join {
   std::vector<size_t> build_keys;
   sirius_join_type type;
   std::vector<runtime_filter> filters;
+  std::optional<filter_merge> merge = std::nullopt;
 };
 struct nested_loop_join {
   owner<sirius_plan_node> probe;

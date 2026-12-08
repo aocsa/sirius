@@ -602,7 +602,9 @@ enum {
  * names an id once. An inner and a left semi join build filters; a left outer join keeps the
  * probe rows without a match, so it builds none, and a right semi, a right anti and a
  * null-aware left anti join build none either: for the four filter_count is zero. filters may
- * be NULL when filter_count is zero.
+ * be NULL when filter_count is zero. Each worker builds a filter from the build input it reads:
+ * where an exchange hashed that input across the workers, state the join with
+ * sirius_plan_hash_join_merged().
  * @code{.c}
  * size_t order_key = 0, line_key = 0;
  * sirius_plan_node *joined = NULL;
@@ -620,6 +622,43 @@ SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                                   size_t filter_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** How a hash join merges the runtime filters it builds across the workers of its stage: each
+ * worker builds a filter of one size from its share of the build input, and every worker's
+ * scans apply the union. It is for a build input that an exchange hashed across the workers,
+ * where a worker's own filter lacks the keys of the others. exchange_id is the first of n
+ * exchange numbers the merge takes, n being the number of key positions the join's filters
+ * name; no exchange of the query and no other merge uses them. build_rows is the number of rows
+ * of the build input over all workers, which sizes the filters; every worker states the same
+ * merge.
+ */
+typedef struct sirius_runtime_filter_merge {
+  uint32_t exchange_id;
+  uint64_t build_rows;
+} sirius_runtime_filter_merge;
+/** sirius_plan_hash_join() whose runtime filters are merged across the workers of its stage, as
+ * merge states. With merge NULL it is sirius_plan_hash_join(). Otherwise filter_count and
+ * merge->build_rows are at least 1.
+ * @code{.c}
+ * size_t order_key = 0, line_key = 0;
+ * sirius_runtime_filter filter = {7, 0, SIRIUS_RUNTIME_FILTER_QUERY};
+ * sirius_runtime_filter_merge merge = {40, 1500000000};
+ * sirius_plan_node *joined = NULL;
+ * sirius_status status = sirius_plan_hash_join_merged(
+ *   lines, orders, SIRIUS_JOIN_INNER, &line_key, &order_key, 1, &filter, 1, &merge, &joined, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join_merged(const sirius_plan_node* probe,
+                                                         const sirius_plan_node* build,
+                                                         sirius_join_type type,
+                                                         const size_t* probe_keys,
+                                                         const size_t* build_keys,
+                                                         size_t key_count,
+                                                         const sirius_runtime_filter* filters,
+                                                         size_t filter_count,
+                                                         const sirius_runtime_filter_merge* merge,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Pair each row of the first input, the probe side, with each row of the second, the build
  * side: an inner nested-loop join without a condition. The output is the probe's columns, then
  * the build's, and their names are unique together. The two sides are not swapped. A condition

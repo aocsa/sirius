@@ -951,6 +951,18 @@ TEST_CASE("C++ runtime filters name a scan's columns and a join's keys", "[cpp_p
           "Unknown runtime filter flag");
   refused(lines.hash_join(orders, key, key, JoinType::inner, unknown_bit),
           "Unknown runtime filter flag");
+
+  // A join that merges its filters across the workers of its stage says so.
+  auto const merged =
+    lines.hash_join(orders, key, key, JoinType::inner, built, FilterMerge{40, 1'500'000'000})
+      .value();
+  CHECK(Plan::from_root(merged).value().describe().value().starts_with(
+    "HashJoin inner [l_orderkey] = build [o_orderkey] builds=[rf5:o_orderkey] "
+    "merge=x40 rows=1500000000\n"));
+  refused(lines.hash_join(orders, key, key, JoinType::inner, {}, FilterMerge{40, 9}),
+          "A filter merge needs a runtime filter of the join");
+  refused(lines.hash_join(orders, key, key, JoinType::inner, built, FilterMerge{40, 0}),
+          "A filter merge needs the number of build rows");
 }
 
 TEST_CASE("C++ division, LIKE and IS NOT NULL state the expressions of TPC-H query 14",

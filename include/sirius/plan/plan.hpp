@@ -137,6 +137,18 @@ struct RuntimeFilter {
   std::size_t column{};   ///< Zero-based scan column, or position in a join's key lists.
   std::uint32_t flags{};  ///< Zero, or SIRIUS_RUNTIME_FILTER_QUERY.
 };
+/// How a hash join merges the runtime filters it builds across the workers of its stage, for a
+/// build input that an exchange hashed across them: each worker builds a filter of one size
+/// from its share, and every worker's scans apply the union. The merge takes one exchange number
+/// for each key position the join's filters name, from exchange_id on; no exchange of the query
+/// and no other merge uses them. Every worker states the same merge.
+/// @code{.cpp}
+/// sirius::FilterMerge merge{40, 1'500'000'000};
+/// @endcode
+struct FilterMerge {
+  std::uint32_t exchange_id{};  ///< The first exchange number of the merge.
+  std::uint64_t build_rows{};   ///< Rows of the build input over all workers, at least 1.
+};
 
 class WorkerSet;
 /// One worker of a set, as WorkerSet::at() returns it: the worker an instance plan runs as.
@@ -925,7 +937,9 @@ class PlanNode {
   /// filter's column, for the scans of this node that name the same id
   /// (scan_parquet_splits()). A column that is not a key position, an id named twice, or a
   /// filter on a left outer, a right semi, a right anti or a null-aware left anti join, which
-  /// build none, returns ErrorCode::invalid_argument.
+  /// build none, returns ErrorCode::invalid_argument. With @p merge the workers of the join's
+  /// stage merge those filters; a merge without a filter or without build rows returns
+  /// ErrorCode::invalid_argument.
   /// @code{.cpp}
   /// std::size_t order_key[] = {0}, line_key[] = {0};
   /// auto joined = orders->hash_join(*lines, order_key, line_key);
@@ -933,30 +947,36 @@ class PlanNode {
   /// sirius::RuntimeFilter filters[] = {{7, 0}};
   /// auto filtering =
   ///   orders->hash_join(*lines, order_key, line_key, sirius::JoinType::inner, filters);
+  /// auto merging = orders->hash_join(
+  ///   *lines, order_key, line_key, sirius::JoinType::inner, filters, sirius::FilterMerge{40, 9});
   /// @endcode
   [[nodiscard]] std::expected<PlanNode, Error> hash_join(
     const PlanNode& build,
     std::span<const std::size_t> probe_keys,
     std::span<const std::size_t> build_keys,
     JoinType type                          = JoinType::inner,
-    std::span<const RuntimeFilter> filters = {}) const noexcept
+    std::span<const RuntimeFilter> filters = {},
+    std::optional<FilterMerge> merge       = std::nullopt) const noexcept
   {
     if (probe_keys.size() != build_keys.size())
       return std::unexpected(Error{ErrorCode::invalid_argument, {}});
     try {
-      const auto built         = runtime_filters(filters);
+      const auto built = runtime_filters(filters);
+      const sirius_runtime_filter_merge merged{merge ? merge->exchange_id : 0,
+                                               merge ? merge->build_rows : 0};
       sirius_plan_node* result = nullptr;
       sirius_error* diagnostic = nullptr;
-      const auto status        = sirius_plan_hash_join(handle_,
-                                                build.handle_,
-                                                static_cast<sirius_join_type>(type),
-                                                probe_keys.data(),
-                                                build_keys.data(),
-                                                probe_keys.size(),
-                                                built.data(),
-                                                built.size(),
-                                                &result,
-                                                &diagnostic);
+      const auto status        = sirius_plan_hash_join_merged(handle_,
+                                                       build.handle_,
+                                                       static_cast<sirius_join_type>(type),
+                                                       probe_keys.data(),
+                                                       build_keys.data(),
+                                                       probe_keys.size(),
+                                                       built.data(),
+                                                       built.size(),
+                                                       merge ? &merged : nullptr,
+                                                       &result,
+                                                       &diagnostic);
       if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
       return PlanNode(result);
     } catch (const std::bad_alloc&) {

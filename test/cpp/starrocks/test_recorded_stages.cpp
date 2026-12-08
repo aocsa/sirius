@@ -40,6 +40,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -262,8 +263,13 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
       {"null_aware_left_anti", JoinType::null_aware_left_anti}};
     auto const type = types.find(text(n, "type"));
     if (type == types.end()) { fail("unknown join type '" + text(n, "type") + "'"); }
-    return ok(
-      probe.hash_join(build, probe_keys, build_keys, type->second, runtime_filters(n, "key")));
+    std::optional<FilterMerge> merge;
+    if (auto* merged = yyjson_obj_get(n, "filter_merge")) {
+      merge = FilterMerge{static_cast<std::uint32_t>(number(merged, "exchange")),
+                          number(merged, "build_rows")};
+    }
+    return ok(probe.hash_join(
+      build, probe_keys, build_keys, type->second, runtime_filters(n, "key"), merge));
   }
   if (op == "nested_loop_join") {
     return ok(node(member(n, "probe"), sets).nested_loop_join(node(member(n, "build"), sets)));

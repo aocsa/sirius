@@ -1774,6 +1774,42 @@ TEST_CASE("C runtime filters name a scan's columns and a join's keys", "[public_
   CHECK(join(SIRIUS_JOIN_INNER, unknown_flag, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "Unknown runtime filter flag");
 
+  // A join that merges its filters across the workers of its stage says so.
+  auto merged_join = [&](const sirius_runtime_filter* filters,
+                         size_t count,
+                         const sirius_runtime_filter_merge* merge,
+                         sirius_error** error = nullptr) {
+    sirius_plan_node* out = nullptr;
+    auto status           = sirius_plan_hash_join_merged(filtered.get(),
+                                               build.get(),
+                                               SIRIUS_JOIN_INNER,
+                                               &keys,
+                                               &keys,
+                                               1,
+                                               filters,
+                                               count,
+                                               merge,
+                                               &out,
+                                               error);
+    return std::pair{status, node_handle(out, sirius_plan_node_release)};
+  };
+  const sirius_runtime_filter_merge merge = {40, 1500000000};
+  auto [merged_status, merged]            = merged_join(built_for_query, 1, &merge);
+  REQUIRE(merged_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(plan(merged.get()).get()))
+          .starts_with("HashJoin inner [l_orderkey] = build [o_orderkey] "
+                       "builds=[rf5@query:o_orderkey] merge=x40 rows=1500000000\n"));
+  // Without a merge it is sirius_plan_hash_join().
+  auto [plain_status, plain] = merged_join(built, 1, nullptr);
+  REQUIRE(plain_status == SIRIUS_SUCCESS);
+  CHECK(std::string(sirius_plan_describe(plan(plain.get()).get())) ==
+        std::string(sirius_plan_describe(plan(inner.get()).get())));
+  CHECK(merged_join(nullptr, 0, &merge, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A filter merge needs a runtime filter of the join");
+  const sirius_runtime_filter_merge no_rows = {40, 0};
+  CHECK(merged_join(built, 1, &no_rows, &error).first == SIRIUS_INVALID_ARGUMENT);
+  CHECK(message(error) == "A filter merge needs the number of build rows");
+
   // A left outer join returns the probe rows without a match, which a filter would drop.
   CHECK(join(SIRIUS_JOIN_LEFT_OUTER, built, 1, &error).first == SIRIUS_INVALID_ARGUMENT);
   CHECK(message(error) == "A left outer join builds no runtime filter");

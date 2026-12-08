@@ -288,6 +288,34 @@ pub const SIRIUS_JOIN_RIGHT_SEMI: _bindgen_ty_11 = 4;
 pub const SIRIUS_JOIN_RIGHT_ANTI: _bindgen_ty_11 = 5;
 pub const SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI: _bindgen_ty_11 = 6;
 pub type _bindgen_ty_11 = ::core::ffi::c_uint;
+/** How a hash join merges the runtime filters it builds across the workers of its stage: each
+ worker builds a filter of one size from its share of the build input, and every worker's
+ scans apply the union. It is for a build input that an exchange hashed across the workers,
+ where a worker's own filter lacks the keys of the others. exchange_id is the first of n
+ exchange numbers the merge takes, n being the number of key positions the join's filters
+ name; no exchange of the query and no other merge uses them. build_rows is the number of rows
+ of the build input over all workers, which sizes the filters; every worker states the same
+ merge.*/
+#[repr(C)]
+pub struct sirius_runtime_filter_merge {
+    pub exchange_id: u32,
+    pub build_rows: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of sirius_runtime_filter_merge",
+    ][::core::mem::size_of::<sirius_runtime_filter_merge>() - 16usize];
+    [
+        "Alignment of sirius_runtime_filter_merge",
+    ][::core::mem::align_of::<sirius_runtime_filter_merge>() - 8usize];
+    [
+        "Offset of field: sirius_runtime_filter_merge::exchange_id",
+    ][::core::mem::offset_of!(sirius_runtime_filter_merge, exchange_id) - 0usize];
+    [
+        "Offset of field: sirius_runtime_filter_merge::build_rows",
+    ][::core::mem::offset_of!(sirius_runtime_filter_merge, build_rows) - 8usize];
+};
 /** Borrowed descriptor of one sort key: a zero-based input column, its direction, and where
  its NULLs go. descending and nulls_first are exactly 0 or 1.*/
 #[repr(C)]
@@ -893,7 +921,9 @@ unsafe extern "C" {
  names an id once. An inner and a left semi join build filters; a left outer join keeps the
  probe rows without a match, so it builds none, and a right semi, a right anti and a
  null-aware left anti join build none either: for the four filter_count is zero. filters may
- be NULL when filter_count is zero.
+ be NULL when filter_count is zero. Each worker builds a filter from the build input it reads:
+ where an exchange hashed that input across the workers, state the join with
+ sirius_plan_hash_join_merged().
  ```c
  size_t order_key = 0, line_key = 0;
  sirius_plan_node *joined = NULL;
@@ -909,6 +939,30 @@ unsafe extern "C" {
         key_count: usize,
         filters: *const sirius_runtime_filter,
         filter_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** sirius_plan_hash_join() whose runtime filters are merged across the workers of its stage, as
+ merge states. With merge NULL it is sirius_plan_hash_join(). Otherwise filter_count and
+ merge->build_rows are at least 1.
+ ```c
+ size_t order_key = 0, line_key = 0;
+ sirius_runtime_filter filter = {7, 0, SIRIUS_RUNTIME_FILTER_QUERY};
+ sirius_runtime_filter_merge merge = {40, 1500000000};
+ sirius_plan_node *joined = NULL;
+ sirius_status status = sirius_plan_hash_join_merged(
+   lines, orders, SIRIUS_JOIN_INNER, &line_key, &order_key, 1, &filter, 1, &merge, &joined, NULL);
+ ```*/
+    pub fn sirius_plan_hash_join_merged(
+        probe: *const sirius_plan_node,
+        build: *const sirius_plan_node,
+        type_: sirius_join_type,
+        probe_keys: *const usize,
+        build_keys: *const usize,
+        key_count: usize,
+        filters: *const sirius_runtime_filter,
+        filter_count: usize,
+        merge: *const sirius_runtime_filter_merge,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;

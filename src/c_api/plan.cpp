@@ -299,7 +299,10 @@ std::string node_text(const sirius_plan_node& node,
            (value->filters.empty()
               ? ""
               : " builds=[" +
-                  filters_text(*value->build->schema, value->filters, &value->build_keys) + "]");
+                  filters_text(*value->build->schema, value->filters, &value->build_keys) + "]") +
+           (value->merge ? " merge=x" + std::to_string(value->merge->exchange_id) +
+                             " rows=" + std::to_string(value->merge->build_rows)
+                         : "");
   }
   if (std::holds_alternative<nested_loop_join>(node.value)) { return "NestedLoopJoin inner"; }
   const auto& value = std::get<aggregate>(node.value);
@@ -942,6 +945,30 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                                     sirius_plan_node** out_node,
                                     sirius_error** out_error) noexcept
 {
+  return sirius_plan_hash_join_merged(probe,
+                                      build,
+                                      type,
+                                      probe_keys,
+                                      build_keys,
+                                      key_count,
+                                      filters,
+                                      filter_count,
+                                      nullptr,
+                                      out_node,
+                                      out_error);
+}
+sirius_status sirius_plan_hash_join_merged(const sirius_plan_node* probe,
+                                           const sirius_plan_node* build,
+                                           sirius_join_type type,
+                                           const size_t* probe_keys,
+                                           const size_t* build_keys,
+                                           size_t key_count,
+                                           const sirius_runtime_filter* filters,
+                                           size_t filter_count,
+                                           const sirius_runtime_filter_merge* merge,
+                                           sirius_plan_node** out_node,
+                                           sirius_error** out_error) noexcept
+{
   return create(out_node, out_error, [&] {
     require(probe && build, "Join input is NULL");
     require(!is_terminal(*probe) && !is_terminal(*build), "A terminal node cannot be an input");
@@ -969,6 +996,11 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* probe,
                     {},
                     type,
                     runtime_filters_of(filters, filter_count, key_count)};
+    if (merge) {
+      require(filter_count, "A filter merge needs a runtime filter of the join");
+      require(merge->build_rows, "A filter merge needs the number of build rows");
+      value.merge = filter_merge{merge->exchange_id, merge->build_rows};
+    }
     const auto& left  = probe->schema->fields;
     const auto& right = build->schema->fields;
     for (size_t i = 0; i < key_count; ++i) {
