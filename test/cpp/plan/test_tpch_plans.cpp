@@ -5606,6 +5606,89 @@ TEST_CASE("TPC-H query 17 as stages on 4 workers returns DuckDB's row", "[plan][
              expected);
 }
 
+TEST_CASE("TPC-H query 17 on 4 workers reads the lines of its parts from one exchange twice",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  // lineitem is scanned and joined with the brand's parts one time, and its lines are hashed on
+  // the part key. Each of the 4 joins reads that exchange twice: for the averages by part, which
+  // it has whole, and for the lines it joins with them.
+  auto const part_scans = WorkerSet::create("part", 4).value();
+  auto const line_joins = WorkerSet::create("lineitem", 4).value();
+  auto const joins      = WorkerSet::create("join", 4).value();
+  auto const root       = WorkerSet::create("root", 1).value();
+  std::vector<stage> stages;
+  std::optional<Schema> parts;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_part({share_of(tpch().part(), worker, 4)}, false);
+    parts           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S1",
+                             part_scans.at(worker),
+                             rows.exchange_sink(3, Exchange::broadcast(line_joins), "S2").value())
+         .value(),
+       worker,
+       false});
+  }
+  std::optional<Schema> lines;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const rows = q17_lineitem({share_of(tpch().lineitem(), worker, 4)},
+                                   PlanNode::exchange_source(3, *parts, part_scans, "S1").value());
+    lines           = rows.schema();
+    stages.push_back(
+      {Plan::create_instance("S2",
+                             line_joins.at(worker),
+                             rows.exchange_sink(6, Exchange::hash({0}, joins), "S3").value())
+         .value(),
+       worker,
+       true});
+  }
+  std::size_t key[] = {0};
+  Measure average[] = {{AggregateFunction::avg, 1, "avg_quantity"}};
+  std::optional<Schema> states;
+  for (worker_t worker = 0; worker < 4; ++worker) {
+    auto const read = [&] {
+      return PlanNode::exchange_source(6, *lines, line_joins, "S2", true).value();
+    };
+    auto const partial =
+      q17_partial(read(), read().aggregate(AggregatePhase::partial, key, average).value());
+    states = partial.schema();
+    stages.push_back(
+      {Plan::create_instance(
+         "S3", joins.at(worker), partial.exchange_sink(20, Exchange::gather(root), "S4").value())
+         .value(),
+       worker,
+       true});
+  }
+  auto const result = q17_final(PlanNode::exchange_source(20, *states, joins, "S3").value());
+  stages.push_back(
+    {Plan::create_instance("S4", root.at(0), result.output("result").value()).value(), 1, true});
+
+  REQUIRE(stages.size() == 13);
+  auto const join_text = stages[8].plan.describe().value();
+  INFO(join_text);
+  CHECK(
+    join_text.contains("            ├─ ExchangeSource x6 <- S2 senders=[lineitem#0..3] shared\n"));
+  CHECK(join_text.contains(
+    "                  └─ Aggregate partial keys=[l_partkey] measures=[avg(l_quantity)]\n"
+    "                     └─ ExchangeSource x6 <- S2 senders=[lineitem#0..3] shared\n"));
+  // One scan of lineitem per worker.
+  CHECK(std::ranges::count_if(stages, [](const stage& one) {
+          return one.plan.describe().value().contains("Scan lineitem");
+        }) == 4);
+
+  auto const expected = q17_expected();
+  REQUIRE(expected.size() == 1);
+  REQUIRE_FALSE(expected[0][0].IsNull());
+  check_rows(
+    run_stages(
+      stages,
+      4,
+      {{"part", {0, 1, 2, 3}}, {"lineitem", {0, 1, 2, 3}}, {"join", {0, 1, 2, 3}}, {"root", {1}}},
+      173),
+    expected);
+}
+
 TEST_CASE("TPC-H query 9 as stages on 4 workers returns DuckDB's rows", "[plan][tpch_plan]")
 {
   using namespace sirius;
