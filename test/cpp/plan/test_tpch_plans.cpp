@@ -272,8 +272,11 @@ std::vector<T> operator_types(const sirius::op::sirius_physical_operator& root)
 constexpr std::int32_t k1994 = 8766;  // 1994-01-01
 constexpr std::int32_t k1995 = 9131;  // 1995-01-01
 
-/// The sum of query 6 over @p splits of lineitem, in @p phase.
-sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::AggregatePhase phase)
+/// The sum of query 6 over @p splits of lineitem, in @p phase. Its predicate is a filter above
+/// the scan, or with @p in_scan the scan's own.
+sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits,
+                        sirius::AggregatePhase phase,
+                        bool in_scan = false)
 {
   using namespace sirius;
   Field columns[] = {{"l_extendedprice", DataType::float64, true},
@@ -296,7 +299,7 @@ sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::Aggregate
                 .value()
                 .and_(scan.column(2).value().compare(Comparison::less, number(24)).value())
                 .value();
-  auto rows                 = scan.filter(kept).value();
+  auto rows = in_scan ? scan.scan_predicate(kept).value() : scan.filter(kept).value();
   NamedExpression revenue[] = {
     {"revenue", rows.column(0).value().multiply(rows.column(1).value()).value()}};
   Measure sum[] = {{AggregateFunction::sum, 0, "revenue"}};
@@ -304,9 +307,9 @@ sirius::PlanNode q6_sum(std::vector<sirius::ScanSplit> splits, sirius::Aggregate
 }
 
 /// What every scan worker of query 6 computes: the partial sum of its share of lineitem.
-sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits)
+sirius::PlanNode q6_partial(std::vector<sirius::ScanSplit> splits, bool in_scan = false)
 {
-  return q6_sum(std::move(splits), sirius::AggregatePhase::partial);
+  return q6_sum(std::move(splits), sirius::AggregatePhase::partial, in_scan);
 }
 
 sirius::PlanNode q6_final(const sirius::PlanNode& states)
@@ -3671,6 +3674,80 @@ TEST_CASE("a lowered stage of TPC-H query 6 has the operators its plan names", "
     CHECK(lower_instance_plan(*merged.c_plan(), bindings).spec.inputs.contains(1));
   }
   con.Rollback();
+}
+
+TEST_CASE("TPC-H query 6 with its predicate in the scan returns the row of the filter form",
+          "[plan][tpch_plan]")
+{
+  using namespace sirius;
+  auto const scans = WorkerSet::create("scan", 4).value();
+  auto const root  = WorkerSet::create("root", 1).value();
+  // The stages of query 6 on 4 workers, with the predicate above each scan or in it.
+  auto stages_of = [&](bool in_scan) {
+    std::vector<stage> stages;
+    std::optional<Schema> states;
+    for (worker_t worker = 0; worker < 4; ++worker) {
+      auto const partial = q6_partial({share_of(tpch().lineitem(), worker, 4)}, in_scan);
+      states             = partial.schema();
+      auto const sink    = partial.exchange_sink(1, Exchange::gather(root), "S2").value();
+      stages.push_back(
+        {Plan::create_instance("S1", scans.at(worker), sink).value(), worker, false});
+    }
+    auto const merged =
+      q6_final(PlanNode::exchange_source(1, *states, scans, "S1").value()).output("result").value();
+    stages.push_back({Plan::create_instance("S2", root.at(0), merged).value(), 2, true});
+    return stages;
+  };
+  auto const filtered = stages_of(false);
+  auto const pruned   = stages_of(true);
+
+  auto const text = pruned[0].plan.describe().value();
+  INFO(text);
+  CHECK(text.contains(
+    "      └─ Scan lineitem [l_extendedprice, l_discount, l_quantity, l_shipdate]  "
+    "shards=explicit_splits where=[l_shipdate >= date '1994-01-01' AND "
+    "l_shipdate < date '1995-01-01' AND l_discount >= 0.05 AND l_discount <= 0.07 AND "
+    "l_quantity < 24]\n"));
+  CHECK_FALSE(text.contains("Filter("));
+
+  auto con = engine_connection();
+  {
+    loopback_workers ranks(
+      4,
+      *con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state")
+         ->get_memory_manager()
+         .get_memory_space(cucascade::memory::Tier::GPU, 0));
+    instance_bindings bindings;
+    bindings.worker_ranks = {{"scan", {0, 1, 2, 3}}, {"root", {1}}};
+    bindings.service      = ranks.all[0].service;
+    bindings.query        = 65;
+    con.BeginTransaction();
+    {
+      // The scan drops the rows itself: no FILTER is over it.
+      auto const body =
+        lower_instance_plan(*pruned[0].plan.c_plan(), bindings).spec.operators(*con.context);
+      CHECK(operator_types(*body) ==
+            std::vector{T::UNGROUPED_AGGREGATE, T::PROJECTION, T::GPU_SCAN});
+    }
+    con.Rollback();
+  }
+
+  const std::map<std::string, std::vector<worker_t>> worker_ranks{{"scan", {0, 1, 2, 3}},
+                                                                  {"root", {2}}};
+  auto const expected = run_stages(filtered, 4, worker_ranks, 66);
+  REQUIRE(expected.size() == 1);
+  CHECK(expected[0][0].GetValue<double>() == Catch::Approx(q6_expected()).epsilon(1e-9));
+  check_rows(run_stages(pruned, 4, worker_ranks, 67), expected);
+
+  // On one worker, with the whole file in one split.
+  auto const whole = q6_final(q6_partial({share_of(tpch().lineitem(), 0, 1)}, true));
+  std::vector<stage> one;
+  one.push_back({Plan::create_instance(
+                   "S1", WorkerSet::create("all", 1).value().at(0), whole.output("result").value())
+                   .value(),
+                 0,
+                 false});
+  check_rows(run_stages(one, 1, {}, 68), expected);
 }
 
 TEST_CASE("a lowered scan predicate keeps the rows that a filter above the scan keeps",
