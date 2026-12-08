@@ -241,8 +241,10 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
     for (auto* split : list(n, "splits")) {
       splits.push_back({text(split, "path"), number(split, "offset"), number(split, "length")});
     }
-    return ok(PlanNode::scan_parquet_splits(
+    auto const scan = ok(PlanNode::scan_parquet_splits(
       text(n, "table"), splits, schema_of(n), runtime_filters(n, "column")));
+    auto* predicate = yyjson_obj_get(n, "predicate");
+    return predicate ? ok(scan.scan_predicate(expression(predicate, scan))) : scan;
   }
   if (op == "exchange_source") {
     return ok(PlanNode::exchange_source(static_cast<std::uint32_t>(number(n, "exchange")),

@@ -40,6 +40,10 @@ files' ranges of it, from the column statistics, do not touch). With whole files
 puts every row of one value on one worker, which a `single` aggregate on the column over the
 scan needs, so it refuses a table that is cut. It needs the duckdb module (`pixi run python3`).
 
+A scan may state "predicate": an expression over its columns, which the scan applies itself
+in place of a filter above it. The plan API takes comparisons of a column with a literal and
+IN lists, joined by "and", and refuses the rest.
+
 The script stops with a message on a field, node or expression it does not know, and on:
 
 - a fragment without workers or with one process twice, or two fragments of one name;
@@ -78,7 +82,7 @@ import sys
 NODES = {
     "scan": (
         {"table", "columns"},
-        {"runtime_filters", "splits", "disjoint_files_on"},
+        {"runtime_filters", "splits", "disjoint_files_on", "predicate"},
     ),
     "exchange_source": ({"exchange", "columns"}, set()),
     "join": (
@@ -243,6 +247,8 @@ class Fragment:
         if op == "scan":
             where = f"{where} {n['table']}"
             width = len(n["columns"])
+            if "predicate" in n:
+                expression(n["predicate"], width, where)
             filters = set()
             for applied in n.get("runtime_filters", []):
                 fields(applied, f"{where}: runtime filter", {"id", "column"}, {"scope"})
