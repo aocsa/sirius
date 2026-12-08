@@ -27,7 +27,9 @@ less what differs per worker or follows from the rest, which the script writes:
 
 - a scan's "splits": the `*.parquet` files of <data root>/<table>, in the order of their names
   with the numbers in them compared as numbers, are dealt to the fragment's workers in turn,
-  each file whole. A scan that states "splits" itself gives one list per worker instead.
+  each file whole. A table with fewer files than the fragment has workers is cut instead: each
+  worker gets one byte range of every file, and a scan reads the row groups that start in its
+  range. A scan that states "splits" itself gives one list per worker instead.
 - an exchange source's "sender_set" and "sender_stage": the fragment that sends on its exchange.
 - a sink's "receiver_stage": its "target_set". "mode" is "hash" (with "keys"), "gather" or
   "broadcast".
@@ -36,7 +38,7 @@ A scan may state "disjoint_files_on": an integer column. The script then reads t
 every file of the table and stops unless no value of that column can be in two files (the
 files' ranges of it, from the column statistics, do not touch). With whole files dealt, that
 puts every row of one value on one worker, which a `single` aggregate on the column over the
-scan needs. It needs the duckdb module (`pixi run python3`).
+scan needs, so it refuses a table that is cut. It needs the duckdb module (`pixi run python3`).
 
 The script stops with a message on a field, node or expression it does not know, and on:
 
@@ -59,7 +61,7 @@ The script stops with a message on a field, node or expression it does not know,
 - a join that builds a filter of the query without a "filter_merge" on more than one worker,
   from a build input that is, under filters and projections, a hash exchange: each worker's
   filter would hold its share of the keys only;
-- a table with fewer files than the fragment has workers.
+- a table without files, or with a file of fewer bytes than the fragment has workers.
 
 Types are left to the plan API: the `[stage_check]` test of test_recorded_stages.cpp builds
 every stage file of a folder without running it.
@@ -366,11 +368,29 @@ class Fragment:
                 for part in re.split(r"(\d+)", os.path.basename(path))
             ],
         )
-        if len(files) < len(self.workers):
-            die(
-                f"{where}: {folder} has {len(files)} Parquet file(s) for "
-                f"{len(self.workers)} worker(s)"
-            )
+        if not files:
+            die(f"{where}: {folder} has no Parquet file")
+        count = len(self.workers)
+        if len(files) < count:
+            if "disjoint_files_on" in scan:
+                die(
+                    f"{where}: 'disjoint_files_on' needs whole files, and {folder} has "
+                    f"{len(files)} for {count} workers"
+                )
+            sizes = {path: os.path.getsize(path) for path in files}
+            if min(sizes.values()) < count:
+                die(f"{where}: a file of {folder} has fewer than {count} bytes")
+            return [
+                [
+                    {
+                        "path": path,
+                        "offset": size * worker // count,
+                        "length": size * (worker + 1) // count - size * worker // count,
+                    }
+                    for path, size in sizes.items()
+                ]
+                for worker in range(count)
+            ]
         if "disjoint_files_on" in scan:
             check_disjoint(files, scan["disjoint_files_on"], where)
         return [
