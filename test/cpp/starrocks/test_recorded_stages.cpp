@@ -309,7 +309,12 @@ sirius::PlanNode node(yyjson_val* n, const worker_sets& sets)
                                                               {"single", AggregatePhase::single}};
     auto const phase = phases.at(text(n, "phase"));
     auto const keys  = positions(n, "keys");
-    return ok(input.aggregate(phase, keys, measures));
+    auto const rows  = ok(input.aggregate(phase, keys, measures));
+    // A partial aggregate's "having" reads the aggregate's own columns.
+    if (auto* having = yyjson_obj_get(n, "having")) {
+      return ok(rows.having(expression(having, rows)));
+    }
+    return rows;
   }
   if (op == "sort" || op == "top_n") {
     std::vector<SortKey> keys;

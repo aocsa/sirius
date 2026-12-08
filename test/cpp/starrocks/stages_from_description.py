@@ -44,6 +44,12 @@ A scan may state "predicate": an expression over its columns, which the scan app
 in place of a filter above it. The plan API takes comparisons of a column with a literal and
 IN lists, joined by "and", and refuses the rest.
 
+A partial aggregate may state "having": the query's HAVING, a predicate over the aggregate's own
+output, the keys and then the states. The aggregate drops the groups that it knows whole and that
+fail it; the fragment that merges the states still filters them. One of its keys is then the
+"disjoint_files_on" column of the scan it reads, through filters and columns that a project
+passes on: no group is in two files.
+
 The script stops with a message on a field, node or expression it does not know, and on:
 
 - a fragment without workers or with one process twice, or two fragments of one name;
@@ -59,6 +65,8 @@ The script stops with a message on a field, node or expression it does not know,
   `"scope": "query"`: the scan's fragment may then send, through one or more exchanges, into
   the probe input of the join's fragment, and every fragment on that way has the join's workers;
 - a join of type "count" without a "count", the name of its count, or a "count" on any other;
+- a "having" on an aggregate that is not partial, or none of whose keys is the
+  "disjoint_files_on" column of the scan it reads;
 - a join's "filter_merge" without a runtime filter, or one whose numbers, "exchange" and one
   more for each further key position its filters name, are an exchange of the description,
   another merge's or the runner's 1000;
@@ -92,7 +100,7 @@ NODES = {
     "nested_loop_join": ({"probe", "build"}, set()),
     "filter": ({"input", "predicate"}, set()),
     "project": ({"input", "columns"}, set()),
-    "aggregate": ({"input", "phase", "keys", "measures"}, set()),
+    "aggregate": ({"input", "phase", "keys", "measures"}, {"having"}),
     "sort": ({"input", "keys"}, set()),
     "top_n": ({"input", "keys", "limit"}, set()),
 }
@@ -161,6 +169,19 @@ def scope(filter_end, where):
     if filter_end.get("scope", "stage") not in ("stage", "query"):
         die(f"{where}: 'scope' is not one of stage, query")
     return filter_end.get("scope") == "query"
+
+
+def scan_column(n, index):
+    """The scan, and its column, that column `index` of `n` is, through filters and the columns
+    that a project passes on; None where it is no such column."""
+    while n["op"] in ("filter", "project"):
+        if n["op"] == "project":
+            e = n["columns"][index]["expr"]
+            if e["e"] != "col":
+                return None
+            index = e["index"]
+        n = n["input"]
+    return (n, index) if n["op"] == "scan" else None
 
 
 def expression(e, width, where):
@@ -337,6 +358,19 @@ class Fragment:
                 # A partial average is two states, its sum and its count.
                 states += 2 if measure["fn"] == "avg" and n["phase"] == "partial" else 1
             width = len(n["keys"]) + states
+            if "having" in n:
+                expression(n["having"], width, f"{where}: having")
+                sources = [scan_column(n["input"], key) for key in n["keys"]]
+                if n["phase"] != "partial" or not any(
+                    source
+                    and source[0].get("disjoint_files_on")
+                    == source[0]["columns"][source[1]]["name"]
+                    for source in sources
+                ):
+                    die(
+                        f"{where}: 'having' is for a partial aggregate, one of whose keys is "
+                        "the 'disjoint_files_on' column of the scan it reads"
+                    )
         else:
             for key in n["keys"]:
                 fields(key, f"{where}: key", {"column", "desc", "nulls_first"})
