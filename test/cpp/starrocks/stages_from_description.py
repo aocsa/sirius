@@ -49,7 +49,15 @@ The script stops with a message on a field, node or expression it does not know,
   measure or a runtime filter, and an exchange source whose columns are not as many as its
   sender's;
 - a runtime filter that a scan applies and no inner or left semi join above it, through probe
-  inputs, builds, or the reverse;
+  inputs, builds, or the reverse. The two are in one fragment, unless both state
+  `"scope": "query"`: the scan's fragment may then send, through one or more exchanges, into
+  the probe input of the join's fragment, and every fragment on that way has the join's workers;
+- a join's "filter_merge" without a runtime filter, or one whose numbers, "exchange" and one
+  more for each further key position its filters name, are an exchange of the description,
+  another merge's or the runner's 1000;
+- a join that builds a filter of the query without a "filter_merge" on more than one worker,
+  from a build input that is, under filters and projections, a hash exchange: each worker's
+  filter would hold its share of the keys only;
 - a table with fewer files than the fragment has workers.
 
 Types are left to the plan API: the `[stage_check]` test of test_recorded_stages.cpp builds
@@ -72,7 +80,7 @@ NODES = {
     "exchange_source": ({"exchange", "columns"}, set()),
     "join": (
         {"type", "probe", "build", "probe_keys", "build_keys"},
-        {"runtime_filters"},
+        {"runtime_filters", "filter_merge"},
     ),
     "nested_loop_join": ({"probe", "build"}, set()),
     "filter": ({"input", "predicate"}, set()),
@@ -138,6 +146,13 @@ def position(value, width, where):
         die(f"{where}: column {value!r} is not one of the input's {width}")
 
 
+def scope(filter_end, where):
+    """Whether the runtime filter end is of the query, not of its fragment."""
+    if filter_end.get("scope", "stage") not in ("stage", "query"):
+        die(f"{where}: 'scope' is not one of stage, query")
+    return filter_end.get("scope") == "query"
+
+
 def expression(e, width, where):
     where = f"{where}: {kind(e, where, 'e', EXPRESSIONS)}"
     operands, others = EXPRESSIONS[e["e"]]
@@ -149,8 +164,10 @@ def expression(e, width, where):
 
 
 class Fragment:
-    def __init__(self, description, data_root):
+    def __init__(self, description, data_root, sent):
+        """`sent` is the fragment that sends on each exchange, of those listed before."""
         fields(description, "a fragment", {"name", "workers", "root", "terminal"})
+        self.sent = sent
         self.name = description["name"]
         self.workers = description["workers"]
         self.root = description["root"]
@@ -169,14 +186,21 @@ class Fragment:
         self.sources = []
         # The splits of each scan of the tree, one list per worker.
         self.splits = {}
+        # The exchange numbers of each join's filter merge: the first, and how many.
+        self.merges = []
         self.width, filters = self.node(self.root, f"fragment {self.name}")
-        if filters:
-            die(
-                f"fragment {self.name}: no join builds runtime filter {min(filters)}, "
-                "which a scan applies"
-            )
         end = f"fragment {self.name}: terminal"
-        if kind(self.terminal, end, "kind", ("output", "exchange_sink")) == "output":
+        is_output = (
+            kind(self.terminal, end, "kind", ("output", "exchange_sink")) == "output"
+        )
+        # A filter of the query can be built by a join of a fragment this one sends to.
+        self.open_filters = {id for of_query, id in filters if of_query}
+        if len(filters) > len(self.open_filters) or (is_output and filters):
+            die(
+                f"fragment {self.name}: no join builds runtime filter "
+                f"{min(filters)[1]}, which a scan applies"
+            )
+        if is_output:
             fields(self.terminal, end, {"kind", "name"})
             return
         hashed = (
@@ -204,8 +228,9 @@ class Fragment:
             position(key, self.width, end)
 
     def node(self, n, where):
-        """The number of columns of `n`'s output, and the ids of the runtime filters that the
-        scans under it apply and no join under it builds."""
+        """The number of columns of `n`'s output, and the runtime filters that the scans under
+        it apply and no join under it builds: whether each is of the query, and its id.
+        """
         op = kind(n, where, "op", NODES)
         where = f"{where}: {op}"
         fields(n, where, {"op"} | NODES[op][0], NODES[op][1])
@@ -214,14 +239,23 @@ class Fragment:
             width = len(n["columns"])
             filters = set()
             for applied in n.get("runtime_filters", []):
-                fields(applied, f"{where}: runtime filter", {"id", "column"})
+                fields(applied, f"{where}: runtime filter", {"id", "column"}, {"scope"})
                 position(applied["column"], width, f"{where}: runtime filter")
-                filters.add(applied["id"])
+                filters.add((scope(applied, f"{where}: runtime filter"), applied["id"]))
             self.splits[id(n)] = self.scan_splits(n, where)
             return width, filters
         if op == "exchange_source":
             self.sources.append((n["exchange"], len(n["columns"])))
-            return len(n["columns"]), set()
+            sender = self.sent.get(n["exchange"])
+            if sender is None or not sender.open_filters:
+                return len(n["columns"]), set()
+            if sender.workers != self.workers:
+                die(
+                    f"{where} {n['exchange']}: runtime filter {min(sender.open_filters)} "
+                    f"crosses it from fragment {sender.name}, whose workers are not this "
+                    "fragment's"
+                )
+            return len(n["columns"]), {(True, id) for id in sender.open_filters}
         if op in ("join", "nested_loop_join"):
             probe, probe_filters = self.node(n["probe"], where)
             build, build_filters = self.node(n["build"], where)
@@ -234,17 +268,33 @@ class Fragment:
                 position(key, probe, f"{where}: probe key")
             for key in n["build_keys"]:
                 position(key, build, f"{where}: build key")
+            of_query = False
             for built in n.get("runtime_filters", []):
-                fields(built, f"{where}: runtime filter", {"id", "key"})
+                fields(built, f"{where}: runtime filter", {"id", "key"}, {"scope"})
                 position(built["key"], len(n["probe_keys"]), f"{where}: runtime filter")
                 if n["type"] not in ("inner", "left_semi"):
                     die(f"{where}: this join builds no runtime filter")
-                if built["id"] not in probe_filters:
+                end = (scope(built, f"{where}: runtime filter"), built["id"])
+                if end not in probe_filters:
                     die(
                         f"{where}: no scan under the probe input applies runtime filter "
                         f"{built['id']}"
+                        + (" of the query" if end[0] else " in this fragment")
                     )
-                probe_filters.discard(built["id"])
+                probe_filters.discard(end)
+                of_query = of_query or end[0]
+            if "filter_merge" in n:
+                self.merge(n, where)
+            elif of_query and len(self.workers) > 1:
+                source = n["build"]
+                while source["op"] in ("filter", "project"):
+                    source = source["input"]
+                sender = self.sent.get(source.get("exchange"))
+                if sender is not None and sender.terminal["mode"] == "hash":
+                    die(
+                        f"{where}: builds a runtime filter of the query from hash exchange "
+                        f"{source['exchange']} without a 'filter_merge'"
+                    )
             keeps_probe, keeps_build = JOINS[n["type"]]
             return (
                 probe * keeps_probe + build * keeps_build,
@@ -274,6 +324,22 @@ class Fragment:
                 fields(key, f"{where}: key", {"column", "desc", "nulls_first"})
                 position(key["column"], width, f"{where}: key")
         return width, filters
+
+    def merge(self, join, where):
+        where = f"{where}: filter merge"
+        merge = join["filter_merge"]
+        fields(merge, where, {"exchange", "build_rows"})
+        keys = len({built["key"] for built in join.get("runtime_filters", [])})
+        if not keys:
+            die(f"{where}: the join builds no runtime filter")
+        if not isinstance(merge["build_rows"], int) or merge["build_rows"] < 1:
+            die(f"{where}: 'build_rows' is not a number of rows, at least 1")
+        first = merge["exchange"]
+        if not isinstance(first, int) or not 0 <= first or first + keys > 1 << 20:
+            die(
+                f"{where}: exchange {first!r} and its {keys} number(s) are not below 2^20"
+            )
+        self.merges.append((first, keys, where))
 
     def scan_splits(self, scan, where):
         if "splits" in scan:
@@ -369,9 +435,14 @@ def main(argv):
     query = description["query"]
     if not isinstance(query, int) or not 0 <= query < 1 << 44:
         die(f"'query' is not a number below 2^44: {query!r}")
-    fragments = [
-        Fragment(d, os.path.abspath(data_root)) for d in description["fragments"]
-    ]
+    fragments = []
+    # The fragment that sends on each exchange, of those read so far: a filter of the query
+    # crosses an exchange from a fragment listed before its reader.
+    sent = {}
+    for d in description["fragments"]:
+        fragments.append(Fragment(d, os.path.abspath(data_root), sent))
+        if fragments[-1].terminal["kind"] == "exchange_sink":
+            sent.setdefault(fragments[-1].terminal["exchange"], fragments[-1])
     order = {}
     for at, fragment in enumerate(fragments):
         if fragment.name in order:
@@ -420,6 +491,16 @@ def main(argv):
                     f"fragment {fragment.name}: reads exchange {exchange}, which "
                     f"{senders[exchange]} sends to {target}"
                 )
+
+    # The numbers a filter merge takes are no exchange's and no other merge's.
+    taken = {exchange: f"exchange {exchange}" for exchange in senders}
+    taken[RUNNER_EXCHANGE] = "the runner's own stream"
+    for fragment in fragments:
+        for first, keys, where in fragment.merges:
+            for number in range(first, first + keys):
+                if number in taken:
+                    die(f"{where}: its number {number} is {taken[number]}")
+                taken[number] = f"the filter merge of {where}"
 
     os.makedirs(out_dir, exist_ok=True)
     for stale in glob.glob(os.path.join(out_dir, "stage-*.json")) + [
