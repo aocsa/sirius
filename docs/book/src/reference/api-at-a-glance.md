@@ -19,6 +19,59 @@ flowchart TB
   H -->|"wait()"| I["ExecutionReport"]
 ```
 
+## Implementation status
+
+This page lists the proposed API. Part of it exists. Each part is in one of these states:
+
+- **main**: merged in upstream `main` (at `3892b423`, 8 December 2026).
+- **planned**: in this book only.
+
+The sections below keep the proposed signatures. Where a merged call has another name or
+signature, the next table gives both.
+
+### Book names and merged names
+
+Upstream merged the plan builder in C first ([#2500](https://github.com/sirius-db/sirius/pull/2500)),
+then as C++ wrappers ([#2663](https://github.com/sirius-db/sirius/pull/2663)) and a Rust crate
+([#2662](https://github.com/sirius-db/sirius/pull/2662)) over the C ABI. It covers one Parquet
+scan followed by filters, with Boolean and Int64 columns. The book's examples are not rewritten
+to these names.
+
+| Book | Merged C++ | Merged C | Merged Rust | Difference |
+|---|---|---|---|---|
+| `#include <sirius/sirius.hpp>` | `<sirius/plan/plan.hpp>`, `<sirius/schema.hpp>` | `<sirius-c/plan/plan.h>`, `<sirius-c/schema.h>` | `use sirius::{...}` | No umbrella header and no `sirius::prelude`. |
+| `Result<T>`, `SIRIUS_TRY` | `std::expected<T, Error>` | `sirius_status` and an optional `sirius_error` | `Result<T, PlanError>` | The alias and the macro are the book's. |
+| `ErrorCode::invalid_plan`, `unsupported`, `binding_mismatch` | `ErrorCode::invalid_argument` | `SIRIUS_INVALID_ARGUMENT` | `PlanError::InvalidArgument(String)` | One code for every construction error. `Error` has no `location` or `worker`, and there is no `PlanLocation`. |
+| `DataType::boolean()`, `DataType::int64()` | `enum class DataType { boolean, int64 }` | `SIRIUS_TYPE_BOOLEAN`, `SIRIUS_TYPE_INT64` | `DataType::Boolean`, `DataType::Int64` | An enumeration, not a class with factories. |
+| `Field::required(name, type)`, `Field::nullable(name, type)` | `Field{name, type, nullable}` | `sirius_field` | `Field { name, data_type, nullable }` | A plain aggregate. |
+| `Schema::create(std::vector<Field>)` | `Schema::create(std::span<const Field>)` | `sirius_schema_create` | `Schema::new(&[Field])` | Also rejects an empty field list. Rust uses `new`, not `try_new`. |
+| `schema.fields()` | `size()`, `field(index)` | `sirius_schema_field_count`, `sirius_schema_field` | `field_count()`, `field(index)` | `field` copies one field and can fail. |
+| `Relation` | `PlanNode` | `sirius_plan_node` | `PlanNode` | |
+| `Relation::scan(TableSource::parquet(name, files, schema), options)` | `PlanNode::scan_parquet(location, schema)` | `sirius_plan_scan_parquet` | `PlanNode::scan_parquet(location, &schema)` | One local file or one S3 object. No table name, file list, options or worker set. |
+| `relation.column(name)` | `node.column(index)` | `sirius_expression_column` | `node.column(index)` | A zero-based position, not a name. |
+| `Expression::literal(Value)` | `Expression::literal_int64(value)`, `literal_boolean(value)` | `sirius_expression_literal_int64`, `sirius_expression_literal_boolean` | `Expression::literal_int64`, `literal_boolean` | One factory per type, each fallible. No `Value` type. |
+| `eq`, `ne`, `lt`, `le`, `gt`, `ge` | `compare(Comparison op, rhs)` | `sirius_expression_compare` | `compare(op, &rhs)` | Booleans compare only with `equal` and `not_equal`. |
+| `expression.type()` | `type()`, `nullable()` | `sirius_expression_type`, `sirius_expression_nullable` | `data_type()`, `nullable()` | `nullable()` has no entry in the book's table. |
+| `relation.filter(predicate)` | `node.filter(predicate)` | `sirius_plan_filter` | `node.filter(&predicate)` | Same. |
+| `NodeKind`, `kind()` | `PlanNodeKind { parquet_scan, filter }`, `kind()` | `sirius_plan_node_kind`, `sirius_plan_node_get_kind` | `PlanNodeKind { ParquetScan, Filter }`, `kind()` | |
+| `children()` | `input()`, an optional node | `sirius_plan_node_input` | `input()` | One input per node. |
+| `Plan::from_root(root, output = "result")` | `Plan::from_root(root)` | `sirius_plan_from_root` | `Plan::from_root(&root)` | Takes the root as it is: no `Output` is added and only a null root is refused. |
+| `plan.terminals()` | `plan.root()` | `sirius_plan_root` | `plan.root()` | A plan has one root. |
+| `plan.explain(options)` | `plan.describe()` | `sirius_plan_describe` | `plan.describe()` | No options. C++ returns `std::expected<std::string, Error>`. |
+| `Context::create(config)` returns a move-only `Context` | `std::expected<std::unique_ptr<Context>, Error>` | `sirius_context_create` | none | The merged `Context` is neither copyable nor movable. |
+| Builder setters consume the builder and cannot fail | `ObjectStoreConfigBuilder::with_*` are `const` and fallible | `sirius_object_store_config_builder_with_*` | none | The context builder has no setter yet. |
+
+### Merged on main, with no counterpart in the design
+
+| Merged | C | C++ | Rust | What it does |
+|---|---|---|---|---|
+| Substrait import | `sirius_plan_from_substrait(data, size, &plan, &error)` | `Plan::from_substrait(std::span<const std::uint8_t>)` | `Plan::try_from_substrait(&[u8])` | Translates a serialized Substrait plan into a `Plan` through the public builder. No source is opened and no context is needed. It reads one `ReadRel` over a local Parquet file and `FilterRel` with comparison filters; the encoded plan is at most 16 MiB. A malformed or unsupported plan is `invalid_argument`. The design has a separate adapter with options instead ([Substrait](../part-4/05-plans-from-other-systems.md#substrait)). |
+| S3 scan locations | `sirius_plan_scan_parquet` | `PlanNode::scan_parquet` | `PlanNode::scan_parquet` | The location is a local path or `s3://bucket/key`, one literal object, stored as given. `?` and `#` are refused, and any other URI scheme is refused. A description prints an S3 location as `s3://<redacted>`. |
+| Object-store configuration | `sirius_object_store_config_builder_*`, `sirius_object_store_config` | `ObjectStoreConfigBuilder`, `ObjectStoreConfig` | none in the `sirius` crate | An immutable, validated set of the settings of one store: endpoint, region, access key, secret key, session token, CA bundle path, transport and signing mode. |
+| Object-store registry | `sirius_object_store_registry_create`, `sirius_object_store_registry_with_store` | `ObjectStoreRegistry`, `with_store(uri_prefix, config)` | none in the `sirius` crate | An immutable list of URI prefixes and their configurations. `with_store` returns a new registry. No engine API reads a registry yet ([open question 37](open-questions.md#37-remote-source-settings-and-credentials)). |
+
+[C plan header](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius-c/plan/plan.h) · [C++ plan header](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius/plan/plan.hpp) · [Rust plan builder](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/rust/crates/sirius-plan-builder/src/lib.rs) · [Object-store headers](https://github.com/sirius-db/sirius/tree/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius/object_store)
+
 ## Shared conventions
 
 Both languages follow the [shared API conventions](../conventions.md#shared-api-conventions):

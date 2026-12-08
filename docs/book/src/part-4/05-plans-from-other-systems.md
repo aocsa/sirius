@@ -204,6 +204,31 @@ fn from_substrait(bytes: &[u8], local: &WorkerSet,
 }
 ```
 
+### The merged import
+
+Upstream `main` has a first Substrait consumer, with one call in each language:
+
+| Language | Call |
+|---|---|
+| C | `sirius_plan_from_substrait(data, size, &plan, &error)` |
+| C++ | `Plan::from_substrait(std::span<const std::uint8_t> bytes)` |
+| Rust | `Plan::try_from_substrait(bytes: &[u8])` |
+
+It differs from the adapter above in four ways.
+
+- **It is part of the core API.** The call is in the C plan header, and the `sirius-substrait`
+  crate implements it on top of the Rust plan builder. The result is an ordinary `Plan`, which
+  the caller inspects with `root()` or `describe()`.
+- **It takes no options.** There is no worker set and no table resolver. A `ReadRel` names its
+  file and declares its schema.
+- **Its scope is one local Parquet scan and comparison filters.** It reads `ReadRel` over local
+  files, with a filter on the read, and `FilterRel`. The columns are nullable `i64`. The
+  encoded plan is at most 16 MiB and relations nest at most 64 deep.
+- **Anything else is `invalid_argument`.** A malformed plan and an unsupported relation return
+  the same code, with a message; there is no `unsupported` code yet.
+
+The mapping below is the proposal's. [Merged import](https://github.com/sirius-db/sirius/pull/2869) · [Scans and filters](https://github.com/sirius-db/sirius/pull/2871) · [Consumer crate](https://github.com/sirius-db/sirius/tree/3892b4234703f08fca19d6d875e9d462e3890e4b/rust/crates/sirius-substrait)
+
 ### Mapping Substrait's relations
 
 | Substrait | Sirius Plan IR |
