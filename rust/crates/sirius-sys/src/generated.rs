@@ -543,6 +543,25 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** Describe a split scan that applies predicate itself: it reads no row group that the file's
+ statistics rule out and returns only the rows for which predicate is true. scan is a node of
+ sirius_plan_scan_parquet_splits() without a predicate; the result is a scan of the same
+ splits, schema and runtime filters, and the expressions above it are scoped to the result.
+ predicate is Boolean, scoped to scan, and is one term or terms joined by AND. A term compares
+ one column with one literal of the column's type, on either side, by any sirius_comparison;
+ or it is equalities of one column with literals, joined by OR (an IN list). Literals are not
+ NULL. Column types: Int64, Int32, Float64, Date, String. Anything else is refused: state it
+ as a sirius_plan_filter() over the scan. scan, predicate, and out_node must not be NULL.
+ ```c
+ sirius_plan_node *pruned = NULL;
+ sirius_status status = sirius_plan_scan_predicate(scan, predicate, &pruned, NULL);
+ ```*/
+    pub fn sirius_plan_scan_predicate(
+        scan: *const sirius_plan_node,
+        predicate: *const sirius_expression,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Create a reference scoped to input at a zero-based column position. Its type and
  nullability come from the schema. input and out_expression must not be NULL.
  ```c
