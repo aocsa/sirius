@@ -1,8 +1,9 @@
 # API at a glance
 
 These are proposed C++ and Rust signatures for building and running a plan. The namespaces
-and imports follow the proposal. For the subset available upstream, see the
-[implementation notes](../introduction.md) and the [published headers](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include).
+and imports follow the proposal. Upstream `main` has merged a builder for a subset of them, in
+C, C++ and Rust, with other names and signatures in places. For that subset, see the
+[implementation notes](../introduction.md#what-exists-upstream) and the [published headers](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include).
 
 ```mermaid
 flowchart TB
@@ -98,8 +99,8 @@ enum of its layer, and `sirius::Error` wraps all five
 | `malformed_yaml` | `ConfigError::MalformedYaml` | The YAML did not parse. |
 | `invalid_configuration` | `ConfigError::InvalidConfiguration` | The configuration is not valid. |
 | `allocation_failure` | `AllocationFailure`, in every enum | |
-| `invalid_argument` | `ConfigError::InvalidPath` from `from_yaml`; `Unexpected` everywhere else | |
-| `internal_error` | `Unexpected`, in every enum | |
+| `invalid_argument` | `ConfigError::InvalidPath` from `from_yaml`; `Unexpected` everywhere else | The merged `PlanError` has a variant of its own, `InvalidArgument(String)`: it is the code of every plan construction error today. |
+| `internal_error` | `Unexpected`, in every enum | The merged `PlanError` maps it to `Internal(String)`. |
 | `context_initialization` | `ContextError::Initialization` | `Context::create` failed: hardware resolution or engine initialization. Also returned while an engine is alive in this process, including one kept alive only by prepared plans, executions or batches, one still shutting down, and an unavailable engine that a handle still holds ([How long a context lives](../part-1/03-context-and-session.md#how-long-a-context-lives)). |
 | `invalid_plan` | `PlanError::Invalid` | Construction or validation failed: structure, scope, type, distribution, or a name the registry does not know. |
 | `unsupported` | `PrepareError::Unsupported` | A valid plan this engine build cannot run (`check`, `prepare`), or that the bound devices cannot run (`prepare`), including an explicit property the engine cannot honor. Never replanned and never run elsewhere. |
@@ -137,6 +138,15 @@ enum ContextError {
 enum PlanError {
     Invalid { message: String, location: Option<PlanLocation> },
     AllocationFailure,
+    Unexpected { status: u32, message: String },
+}
+
+// Merged today, in the `sirius-plan-builder` crate. It has no `Invalid` and no location.
+#[non_exhaustive]
+enum PlanError {
+    InvalidArgument(String),
+    AllocationFailure(String),
+    Internal(String),
     Unexpected { status: u32, message: String },
 }
 

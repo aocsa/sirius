@@ -13,7 +13,7 @@ engine can pick a transport that serves their endpoints.
 |---|---|
 | Same process and GPU | A repository passes batches between pipelines. |
 | Same process, different GPUs | `PARTITION` routes batches. The consumer can copy a batch onto its own device. |
-| Different processes | `EXCHANGE_SINK` and `EXCHANGE_SOURCE` send frames over NIXL with a UCX backend. The current distributed path runs one process per GPU and supports hash, range, broadcast and gather. |
+| Different processes | `EXCHANGE_SINK` and `EXCHANGE_SOURCE` send frames over NIXL with a UCX backend. Between hosts the frames go over TCP lanes, or over the NVLink fabric between nodes of one NVLink domain. The current distributed path runs one process per GPU, on one host or several, and supports hash, range, broadcast and gather. |
 
 Q7's `compute#0` can send to `compute#1` on the same host and to `compute#2` across the network. Its
 gather to `head#0` can use a local repository if both workers share an endpoint. This combination of
@@ -82,11 +82,11 @@ it can distinguish a temporary wait from end of stream. Idle batches in reposito
 spill. [Streaming
 sessions](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/streaming-sessions.md)
 
-Between ranks the current transport uses fixed receive rings. Each peer owns a share of the frames.
+Between workers the current transport uses fixed receive rings. Each peer owns a share of the frames.
 A receiver returns a credit after copying data out of a frame, and a backlog can stop a sender. The
 normal queued-send limit is 1 GiB. Batches waiting for an ordered gather or for a stream to attach
 can occupy GPU memory outside the spillable repositories. [Distributed transport
-limits](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#limits)
+limits](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#limits)
 
 The proposal gives each logical stream credits and spillable queues. A batch waiting for network
 credit would remain in a send repository. A batch waiting for a routing decision belongs earlier, in

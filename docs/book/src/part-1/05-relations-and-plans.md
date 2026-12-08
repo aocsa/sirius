@@ -94,6 +94,9 @@ different directories compute the same fingerprint but open different files.
 
 Where the endpoint, region and credentials of a remote location live is
 [open question 37](../reference/open-questions.md#37-remote-source-settings-and-credentials).
+Upstream has since merged an object-store configuration and a registry that maps URI prefixes
+to configurations, in C and C++. A merged scan takes no credentials and no configuration
+reference, and no engine API reads a registry yet.
 
 ### The source check
 
@@ -317,6 +320,10 @@ Each relation factory already checked its own node: scopes, types, unique names.
 and its general form `Plan::create` (below) check the graph: it is acyclic, output and input names
 are unique, and every node's requirements on its input hold.
 [Validation](../part-2/07-validation.md#the-invariants) lists all the invariants.
+
+The merged `Plan::from_root` does less. It takes the root as it is, adds no `Output`, and
+checks only that the root is not null: each merged factory has already checked its own node,
+and a plan of one scan and filters has no rule that spans nodes.
 
 ## Fingerprints
 

@@ -415,7 +415,8 @@ engine operators; an edge between pipelines carries its barrier kind:
 ```
 
 This is stage S1 of Q2 as the explicit plan lowers it. Today's engine puts a `FULL` barrier in
-front of `PARTITION` instead (see
+front of `PARTITION` instead, except where that partition estimates its size at run time and
+takes a `PARTIAL` one (see
 [From plan to pipelines](../part-5/01-from-plan-to-pipelines.md)).
 
 ## Mermaid diagrams

@@ -190,6 +190,12 @@ one machine. It uses shared nodes, with no node of their own, so the restriction
 which subqueries a plan can share. Whether and how to distribute a shared subplan is the
 front-end's policy.
 
+Upstream has since made both cases concrete in the engine. A correlated subquery runs only in
+the form DuckDB gives it by default, a materialized CTE of the outer rows
+([#2643](https://github.com/sirius-db/sirius/pull/2643)), and a planner pass computes a join
+region that a plan reads twice once, as a shared materialized CTE
+([#2798](https://github.com/sirius-db/sirius/pull/2798)).
+
 ## 11. `Choose` limits and richer policies
 
 **Partly answered.** [Choosing between
@@ -622,7 +628,11 @@ through Velox's registry. Four things are open:
 that only reads Velox plans. Fallback keeps the host's original plan, so no round trip is needed.
 Bolt is a Velox fork with its own namespace, so it would need its own adapter or a shared core.
 The Substrait converter, `sirius::substrait`, raises the same four questions; it has no engine to
-pin to, only a version of the specification.
+pin to, only a version of the specification. Upstream has answered home and a first scope for
+it: the import is a call of the core API, `sirius_plan_from_substrait`, implemented by the
+`sirius-substrait` crate in the Sirius repository on top of the Rust plan builder. It reads
+`ReadRel` over local files and `FilterRel`, and reports anything else as `invalid_argument`,
+not `unsupported` ([#2869](https://github.com/sirius-db/sirius/pull/2869)).
 
 ## 33. Re-planning beyond the plan's alternatives
 
@@ -697,17 +707,22 @@ The choice is open. The helper under discussion is scoped to a single machine. [
 
 A remote scan needs a location, endpoint and credentials. The existing FFI context holds
 immutable configurations by URI prefix. A host can replace one scope independently. Binding
-captures the current set and selects the longest matching prefix. The C API also provides a
-builder for one immutable object-store configuration. Where should a caller supply these
+captures the current set and selects the longest matching prefix. The C and C++ APIs also provide
+a builder for one immutable object-store configuration and an immutable registry that maps URI
+prefixes to such configurations. Where should a caller supply these
 settings in the proposed execution API?
-[Current FFI contract](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include/sirius/ffi.hpp) · [C builder](https://github.com/sirius-db/sirius/pull/2609) ·
+[Current FFI contract](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius/ffi.hpp) · [C builder](https://github.com/sirius-db/sirius/pull/2609) ·
+[C registry](https://github.com/sirius-db/sirius/pull/2679) · [C++ wrappers](https://github.com/sirius-db/sirius/pull/2779) ·
 [Execution API issue](https://github.com/sirius-db/sirius/issues/2461)
 
 **Leaning:** the plan carries only the location, and the caller passes the settings to `prepare`.
 
 - **The settings registry is an immutable value.** It is a list of object-store configurations,
   each with a URI prefix, and is unrelated to the `Registry` of plan construction. Adding or
-  dropping an entry returns a new registry and leaves the old one unchanged.
+  dropping an entry returns a new registry and leaves the old one unchanged. Upstream has merged
+  this value as `sirius_object_store_registry` and `ObjectStoreRegistry`: `with_store` adds or
+  replaces one store and returns a new registry. It has no call that drops a store, and no
+  engine API consumes a registry yet.
 - **`prepare` takes the registry.** For each scan it uses the entry with the longest matching
   prefix, and the prepared plan keeps that choice. A location with no matching entry fails
   `prepare`. A host rotates credentials by passing a new registry to the next `prepare`; a plan

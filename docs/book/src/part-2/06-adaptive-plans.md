@@ -530,8 +530,8 @@ list such choices is [open question 19](../reference/open-questions.md#19-the-im
 Within one process, Sirius uses measured build size, the estimated probe-to-build ratio, the
 join type and per-GPU memory budgets to choose a layout. The default
 `max_broadcast_join_size` is 256 MiB. A different rule in the distributed planner uses estimates
-to select the exchange between ranks. These choices can happen at different times in the same
-query. [Local layout selection](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/op/sirius_physical_hash_join.cpp#L802-L837) · [Distributed rewrite](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#the-plan-rewrite)
+to select the exchange between workers. These choices can happen at different times in the same
+query. [Local layout selection](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/src/op/sirius_physical_hash_join.cpp#L851-L891) · [Distributed rewrite](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#the-plan-rewrite)
 
 In Q5 the front-end chooses one threshold, and the workers evaluate it against the measured
 size of the filtered orders. [Adaptivity in the engine](../part-5/04-adaptivity-in-the-engine.md)

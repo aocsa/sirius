@@ -16,9 +16,10 @@ under one top-level `sirius` key:
 | `executor` | Thread pools: pipeline threads, scan I/O, spilling and task creation. |
 | `operator_params` | Engine tuning, such as batch sizes and size limits for hash tables. |
 | `telemetry` | Whether and where the engine records execution telemetry. |
+| `distributed` | Nothing in the engine: Sirius accepts the section and ignores it. The distributed launch scripts read the gateway, ports, networks and GPUs per node from it. |
 
 A few settings sit outside these groups, such as compression and the limit on concurrent
-executions. See the [engine configuration reference](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/configuration.md) for defaults, units and constraints.
+executions. See the [engine configuration reference](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/configuration.md) for defaults, units and constraints.
 
 Every setting in a `ContextConfig` applies to the whole engine, and there is one engine per
 process. Which settings become per-query options, such as the `PrepareOptions` you pass to
@@ -190,6 +191,11 @@ let config = builder
 The setters follow the [shared API conventions](../conventions.md#shared-api-conventions): they
 consume the builder (hence the `std::move(builder)` in C++) and cannot fail. Anything that can
 fail is in the argument, built by a fallible factory such as `DeviceSelection::ids`.
+
+The context builder has no setter upstream yet. The setters that upstream has merged, on
+`ObjectStoreConfigBuilder`, follow another convention: each is `const`, leaves its builder
+unchanged and returns `std::expected<ObjectStoreConfigBuilder, Error>`, so a setter can fail.
+[Object-store builder](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius/object_store/config_builder.hpp)
 
 To derive several configurations from one base, copy the base first. Copying a builder
 (`clone()` in Rust) is cheap and cannot fail, because copies share their immutable settings.

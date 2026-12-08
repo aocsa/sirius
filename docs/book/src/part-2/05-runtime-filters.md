@@ -414,7 +414,7 @@ bound is a refinable value, which the Plan IR lists as
 [additive later](../reference/extension-points.md#additive-later).
 
 A local planner pass connects the join to eligible probe scans through a shared filter object.
-In distributed mode, the publisher can all-gather compatible Bloom filters across ranks and OR
-the shares. If a rank cannot supply a usable share, the key's filter
+In distributed mode, the publisher can all-gather compatible Bloom filters across workers and OR
+the shares. If a worker cannot supply a usable share, the key's filter
 is skipped. The proposed `ValueExchange` makes this dependency visible in the plan.
-[Upstream cross-rank filter protocol](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#dynamic-filters-across-ranks)
+[Upstream cross-worker filter protocol](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#dynamic-filters-across-workers)

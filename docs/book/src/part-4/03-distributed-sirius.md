@@ -1,10 +1,11 @@
 # Sirius on its own: Distributed Sirius
 
-Upstream Distributed Sirius runs the same SQL in several DuckDB processes, one per GPU. The
-planner inserts rank-to-rank exchanges, and rank 0 returns the result. This chapter asks how a
+Upstream Distributed Sirius runs the same SQL in several DuckDB processes, one per GPU, on one
+host or several. The planner inserts exchanges between the workers, and worker 0 returns the
+result. This chapter asks how a
 standalone application could run that query by building the exchanges itself. In the proposed API,
 a worker belongs to a plan and can be bound to an endpoint in any participating process.
-[Upstream distributed execution](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md)
+[Upstream distributed execution](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md)
 
 ## The host's role
 
@@ -288,19 +289,28 @@ Bindings say only where, so the same plan runs on other machines unchanged
 ## Distributed execution on upstream main
 
 Distributed SQL landed in [PR #2337](https://github.com/sirius-db/sirius/pull/2337).
-At the revision reviewed here, each rank runs the same statements in the same order, with the
-same peer list and its own rank index. Independent CPU fallback is disabled because one rank
-executing the query alone would produce a different result.
+At the revision reviewed here (`3892b423`), each worker runs the same statements in the same
+order, with the same peer list and its own index in it. Independent CPU fallback is disabled
+because one worker executing the query alone would produce a different result.
+
+Upstream now also ships the launcher's part. A gateway gives clients one SQL endpoint and
+forwards each statement to every worker; it does not plan or schedule the query. Launch scripts
+start the gateway, the workers and a client from one configuration file. The launcher of this
+chapter does the same job for a program that builds its own plan: it starts processes and hands
+out endpoints and an execution id.
+[Gateway](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-gateway.md) · [Gateway PR](https://github.com/sirius-db/sirius/pull/2622)
 
 | Upstream SQL path | Proposed builder path |
 |---|---|
-| Each rank lowers its local plan. `distribute_plan()` recognizes supported operator shapes and inserts hash, range, broadcast or gather exchanges. | The caller builds the exchanges. Plan validation checks the properties the downstream operators require. |
-| Ranks compare a hash of the rewritten plan shape before running. The connection's query count contributes to stream IDs. | Processes compare a plan fingerprint and a bindings digest for the same execution ID. |
-| Local Parquet files are laid end to end and divided by byte span. Each rank reads the row groups starting in its span. Remote files are assigned by file index. | The scan specifies its shard rule or split list. A host can reproduce a particular assignment with explicit splits. |
-| A distributed sort shares samples to compute boundaries. A publishing join can merge compatible Bloom filters across ranks. | The samples, boundaries and filter merges become named values and dependencies in the plan. |
-| Rank 0 returns the result. After transport failure, recovering the distributed session requires restarting the ranks. | The plan names the output worker. Retry, transport recovery and handling already delivered output need a separate protocol. |
+| Each worker lowers its local plan. `distribute_plan()` recognizes supported operator shapes and inserts hash, range, broadcast or gather exchanges. | The caller builds the exchanges. Plan validation checks the properties the downstream operators require. |
+| Workers compare a hash of the rewritten plan shape before running. The connection's query count contributes to stream IDs. | Processes compare a plan fingerprint and a bindings digest for the same execution ID. |
+| Local Parquet files are laid end to end and divided by byte span. Each worker reads the row groups starting in its span. Remote files are assigned by file index. | The scan specifies its shard rule or split list. A host can reproduce a particular assignment with explicit splits. |
+| A distributed sort shares samples to compute boundaries. A publishing join can merge compatible Bloom filters across workers. | The samples, boundaries and filter merges become named values and dependencies in the plan. |
+| Worker 0 returns the result. After transport failure, recovering the distributed session requires restarting every worker, which the gateway does. | The plan names the output worker. Retry, transport recovery and handling already delivered output need a separate protocol. |
 
-The merged guide records single-host tests and lists multi-host qualification as outstanding.
-A separate four-node study measured join-heavy queries on a development build with host-staged
-TCP. Those results describe that configuration. Cross-host transport work has its own PR.
-[Distributed guide and limits](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#limits) · [Four-node measurements](https://github.com/sirius-db/sirius/issues/2465) · [Multi-host transport](https://github.com/sirius-db/sirius/pull/2623)
+Exchange between hosts is merged. Workers on different hosts exchange over TCP lanes, and
+workers on nodes of one NVLink domain over the NVLink fabric. The guide records TPC-H Q12 at
+SF100 on two hosts through the gateway, and all of TPC-H at SF30000 on two and on four GB200
+nodes with four GPUs each. An earlier four-node study measured join-heavy queries on a
+development build with host-staged TCP; those results describe that configuration.
+[Distributed guide and limits](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#limits) · [Four-node measurements](https://github.com/sirius-db/sirius/issues/2465) · [Multi-host transport](https://github.com/sirius-db/sirius/pull/2623)

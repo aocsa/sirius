@@ -2,10 +2,12 @@
 
 A Sirius **pipeline** runs a sequence of operators on the GPU. **Lowering** chooses those
 operators and connects their pipelines. Today Sirius executes its internal operator tree. The
-public C API can also construct immutable physical plans. The proposal extends that vocabulary
+public C, C++ and Rust APIs can also construct immutable physical plans of one Parquet scan, of
+a local file or an S3 object, and filters, or import one from Substrait; nothing upstream lowers
+such a plan yet. The proposal extends that vocabulary
 to explicit worker sets and exchanges and describes how to run them. In Q2, knowing the exchange
 partition count in advance lets workers send aggregate states as soon as they produce them.
-[C plan construction](https://github.com/sirius-db/sirius/pull/2500)
+[C plan construction](https://github.com/sirius-db/sirius/pull/2500) · [C++](https://github.com/sirius-db/sirius/pull/2663) · [Rust](https://github.com/sirius-db/sirius/pull/2662) · [S3 locations](https://github.com/sirius-db/sirius/pull/2696) · [Substrait import](https://github.com/sirius-db/sirius/pull/2869)
 
 ## What the engine runs today
 
@@ -30,7 +32,7 @@ For a query on one machine, `insert_gpu_pipeline_operators` adds operators that 
 across the process's GPUs. It puts a partition and merge after a partial aggregate, and a partition
 and concatenation below each hash-join input. Windows need all rows of a group on one GPU. Sorts
 need samples, range partitions and a merge. Top-N needs a final merge of the local candidates. With
-one process per GPU, a second pass inserts exchanges between ranks. [Local
+one process per GPU, a second pass inserts exchanges between workers. [Local
 planner](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/planner/sirius_physical_plan_generator.cpp)
 · [Distributed
 planner](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/planner/distributed_plan.cpp)
@@ -153,9 +155,17 @@ Local partition sizing uses measured input bytes. If an explicit exchange alread
 window groups, the engine could reuse those partitions. In either case, a window task must fit its
 local table and results in GPU memory, within cuDF's row limit. Hashing again cannot divide one
 oversized group. The planner checks supported functions and types, including floating-point running
-minima and maxima. [Window
-planner](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/src/planner/sirius_plan_window.cpp)
+minima and maxima.
+
+Upstream has since merged a fourth kind, framed windows: aggregates over a `ROWS` frame, or over
+a `RANGE` frame bounded by `UNBOUNDED` and `CURRENT ROW`, with partition keys and an order. A
+framed stage reads a sorted input instead of a hashed one. It is the engine's distributed sort
+(`ORDER_BY`, `SORT_KEY_SAMPLE`, `SORT_SAMPLE`, `SORT_PARTITION`, `MERGE_SORT`) on the partition
+keys and then the order keys, with range boundaries computed on the partition keys only, so a
+group lands whole in one range. [Window
+planner](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/src/planner/sirius_plan_window.cpp)
 · [Floating-point support](https://github.com/sirius-db/sirius/pull/2542)
+· [Framed windows](https://github.com/sirius-db/sirius/pull/2565)
 
 ## Many stage instances, one process
 

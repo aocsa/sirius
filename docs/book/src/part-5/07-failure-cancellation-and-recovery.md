@@ -1,10 +1,11 @@
 # Failure, cancellation and recovery
 
-The distributed SQL engine generally aborts a failed query across ranks. When the transport loses a
-peer, subsequent distributed queries can fail until all ranks restart. The proposed API would also
+The distributed SQL engine generally aborts a failed query across workers. When the transport loses a
+peer, every later distributed query fails until all workers restart, which the upstream gateway
+does. The proposed API would also
 let a host retry an individual stage if its inputs remain available and the failed attempt has
 exposed no irreversible output. [Current failure
-handling](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md#limits)
+handling](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md#limits)
 · [Lost-peer recovery](https://github.com/sirius-db/sirius/issues/2373)
 
 ## How an execution ends

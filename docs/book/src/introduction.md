@@ -25,18 +25,24 @@ the receiver. The engine chooses how to transfer them.
 
 Sirius already runs GPU queries through DuckDB. Loading the extension lets it intercept
 ordinary SQL, and DuckDB can run eligible queries on the CPU when Sirius cannot run them.
-Distributed execution also exists. Each rank runs the same SQL in its own DuckDB process, the
-planner inserts exchanges, and rank 0 returns the result. [DuckDB integration](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/gpu_execution.md) · [Distributed execution](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/docs/super-sirius/distributed-sirius.md)
+Distributed execution also exists. Each worker runs the same SQL in its own DuckDB process, on
+one host or several, the planner inserts exchanges, and worker 0 returns the result. A gateway
+can forward each statement to every worker. [DuckDB integration](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/gpu_execution.md) · [Distributed execution](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-sirius.md) · [Gateway](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/docs/super-sirius/distributed-gateway.md)
 
 The public C API can build and inspect a small physical plan without a GPU. It supports
-Boolean and 64-bit integer fields, a local Parquet scan with a supplied schema, column
-references, literals, comparisons and filters. The public C++ API exposes configuration and
-context creation. The safe Rust crate exposes configuration. There is also an older execution
-bridge used by the experimental integrations. These are the interfaces on upstream
-`main` at `ef7eb295` (20 November 2026). [C plan builder](https://github.com/sirius-db/sirius/pull/2500) · [Working C example](https://github.com/sirius-db/sirius/blob/ef7eb2951a370f4293784549bc05fc46c7cc64f6/test/cmake/installed_consumer/plan.c) · [C++ headers](https://github.com/sirius-db/sirius/tree/ef7eb2951a370f4293784549bc05fc46c7cc64f6/include/sirius) · [Rust bindings](https://github.com/sirius-db/sirius/tree/ef7eb2951a370f4293784549bc05fc46c7cc64f6/rust/crates)
+Boolean and 64-bit integer fields, a Parquet scan of a local file or of one S3 object with a
+supplied schema, column references, literals, comparisons and filters. It can also import a
+serialized Substrait plan of that subset. The public C++ API wraps the same plan construction,
+and exposes configuration, context creation and an object-store configuration and registry.
+The safe Rust crate exposes configuration, plan construction and the Substrait import. No
+public call prepares or runs such a plan yet. There is also an older execution bridge used by
+the experimental integrations. These are the interfaces on upstream `main` at `3892b423`
+(8 December 2026). [C plan builder](https://github.com/sirius-db/sirius/pull/2500) · [C++ plan builder](https://github.com/sirius-db/sirius/pull/2663) · [Rust plan builder](https://github.com/sirius-db/sirius/pull/2662) · [Substrait import](https://github.com/sirius-db/sirius/pull/2869) · [Working C example](https://github.com/sirius-db/sirius/blob/3892b4234703f08fca19d6d875e9d462e3890e4b/test/cmake/installed_consumer/plan.c) · [C++ headers](https://github.com/sirius-db/sirius/tree/3892b4234703f08fca19d6d875e9d462e3890e4b/include/sirius) · [Rust bindings](https://github.com/sirius-db/sirius/tree/3892b4234703f08fca19d6d875e9d462e3890e4b/rust/crates)
 
 **This book is a design proposal.** The C++ and Rust walkthroughs show what a caller could write
-with a fuller plan API. Upstream proposes delivering execution with completed inputs and
+with a fuller plan API. They use the proposal's names; the merged builders spell some of them
+differently, and [API at a glance](reference/api-at-a-glance.md#book-names-and-merged-names)
+maps one to the other. Upstream proposes delivering execution with completed inputs and
 materialized outputs first, then adding live streaming. The distributed plan vocabulary,
 validation rules and failure protocols in these chapters are design material for discussion.
 [Plan construction](https://github.com/sirius-db/sirius/issues/1750) · [Execution API](https://github.com/sirius-db/sirius/issues/2461)
