@@ -704,6 +704,7 @@ try {
   ops.enable_compressed_materialization        = op.enable_compressed_materialization.get();
   ops.enable_dictionary_carrier                = op.enable_dictionary_carrier.get();
   ops.enable_dense_count_join                  = op.enable_dense_count_join.get();
+  ops.stream_right_joins                       = op.stream_right_joins.get();
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
   ops.enable_equal_join_sharing                = op.enable_equal_join_sharing.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
