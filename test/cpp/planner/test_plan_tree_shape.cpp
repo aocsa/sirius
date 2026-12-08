@@ -3556,10 +3556,30 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     CHECK(build == MemoryBarrierType::FULL);
   }
 
-  SECTION("RIGHT join: the probe drives partition sizing and arrives whole")
+  SECTION("RIGHT join: the probe streams, as stream_right_joins sets")
   {
     auto plan = generate_sirius_plan(
       *con, "SELECT * FROM big_left l RIGHT JOIN small_right r ON l.id = r.rid", keep_shape);
+    INFO(tree_to_string(plan.get()));
+    auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(join != nullptr);
+    REQUIRE(join->Cast<sirius::op::sirius_physical_hash_join>().is_right_family());
+    auto const [probe, build] = barriers(join);
+    CHECK(probe == MemoryBarrierType::PARTIAL);
+    CHECK(build == MemoryBarrierType::FULL);
+  }
+
+  SECTION(
+    "RIGHT join without stream_right_joins: the probe drives partition sizing and arrives "
+    "whole")
+  {
+    auto state = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    REQUIRE(state != nullptr);
+    auto& params        = state->get_config().get_operator_params();
+    auto const original = std::exchange(params.stream_right_joins, false);
+    auto plan           = generate_sirius_plan(
+      *con, "SELECT * FROM big_left l RIGHT JOIN small_right r ON l.id = r.rid", keep_shape);
+    params.stream_right_joins = original;
     INFO(tree_to_string(plan.get()));
     auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
     REQUIRE(join != nullptr);
