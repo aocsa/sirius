@@ -768,6 +768,18 @@ void SiriusContext::drop_query_runtime_state_best_effort(sirius::query_id_t quer
   }
 }
 
+namespace {
+
+void refuse_nested_window(const shared_ptr<SiriusConnectionState>& state)
+{
+  if (state && state->execution_window_active)
+    throw InvalidInputException(
+      "Nested Sirius execution windows are unsupported; concurrent FFI fragments require "
+      "separate execution contexts");
+}
+
+}  // namespace
+
 SiriusContext::SlotGuard::SlotGuard(SiriusContext& ctx,
                                     ClientContext& context,
                                     sirius::exec::query_admission::access kind)
@@ -810,6 +822,26 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   ClientContext& context,
   std::string_view window_label,
   sirius::exec::query_admission::access kind)
+  : StandaloneQueryScope(ctx, context, window_label, kind, nullptr)
+{
+}
+
+SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
+  SiriusContext& ctx,
+  ClientContext& context,
+  std::string_view window_label,
+  sirius::exec::query_admission::permit permit)
+  : StandaloneQueryScope(
+      ctx, context, window_label, sirius::exec::query_admission::access::query, &permit)
+{
+}
+
+SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
+  SiriusContext& ctx,
+  ClientContext& context,
+  std::string_view window_label,
+  sirius::exec::query_admission::access kind,
+  sirius::exec::query_admission::permit* held)
   : ctx_(ctx), window_id_(sirius::make_query_id(0)), connection_id_(0), query_ordinal_(0)
 {
   Value inject;
@@ -832,7 +864,13 @@ SiriusContext::StandaloneQueryScope::StandaloneQueryScope(
   }
   // The arrival ticket establishes FIFO priority. The member permit releases on
   // constructor failure, including failures before the explicit begin rollback.
-  permit_     = ctx_.acquire_query_lifecycle_slot(&context, kind);
+  if (held) {
+    // The check that taking a slot makes.
+    refuse_nested_window(get_sirius_connection_state(context));
+    permit_ = std::move(*held);
+  } else {
+    permit_ = ctx_.acquire_query_lifecycle_slot(&context, kind);
+  }
   window_id_  = sirius::make_query_id(static_cast<std::uint32_t>(permit_.ticket()));
   completion_ = std::make_shared<sirius::pipeline::completion_handler>(
     ctx.window_task_counter(),
@@ -2440,10 +2478,7 @@ sirius::exec::query_admission::permit SiriusContext::acquire_query_lifecycle_slo
   const sirius::exec::query_admission::permit* writer = nullptr;
   if (context) {
     auto state = get_sirius_connection_state(*context);
-    if (state && state->execution_window_active)
-      throw InvalidInputException(
-        "Nested Sirius execution windows are unsupported; concurrent FFI fragments require "
-        "separate execution contexts");
+    refuse_nested_window(state);
     if (state && state->has_pinned_update_guard()) {
       if (kind == sirius::exec::query_admission::access::maintenance)
         throw InvalidInputException(
