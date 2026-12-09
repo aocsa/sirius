@@ -28,7 +28,7 @@
 //! | Plan node            | Substrait relation |
 //! |----------------------|--------------------|
 //! | `FILE_SCAN_NODE`     | `ReadRel` (local files) |
-//! | `HDFS_SCAN_NODE`     | `ReadRel` (named table) |
+//! | `HDFS_SCAN_NODE`     | `ReadRel` (local files; Iceberg tables without deletes) |
 //! | `SELECT_NODE`        | `FilterRel`        |
 //! | `PROJECT_NODE`       | `ProjectRel` (common slots materialized first as hidden `ProjectRel`s) |
 //! | `AGGREGATION_NODE`   | `AggregateRel` (one-phase, or two-phase `SUM`/`COUNT`/`MIN`/`MAX`/`AVG` via `agg_phase`) |

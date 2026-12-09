@@ -25,3 +25,9 @@ convert the dump with the cn env's thrift compiler on the path:
 pixi run -e cn python3 crates/starrocks-plan-translator/tests/fixtures/debug_to_thrift.py \
   fragment-0112.txt crates/starrocks-plan-translator/tests/fixtures/<dir>/<name>.bin
 ```
+
+The fixtures under `fixtures/tpch-sf10000-iceberg` are fragments of TPC-H q05 that a StarRocks
+4.1.8 FE planned over Iceberg tables (a hadoop catalog whose tables hold the Parquet files
+through `add_files`) for 4 CNs, with `enable_connector_incremental_scan_ranges = false`. A
+translate-only CN decoded them with these 4.1.3 Thrift definitions and wrote them back in the
+binary protocol. Their scan nodes are `HDFS_SCAN_NODE`s and their scan ranges `THdfsScanRange`s.

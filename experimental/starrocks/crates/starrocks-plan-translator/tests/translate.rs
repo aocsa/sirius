@@ -6,7 +6,8 @@ use starrocks_plan_translator::{
 };
 use starrocks_thrift::data_sinks::{TDataSink, TDataSinkType, TDataStreamSink};
 use starrocks_thrift::descriptors::{
-    TDescriptorTable, TSlotDescriptor, TTableDescriptor, TTupleDescriptor,
+    TDescriptorTable, THdfsFileFormat, TIcebergTable, TSlotDescriptor, TTableDescriptor,
+    TTupleDescriptor,
 };
 use starrocks_thrift::exprs::{
     TAggregateExpr, TBoolLiteral, TCaseExpr, TDateLiteral, TDecimalLiteral, TExpr, TExprNode,
@@ -19,10 +20,10 @@ use starrocks_thrift::internal_service::{
 use starrocks_thrift::opcodes::TExprOpcode;
 use starrocks_thrift::partitions::{TDataPartition, TPartitionType};
 use starrocks_thrift::plan_nodes::{
-    TAggregationNode, TBrokerRangeDesc, TBrokerScanRange, TBrokerScanRangeParams, TEqJoinCondition,
-    TExchangeNode, TFileFormatType, TFileScanNode, TFileScanType, THashJoinNode, TJoinOp,
-    TNestLoopJoinNode, TPlan, TPlanNode, TPlanNodeType, TProjectNode, TScanRange, TSelectNode,
-    TSortInfo, TSortNode,
+    TAggregationNode, TBrokerRangeDesc, TBrokerScanRange, TBrokerScanRangeParams,
+    TDeletionVectorDescriptor, TEqJoinCondition, TExchangeNode, TFileFormatType, TFileScanNode,
+    TFileScanType, THashJoinNode, THdfsScanRange, TIcebergDeleteFile, TJoinOp, TNestLoopJoinNode,
+    TPlan, TPlanNode, TPlanNodeType, TProjectNode, TScanRange, TSelectNode, TSortInfo, TSortNode,
 };
 use starrocks_thrift::planner::TPlanFragment;
 use starrocks_thrift::types::{
@@ -2656,20 +2657,372 @@ fn integer_literals_match_narrow_widths() {
     }
 }
 
-/// Verifies an HDFS scan node produces the same named-table read as a file scan.
+/// The default scan descriptor with its table declared as an Iceberg table.
+fn iceberg_desc() -> TDescriptorTable {
+    let mut desc = base_desc();
+    let table = &mut desc.table_descriptors.as_mut().unwrap()[0];
+    table.table_type = TTableType::ICEBERG_TABLE;
+    table.iceberg_table = Some(TIcebergTable {
+        location: Some("file:///warehouse/tpch/users".to_string()),
+        ..Default::default()
+    });
+    desc
+}
+
+/// One byte range of a parquet data file of `iceberg_desc`'s table, with the fields the FE
+/// sets for a table that has no deletes and no partition.
+fn hdfs_range(path: &str, offset: i64, length: i64, file_length: i64) -> THdfsScanRange {
+    THdfsScanRange {
+        full_path: Some(path.to_string()),
+        offset: Some(offset),
+        length: Some(length),
+        file_length: Some(file_length),
+        file_format: Some(THdfsFileFormat::PARQUET),
+        table_id: Some(100),
+        ..Default::default()
+    }
+}
+
+/// Builds fragment params whose node-0 HDFS scan of `desc_tbl` carries `ranges`.
+fn hdfs_fragment(
+    desc_tbl: TDescriptorTable,
+    ranges: Vec<THdfsScanRange>,
+) -> TExecPlanFragmentParams {
+    let mut ranges = ranges.into_iter().map(|range| TScanRange {
+        hdfs_scan_range: Some(range),
+        ..Default::default()
+    });
+    let mut fragment = params_with_scan_range(
+        TPlan::new(vec![hdfs_scan_node(0, 0)]),
+        desc_tbl,
+        0,
+        ranges.next().expect("at least one range"),
+    );
+    fragment
+        .params
+        .as_mut()
+        .unwrap()
+        .per_node_scan_ranges
+        .get_mut(&0)
+        .unwrap()
+        .extend(ranges.map(|range| TScanRangeParams::new(range, None, None, None)));
+    fragment
+}
+
+/// Returns each local-files item of the plan's read as `(uri, start, length)`.
+fn local_file_ranges(translated: &TranslatedPlan) -> Vec<(String, u64, u64)> {
+    local_files_items(translated)
+        .iter()
+        .map(|item| {
+            let Some(read_rel::local_files::file_or_files::PathType::UriFile(uri)) =
+                item.path_type.as_ref()
+            else {
+                panic!("expected uri_file, got {:?}", item.path_type);
+            };
+            (uri.clone(), item.start, item.length)
+        })
+        .collect()
+}
+
+/// A range that covers its file reads the whole file, under the scan tuple's column names.
 #[test]
-fn hdfs_scan_produces_named_table() {
-    let translated = translate_fragment(&params(
-        Some(TPlan::new(vec![hdfs_scan_node(0, 0)])),
-        Some(base_desc()),
-        None,
-    ))
-    .unwrap();
+fn hdfs_scan_range_of_a_whole_file_produces_local_files() {
+    let path = "file:/data/users/part.0.parquet";
+    let translated = PlanTranslator::new()
+        .translate_fragment(&hdfs_fragment(
+            iceberg_desc(),
+            vec![hdfs_range(path, 0, 1103, 1103)],
+        ))
+        .unwrap();
     assert_eq!(translated.output_names, vec!["id", "name"]);
     assert_eq!(
-        read_named_table_names(&translated.plan),
-        vec!["tpch", "users"]
+        local_file_ranges(&translated),
+        vec![(path.to_string(), 0, 0)]
     );
+}
+
+/// The ranges of one instance of a distributed scan: adjacent ones coalesce, the rest of the
+/// file belongs to other instances.
+#[test]
+fn hdfs_scan_ranges_of_a_split_file_produce_ranged_local_files() {
+    let path = "file:/data/users/part.0.parquet";
+    let translated = PlanTranslator::new()
+        .translate_fragment(&hdfs_fragment(
+            iceberg_desc(),
+            vec![
+                hdfs_range(path, 1024, 512, 4096),
+                hdfs_range(path, 0, 512, 4096),
+                hdfs_range(path, 1536, 512, 4096),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        local_file_ranges(&translated),
+        vec![(path.to_string(), 0, 512), (path.to_string(), 1024, 1024)]
+    );
+}
+
+/// A data file under the table's location arrives as the rest of its path. The FE cuts the
+/// location off the file path, so the relative path starts with `/`.
+#[test]
+fn hdfs_scan_range_with_a_relative_path_reads_under_the_table_location() {
+    let mut range = hdfs_range("", 0, 1103, 1103);
+    range.full_path = None;
+    range.relative_path = Some("/data/part.0.parquet".to_string());
+    let translated = PlanTranslator::new()
+        .translate_fragment(&hdfs_fragment(iceberg_desc(), vec![range]))
+        .unwrap();
+    assert_eq!(
+        local_file_ranges(&translated),
+        vec![(
+            "file:///warehouse/tpch/users/data/part.0.parquet".to_string(),
+            0,
+            0
+        )]
+    );
+}
+
+/// The shapes a pipeline FE sends: the ranges by driver sequence, and the placeholder that ends
+/// an assignment after the last real range.
+#[test]
+fn hdfs_scan_ranges_by_driver_sequence_and_before_an_end_marker_are_read() {
+    let path = "file:/data/users/part.0.parquet";
+    let hdfs = |range| TScanRange {
+        hdfs_scan_range: Some(range),
+        ..Default::default()
+    };
+    let per_driver = params_with_per_driver_scan_range(
+        TPlan::new(vec![hdfs_scan_node(0, 0)]),
+        iceberg_desc(),
+        0,
+        hdfs(hdfs_range(path, 512, 512, 4096)),
+    );
+    let translated = PlanTranslator::new()
+        .translate_fragment(&per_driver)
+        .unwrap();
+    assert_eq!(
+        local_file_ranges(&translated),
+        vec![(path.to_string(), 512, 512)]
+    );
+
+    let mut with_end_marker = hdfs_fragment(iceberg_desc(), vec![hdfs_range(path, 0, 512, 4096)]);
+    with_end_marker
+        .params
+        .as_mut()
+        .unwrap()
+        .per_node_scan_ranges
+        .get_mut(&0)
+        .unwrap()
+        .push(TScanRangeParams::new(
+            TScanRange::default(),
+            None,
+            Some(true),
+            Some(false),
+        ));
+    let translated = PlanTranslator::new()
+        .translate_fragment(&with_end_marker)
+        .unwrap();
+    assert_eq!(
+        local_file_ranges(&translated),
+        vec![(path.to_string(), 0, 512)]
+    );
+}
+
+/// A column the BE computes is refused at translation, not at the engine's bind: the
+/// `___count___` of a rewritten `count(*)`, and the row-lineage and position columns.
+#[test]
+fn hdfs_scan_of_a_column_the_be_computes_is_refused() {
+    for column in ["___count___", "_row_id", "_POS"] {
+        let mut desc = iceberg_desc();
+        desc.slot_descriptors.as_mut().unwrap()[1].col_name = Some(column.to_string());
+        let err = PlanTranslator::new()
+            .translate_fragment(&hdfs_fragment(
+                desc,
+                vec![hdfs_range("file:/data/users/part.0.parquet", 0, 1103, 1103)],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TranslateError::UnsupportedPlanNode {
+                    node_id: 0,
+                    reason: "a scan column that the BE computes instead of reading is not supported",
+                    ..
+                }
+            ),
+            "{column}: {err:?}"
+        );
+    }
+}
+
+/// Asserts the node-0 HDFS scan of `fragment` is refused for `reason`.
+fn assert_hdfs_scan_refused(fragment: &TExecPlanFragmentParams, reason: &str, case: &str) {
+    let err = PlanTranslator::new()
+        .translate_fragment(fragment)
+        .unwrap_err();
+    let TranslateError::UnsupportedScanRange {
+        node_id: 0,
+        reason: actual,
+    } = err
+    else {
+        panic!("{case}: expected an unsupported scan range, got {err:?}");
+    };
+    assert_eq!(actual, reason, "{case}");
+}
+
+/// Each range the read cannot reproduce is refused: it would add rows (deletes), miss columns
+/// (values the BE fills from the range) or read something other than the named local file.
+#[test]
+fn hdfs_scan_ranges_outside_the_supported_slice_are_refused() {
+    const NOT_ICEBERG: &str = "only HDFS scan ranges of an Iceberg table are supported";
+    const DELETES: &str = "Iceberg delete files are not supported";
+    const NO_PATH: &str = "an HDFS scan range without a file path is not supported";
+    type Change = fn(&mut THdfsScanRange);
+    let cases: &[(&str, Change, &str)] = &[
+        ("no table id", |range| range.table_id = None, NOT_ICEBERG),
+        (
+            "unknown table id",
+            |range| range.table_id = Some(7),
+            NOT_ICEBERG,
+        ),
+        (
+            "orc",
+            |range| range.file_format = Some(THdfsFileFormat::ORC),
+            "only parquet HDFS scan ranges are supported",
+        ),
+        (
+            "delete file",
+            |range| range.delete_files = Some(vec![TIcebergDeleteFile::default()]),
+            DELETES,
+        ),
+        (
+            "equality-delete columns",
+            |range| range.delete_column_slot_ids = Some(vec![1]),
+            DELETES,
+        ),
+        (
+            "deletion vector",
+            |range| range.deletion_vector_descriptor = Some(TDeletionVectorDescriptor::default()),
+            DELETES,
+        ),
+        (
+            "identity partition column",
+            |range| range.identity_partition_slot_ids = Some(vec![1]),
+            "identity partition columns filled from the scan range are not supported",
+        ),
+        (
+            "extended column",
+            |range| {
+                range.extended_columns = Some(BTreeMap::from([(1, TExpr::new(Vec::new()))]));
+            },
+            "extended columns filled from the scan range are not supported",
+        ),
+        (
+            "metadata-table split",
+            |range| range.serialized_split = Some("split".to_string()),
+            "Iceberg metadata-table scan ranges are not supported",
+        ),
+        (
+            "metadata-table reader",
+            |range| range.use_iceberg_jni_metadata_reader = Some(true),
+            "Iceberg metadata-table scan ranges are not supported",
+        ),
+        ("no path", |range| range.full_path = None, NO_PATH),
+        (
+            "empty path",
+            |range| range.full_path = Some(String::new()),
+            NO_PATH,
+        ),
+        (
+            "no offset",
+            |range| range.offset = None,
+            "an HDFS scan range without an offset and a length is not supported",
+        ),
+        (
+            "remote path",
+            |range| range.full_path = Some("s3://bucket/users/part.0.parquet".to_string()),
+            "only local file paths are supported",
+        ),
+        (
+            "no length",
+            |range| range.length = None,
+            "an HDFS scan range without an offset and a length is not supported",
+        ),
+        (
+            "negative length",
+            |range| range.length = Some(-1),
+            "scan range has a negative size",
+        ),
+        (
+            "no file size",
+            |range| range.file_length = None,
+            "scan range is missing the parquet file size",
+        ),
+    ];
+    for (case, change, reason) in cases {
+        let mut range = hdfs_range("file:/data/users/part.0.parquet", 0, 1103, 1103);
+        change(&mut range);
+        assert_hdfs_scan_refused(&hdfs_fragment(iceberg_desc(), vec![range]), reason, case);
+    }
+
+    // A path relative to a table location the FE did not send.
+    let mut no_location = iceberg_desc();
+    no_location.table_descriptors.as_mut().unwrap()[0]
+        .iceberg_table
+        .as_mut()
+        .unwrap()
+        .location = None;
+    let mut relative = hdfs_range("", 0, 1103, 1103);
+    relative.relative_path = Some("/data/part.0.parquet".to_string());
+    assert_hdfs_scan_refused(
+        &hdfs_fragment(no_location, vec![relative]),
+        NO_PATH,
+        "relative path without a table location",
+    );
+
+    // The same range over a table that is not an Iceberg table.
+    assert_hdfs_scan_refused(
+        &hdfs_fragment(
+            base_desc(),
+            vec![hdfs_range("file:/data/users/part.0.parquet", 0, 1103, 1103)],
+        ),
+        NOT_ICEBERG,
+        "hdfs table",
+    );
+}
+
+/// An HDFS scan without a file is refused instead of read as a table the engine does not have:
+/// with no scan ranges at all (the BE returns no rows), and with only the placeholder that ends
+/// an assignment.
+#[test]
+fn hdfs_scan_without_ranges_is_refused() {
+    const NO_RANGES: &str = "an HDFS scan instance with no file to read is not supported";
+    let without_ranges = params(
+        Some(TPlan::new(vec![hdfs_scan_node(0, 0)])),
+        Some(iceberg_desc()),
+        None,
+    );
+    assert_hdfs_scan_refused(&without_ranges, NO_RANGES, "no ranges");
+
+    let mut placeholder_only = hdfs_fragment(
+        iceberg_desc(),
+        vec![hdfs_range("file:/data/users/part.0.parquet", 0, 1103, 1103)],
+    );
+    placeholder_only
+        .params
+        .as_mut()
+        .unwrap()
+        .per_node_scan_ranges
+        .insert(
+            0,
+            vec![TScanRangeParams::new(
+                TScanRange::default(),
+                None,
+                Some(true),
+                Some(false),
+            )],
+        );
+    assert_hdfs_scan_refused(&placeholder_only, NO_RANGES, "placeholder only");
 }
 
 /// Verifies a project emits its expressions starting after the input columns.

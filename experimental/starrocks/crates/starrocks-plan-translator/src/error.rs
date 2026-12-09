@@ -37,8 +37,8 @@ pub enum TranslateError {
         /// Short unsupported reason.
         reason: &'static str,
     },
-    /// A FILE_SCAN broker scan range is outside the supported v1 slice (e.g. a
-    /// non-parquet format or overlapping byte-range splits).
+    /// A FILE_SCAN broker scan range or an HDFS_SCAN range is outside the supported v1 slice
+    /// (e.g. a non-parquet format, overlapping byte-range splits or an Iceberg delete file).
     #[error("unsupported scan range at node {node_id}: {reason}")]
     UnsupportedScanRange {
         /// StarRocks plan-node id of the scan.

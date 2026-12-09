@@ -31,6 +31,11 @@ const SLOT_LAYOUT: &str = "tpch-sf1000-slot-layout";
 /// Fragments whose decimal expressions, sums and comparisons stay DECIMAL.
 const DECIMAL: &str = "tpch-sf1000-decimal";
 
+/// Leaf fragments of TPC-H q05 at SF10000 that an FE 4.1.8 planned over Iceberg tables for 4
+/// CNs: the `region` scan (one file in one range) and the 4 instances of the `supplier` scan,
+/// whose 14 ranges split one 7,160,063,976-byte file.
+const ICEBERG: &str = "tpch-sf10000-iceberg";
+
 /// Reads a recorded fragment from a fixture directory.
 fn load(dir: &str, name: &str) -> TExecPlanFragmentParams {
     let path = format!(
@@ -245,4 +250,83 @@ fn recorded_tpch_fragments_translate_and_read_their_senders_types() {
             assert_eq!(stream_types(&plan, *node), *types, "{name} exchange {node}");
         }
     }
+}
+
+/// Returns each local-files item of the plan's one scan as `(uri, start, length)`.
+fn scan_files(plan: &TranslatedPlan) -> Vec<(String, u64, u64)> {
+    use substrait::proto::read_rel::ReadType;
+    use substrait::proto::read_rel::local_files::file_or_files::PathType;
+    use substrait::proto::{Rel, plan_rel, rel};
+
+    fn local_files(rel: &Rel) -> Option<&substrait::proto::read_rel::LocalFiles> {
+        match rel.rel_type.as_ref()? {
+            rel::RelType::Read(read) => match read.read_type.as_ref()? {
+                ReadType::LocalFiles(files) => Some(files),
+                _ => None,
+            },
+            rel::RelType::Filter(filter) => local_files(filter.input.as_deref()?),
+            rel::RelType::Project(project) => local_files(project.input.as_deref()?),
+            rel::RelType::Join(join) => {
+                local_files(join.left.as_deref()?).or_else(|| local_files(join.right.as_deref()?))
+            }
+            _ => None,
+        }
+    }
+
+    let Some(plan_rel::RelType::Root(root)) = plan.plan.relations[0].rel_type.as_ref() else {
+        panic!("expected a root relation");
+    };
+    local_files(root.input.as_ref().unwrap())
+        .expect("a local-files read under the fragment's filters, projections and joins")
+        .items
+        .iter()
+        .map(|item| {
+            let Some(PathType::UriFile(uri)) = item.path_type.as_ref() else {
+                panic!("expected uri_file, got {:?}", item.path_type);
+            };
+            (uri.clone(), item.start, item.length)
+        })
+        .collect()
+}
+
+/// An Iceberg table's file that fits one scan range is read whole.
+#[test]
+fn iceberg_scan_of_a_one_range_file_reads_the_whole_file() {
+    let plan = translate(ICEBERG, "q05-region-scan").unwrap();
+    assert_eq!(
+        scan_files(&plan),
+        vec![(
+            "file:/scratch/prestouser/tpch-rs-float/scale-10000/region/part.0.parquet".to_string(),
+            0,
+            0
+        )]
+    );
+}
+
+/// The 4 instances of a distributed Iceberg scan read byte ranges that together cover the file
+/// once, the adjacent ranges of an instance joined into one.
+#[test]
+fn iceberg_scan_instances_tile_the_file_exactly_once() {
+    const FILE: &str = "file:/scratch/prestouser/tpch-rs-float/scale-10000/supplier/part.0.parquet";
+    const FILE_SIZE: u64 = 7_160_063_976;
+    let mut ranges = Vec::new();
+    let mut items_per_instance = Vec::new();
+    for cn in 0..4 {
+        let plan = translate(ICEBERG, &format!("q05-supplier-scan-cn{cn}")).unwrap();
+        let files = scan_files(&plan);
+        items_per_instance.push(files.len());
+        for (uri, start, length) in files {
+            assert_eq!(uri, FILE, "cn{cn}");
+            ranges.push((start, start + length));
+        }
+    }
+    // The FE sent 2, 3, 4 and 5 ranges of 512 MiB; cn2 and cn3 each hold adjacent ones.
+    assert_eq!(items_per_instance, vec![2, 3, 2, 4]);
+    ranges.sort_unstable();
+    let mut covered = 0;
+    for (start, end) in ranges {
+        assert_eq!(start, covered, "a gap or an overlap at byte {covered}");
+        covered = end;
+    }
+    assert_eq!(covered, FILE_SIZE);
 }
