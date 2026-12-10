@@ -164,6 +164,45 @@ impl SiriusContext {
         self.inner.borrow().cancel_query(query, &reason, normal_end)
     }
 
+    /// A run of the stages that the stage folder `stage_dir` states for worker `worker`, this
+    /// context's worker on the exchange: the typed-plan path, which runs the host's plans as
+    /// stated instead of translating them to Substrait. `execution_id` names the query, the
+    /// same on every worker, and `timeout_ms`, when not zero, is its deadline. Nothing runs
+    /// before [`StageRun::run`], which may be called on another thread.
+    pub fn stage_run(
+        &self,
+        stage_dir: &Path,
+        worker: u32,
+        execution_id: &str,
+        timeout_ms: u64,
+    ) -> StageRun<'_> {
+        let context = self.inner.borrow();
+        StageRun {
+            context: context.as_ref().expect("the context is initialized"),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            worker,
+            execution_id: execution_id.to_string(),
+            timeout_ms,
+            _context: PhantomData,
+        }
+    }
+
+    /// Stops the execution that a [`StageRun`] runs, or will run, under `execution_id`, with
+    /// `reason`. With `normal_end` the host has what it needed: the run returns no rows and no
+    /// error. Without it the execution also fails on every worker.
+    pub fn cancel_execution(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        normal_end: bool,
+    ) -> Result<(), Exception> {
+        let_cxx_string!(execution_id = execution_id);
+        let_cxx_string!(reason = reason);
+        self.inner
+            .borrow()
+            .cancel_execution(&execution_id, &reason, normal_end)
+    }
+
     /// The host has finished with exchange query `query` on this worker, whether it succeeded or
     /// was aborted: waits (up to a minute) for the batches this worker sent for it, then drops what
     /// the exchange keeps for the query and whatever still arrives for it. Call it once every
@@ -190,6 +229,49 @@ fn collect_arrow_stream(stream: FFI_ArrowArrayStream) -> Result<SubstraitResult,
         .collect::<Result<Vec<_>, _>>()
         .map_err(SiriusError::Arrow)?;
     Ok(SubstraitResult { schema, batches })
+}
+
+/// One run of a worker's stages, made by [`SiriusContext::stage_run`].
+pub struct StageRun<'ctx> {
+    context: *const bridge::Context,
+    stage_dir: String,
+    worker: u32,
+    execution_id: String,
+    timeout_ms: u64,
+    _context: PhantomData<&'ctx SiriusContext>,
+}
+
+// SAFETY: C++ documents `Context::run_stages` as thread-safe: it runs on a connection of its
+// own and uses only members of `Context::Impl` that are fixed after construction or lock
+// internally. The pointer is to the C++ context, which the borrowed `SiriusContext` keeps
+// alive, not to the `RefCell` around it, which only `SiriusContext`'s own calls borrow.
+unsafe impl Send for StageRun<'_> {}
+
+impl StageRun<'_> {
+    /// Runs the stages and blocks until the execution is over. The rows of the query's output
+    /// when this worker has it; `None` on a worker without it, and when
+    /// [`SiriusContext::cancel_execution`] ended the execution normally.
+    pub fn run(self) -> Result<Option<SubstraitResult>, SiriusError> {
+        let mut stream = FFI_ArrowArrayStream::empty();
+        let out_stream_addr = std::ptr::addr_of_mut!(stream) as usize;
+        let_cxx_string!(stage_dir = self.stage_dir);
+        let_cxx_string!(execution_id = self.execution_id);
+        // SAFETY: `context` points to the C++ context of the `SiriusContext` this run borrows,
+        // and `out_stream_addr` is the address of `stream`, a live, writable
+        // `FFI_ArrowArrayStream` owned by this stack frame for the call's duration.
+        let wrote = unsafe {
+            (*self.context)
+                .run_stages(
+                    &stage_dir,
+                    self.worker,
+                    &execution_id,
+                    self.timeout_ms,
+                    out_stream_addr,
+                )
+                .map_err(SiriusError::Engine)?
+        };
+        wrote.then(|| collect_arrow_stream(stream)).transpose()
+    }
 }
 
 /// The name of the view a plan must read to consume input stream `stream_id`.

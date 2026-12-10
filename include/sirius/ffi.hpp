@@ -189,6 +189,39 @@ class SIRIUS_FFI_EXPORT Context {
   /// progress, and does nothing on a context without a connected exchange. Thread-safe.
   void abort_exchange_query(std::uint64_t query, const std::string& reason);
 
+  /// Runs this worker's part of a query whose plans a host states as stage files, without
+  /// Substrait and without planning: each stage is a plan of the plan API, run as stated.
+  /// `stage_dir` holds `query.json` and one file per stage (src/plan/stage_files.hpp describes
+  /// them). The stages that `query.json` gives worker `worker`, which is this Context's worker
+  /// on the exchange, run as one execution on a connection of their own, and this blocks until
+  /// it is over. The Context must have been made by make_context_with_exchange().
+  ///
+  /// `execution_id` names the execution: any bytes, not empty, the same on every worker of the
+  /// query and different for two queries that run at one time. The engine derives the query's
+  /// number on the exchange from it, so a host keeps no number of its own. `timeout_ms`, when
+  /// not zero, stops the execution that long after it started.
+  ///
+  /// Where one of the worker's stages has the query's output, its rows are written into the
+  /// caller-owned ArrowArrayStream at `out_stream_addr`, as Fragment::result_to_arrow() writes
+  /// a result fragment's.
+  /// @return true when rows were written; false on a worker without the output, and when
+  /// cancel_execution() ended the execution normally before it had them.
+  /// @throws on a folder that cannot be read or has no stage for `worker`; on a stage the engine
+  /// cannot run, with the node and the reason; on execution failure; or with the cause that
+  /// stopped the execution (cancel_execution() or the timeout). Thread-safe.
+  bool run_stages(const std::string& stage_dir,
+                  std::uint32_t worker,
+                  const std::string& execution_id,
+                  std::uint64_t timeout_ms,
+                  std::uintptr_t out_stream_addr) const;
+
+  /// Stops the execution that run_stages() runs, or will run, under `execution_id`, as
+  /// cancel_query() stops a query group: run_stages() reports `reason`, or with `normal_end`
+  /// returns false. Without `normal_end` the execution also fails on every worker. Thread-safe.
+  void cancel_execution(const std::string& execution_id,
+                        const std::string& reason,
+                        bool normal_end) const;
+
  private:
   struct Impl;
   explicit Context(std::unique_ptr<Impl> impl);

@@ -48,12 +48,16 @@
 #include "object_store_scope/settings.hpp"
 #include "object_store_scope/validation.hpp"
 #include "parquet_extension.hpp"              // duckdb::ParquetExtension
+#include "plan/execution.hpp"                 // sirius::plan::execution
+#include "plan/stage_plans.hpp"               // sirius::plan::read_stage_plans
 #include "planner/substrait_scan_ranges.hpp"  // sirius::planner::scan_byte_ranges_state
 #include "planner/unsupported_optimizers.hpp"
 #include "sirius/ffi.hpp"
 #include "sirius_config.hpp"   // sirius::sirius_config
 #include "sirius_context.hpp"  // duckdb::SiriusContext
 #include "sirius_ffi_testing.hpp"
+
+#include <sirius-c/plan/plan.h>
 
 #include <algorithm>
 #include <array>
@@ -573,6 +577,60 @@ void Context::cancel_query(std::uint64_t query, const std::string& reason, bool 
   if (!normal_end) {
     if (auto const service = impl_->connected_exchange()) { service->abort(query, reason); }
   }
+}
+
+bool Context::run_stages(const std::string& stage_dir,
+                         std::uint32_t worker,
+                         const std::string& execution_id,
+                         std::uint64_t timeout_ms,
+                         std::uintptr_t out_stream_addr) const
+{
+  auto stages = sirius::plan::read_stage_plans(stage_dir, worker);
+  // A plan whose root is not an exchange sink has the rows of the query.
+  auto const has_output = std::ranges::any_of(stages.plans, [](const auto& plan) {
+    return sirius_plan_node_get_kind(sirius_plan_root(plan.get())) != SIRIUS_NODE_EXCHANGE_SINK;
+  });
+
+  // A connection of its own: the execution's window overlaps those of the Context's fragments
+  // and of other executions.
+  auto conn = impl_->open_connection();
+  sirius::plan::execution_bindings bindings;
+  bindings.edge_ranks   = std::move(stages.edge_ranks);
+  bindings.execution_id = execution_id;
+  bindings.service =
+    impl_->context->get_exchange_service(*duckdb::query_operator_options(*conn->context));
+  // The group's id is the execution's number on the exchange, so cancel_execution() names both
+  // with one id. The execution is the group's one member.
+  auto const group = sirius::plan::exchange_query(execution_id);
+  bindings.group   = sirius::exec::group_membership{
+    group, {1, std::chrono::milliseconds(static_cast<std::int64_t>(timeout_ms))}};
+
+  bool wrote = false;
+  std::mutex serial;
+  in_transaction(serial, *conn, [&] {
+    sirius::plan::execution execution(*conn->context, std::move(bindings));
+    for (const auto& plan : stages.plans) {
+      static_cast<void>(execution.add(*plan));
+    }
+    if (auto const refused = execution.complete()) {
+      throw sirius::invalid_input_exception(
+        "run_stages: the engine cannot run {}: {}", refused->node, refused->reason);
+    }
+    execution.wait();
+    if (!has_output || impl_->context->query_groups().ended_normally(group)) { return; }
+    sirius::exec::export_arrow_result(execution.take_result(),
+                                      *reinterpret_cast<ArrowArrayStream*>(out_stream_addr),
+                                      kArrowBatchSize);
+    wrote = true;
+  });
+  return wrote;
+}
+
+void Context::cancel_execution(const std::string& execution_id,
+                               const std::string& reason,
+                               bool normal_end) const
+{
+  cancel_query(sirius::plan::exchange_query(execution_id), reason, normal_end);
 }
 
 // ---------------------------------------------------------------------------

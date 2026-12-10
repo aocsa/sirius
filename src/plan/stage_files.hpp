@@ -54,7 +54,7 @@
 #include <utility>
 #include <vector>
 
-namespace sirius::test::stage_files {
+namespace sirius::plan::stage_files {
 
 using namespace duckdb_yyjson;  // NOLINT
 
@@ -554,4 +554,4 @@ inline sirius::Plan stage_plan(const std::string& file, query_stages& stages)
   return ok(Plan::from_root(ok(body.exchange_sink(port))));
 }
 
-}  // namespace sirius::test::stage_files
+}  // namespace sirius::plan::stage_files

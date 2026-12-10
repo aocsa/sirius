@@ -193,6 +193,32 @@ mod ffi {
             query: u64,
             reason: &CxxString,
         ) -> Result<()>;
+        /// Run the stages that the stage folder `stage_dir` states for worker `worker` as
+        /// one execution named `execution_id`, and block until it is over. True: the
+        /// worker has the query's output, whose rows are in the `ArrowArrayStream` at
+        /// `out_stream_addr`.
+        ///
+        /// # Safety
+        /// `out_stream_addr` must be the address of a valid, writable
+        /// `ArrowArrayStream` that outlives this call. The safe wrapper upholds
+        /// this.
+        unsafe fn run_stages(
+            self: &Context,
+            stage_dir: &CxxString,
+            worker: u32,
+            execution_id: &CxxString,
+            timeout_ms: u64,
+            out_stream_addr: usize,
+        ) -> Result<bool>;
+
+        /// Stop the execution that `run_stages` runs under `execution_id`.
+        fn cancel_execution(
+            self: &Context,
+            execution_id: &CxxString,
+            reason: &CxxString,
+            normal_end: bool,
+        ) -> Result<()>;
+
         /// Immutable object-store (S3 API) settings of a [`Context`]; built once from
         /// [`ObjectStoreConfigArgs`] and shared by pointer. Field semantics are documented on
         /// the C++ struct.
