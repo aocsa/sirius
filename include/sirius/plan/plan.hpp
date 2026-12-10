@@ -754,13 +754,13 @@ class PlanNode {
   /// AggregateState per measure. With keys and no measure, the aggregate gives the distinct
   /// keys.
   ///
-  /// A node has states when it is a partial aggregate or an exchange source whose port states
-  /// them; its key columns are the columns before its state columns. With
-  /// AggregatePhase::final this node has states equal, in order, to the measures: each measure
-  /// has the function of its state and reads its first column, and the keys are this node's
-  /// key columns in order. With no measure this node has no state columns and the keys are all
-  /// its columns in order. The output is what a single phase gives over the rows the states
-  /// were computed from.
+  /// A node has states when it is a partial aggregate, an exchange source whose port states
+  /// them, or a top-N over a node that has states; its key columns are the columns before its
+  /// state columns. With AggregatePhase::final this node has states equal, in order, to the
+  /// measures: each measure has the function of its state and reads its first column, and the
+  /// keys are this node's key columns in order. With no measure this node has no state columns
+  /// and the keys are all its columns in order. The output is what a single phase gives over
+  /// the rows the states were computed from.
   ///
   /// An unknown phase, a key or measure column out of range, a repeated key, a measure column
   /// that is not Int64 or Float64 (an avg reads Float64), a repeated output name, neither a

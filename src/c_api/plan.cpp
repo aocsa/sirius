@@ -233,6 +233,7 @@ std::optional<node_states> states_of(const sirius_plan_node& node)
     auto state_columns = state_column_types(value->port.states).size();
     return node_states{value->port.states, node.schema->fields.size() - state_columns};
   }
+  if (auto value = std::get_if<top_n>(&node.value)) { return states_of(*value->input); }
   return std::nullopt;
 }
 }  // namespace sirius::c_api::plan
