@@ -431,27 +431,37 @@ class pipelineable_operator_data : public operator_data {
 /// Output of a row router. Each batch has its own destination; omitted empty slices retain IDs.
 class routed_operator_data : public pipelineable_operator_data {
  public:
+  /// @param numbers Empty, or a number per batch for a router that names each one to its
+  ///        destination (a ghost EXCHANGE_SINK's tags).
   routed_operator_data(std::vector<std::shared_ptr<cucascade::data_batch>> batches,
                        std::vector<std::size_t> destinations,
-                       std::optional<std::size_t> position = std::nullopt)
+                       std::optional<std::size_t> position = std::nullopt,
+                       std::vector<std::uint64_t> numbers  = {})
     : pipelineable_operator_data(std::move(batches), position),
-      _destinations(std::move(destinations))
+      _destinations(std::move(destinations)),
+      _numbers(std::move(numbers))
   {
     if (get_data_batches().size() != _destinations.size()) {
       throw std::invalid_argument("routed_operator_data: destination/batch count mismatch");
     }
+    if (!_numbers.empty() && _numbers.size() != _destinations.size()) {
+      throw std::invalid_argument("routed_operator_data: number/batch count mismatch");
+    }
   }
   [[nodiscard]] std::vector<std::size_t> const& destinations() const { return _destinations; }
+  [[nodiscard]] std::vector<std::uint64_t> const& numbers() const { return _numbers; }
   [[nodiscard]] std::unique_ptr<pipelineable_operator_data> with_batches_preserving_rows(
     std::vector<std::shared_ptr<cucascade::data_batch>> batches) const override
   {
-    auto replacement = std::make_unique<routed_operator_data>(std::move(batches), _destinations);
+    auto replacement = std::make_unique<routed_operator_data>(
+      std::move(batches), _destinations, std::nullopt, _numbers);
     replacement->adopt_row_identity(*this);
     return replacement;
   }
 
  private:
   std::vector<std::size_t> _destinations;
+  std::vector<std::uint64_t> _numbers;
 };
 
 /**

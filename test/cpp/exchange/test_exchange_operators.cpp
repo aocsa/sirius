@@ -21,6 +21,7 @@
 #include "exchange/all_gather.hpp"
 #include "exchange/exchange_service.hpp"
 #include "exchange/exchange_test_utils.hpp"
+#include "exchange/ghost_tag.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "helper/type_conversions.hpp"
@@ -70,6 +71,7 @@ namespace {
 
 using namespace sirius::test::exchange_utils;
 using sirius::exchange::exchange_service;
+using sirius::exchange::ghost_tag;
 using sirius::exchange::stream_id;
 using sirius::op::exchange_spec;
 using sirius::op::pipelineable_operator_data;
@@ -319,6 +321,36 @@ std::shared_ptr<cudf::table const> boundary_table(std::vector<std::int64_t> cons
   return std::make_shared<cudf::table const>(std::move(columns));
 }
 
+exchange_spec ghost_spec(std::int64_t preceding, std::int64_t following)
+{
+  return {.routing         = mode::ghost,
+          .key_columns     = {0},
+          .column_order    = {cudf::order::ASCENDING},
+          .null_precedence = {cudf::null_order::BEFORE},
+          .preceding       = preceding,
+          .following       = following};
+}
+
+/// Drains a ghost @p source until its stream ends; @return each task's batches by its position.
+std::map<std::uint64_t, std::vector<std::shared_ptr<cucascade::data_batch>>> drain_by_position(
+  sirius_physical_exchange_source& source)
+{
+  std::map<std::uint64_t, std::vector<std::shared_ptr<cucascade::data_batch>>> tasks;
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+  while (!source.all_ports_empty()) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    auto data = source.get_next_task_input_data();
+    if (!data) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      continue;
+    }
+    auto const& task = dynamic_cast<pipelineable_operator_data&>(*data);
+    REQUIRE(task.get_position().has_value());
+    REQUIRE(tasks.emplace(*task.get_position(), task.get_data_batches()).second);
+  }
+  return tasks;
+}
+
 struct rows_with_ghosts {
   std::unique_ptr<cudf::table> rows;
   cudf::size_type first_own;  ///< Where the worker's own rows start in `rows`.
@@ -438,75 +470,266 @@ TEST_CASE("range exchange sends each row to the worker whose range holds it",
   CHECK(all == all_keys(3, 2));
 }
 
-TEST_CASE("ghost exchange sends each worker the rows its RANGE frames reach, and no others",
-          "[exchange][operators]")
+TEST_CASE("a ghost tag keeps its target, side and source", "[exchange][operators]")
 {
-  // Worker r holds the keys r * 1e6 + [0, 4000) in two batches, between the boundaries 1e6, 2e6
-  // and 3e6. The narrow frame reaches the nearest rows of a neighbour. The wide one reaches every
-  // row below a worker, and above it past its neighbour's whole range.
-  auto const [preceding, following] =
-    GENERATE(table<std::int64_t, std::int64_t>({{998'500, 300}, {3'000'000, 1'001'000}}));
-  workers c(4);
-  int const batches = 2;
-  std::vector<std::int64_t> const boundaries{1'000'000, 2'000'000, 3'000'000};
-  exchange_spec spec{.routing         = mode::ghost,
-                     .key_columns     = {0},
-                     .column_order    = {cudf::order::ASCENDING},
-                     .null_precedence = {cudf::null_order::BEFORE},
-                     .preceding       = preceding,
-                     .following       = following};
+  auto const [target, following, source] = GENERATE(table<std::uint32_t, bool, std::uint32_t>(
+    {{0, false, 0}, {0, true, 0}, {3, false, 4}, {0xffff'ffffu, true, 0x7fff'ffffu}}));
+  auto const tag = ghost_tag::decode(ghost_tag{target, following, source}.encode());
+  CHECK(tag.target == target);
+  CHECK(tag.following == following);
+  CHECK(tag.source == source);
+
+  CHECK(ghost_tag{3, false, 4}.encode() == 0x0000'0003'0000'0004u);
+  CHECK(ghost_tag{3, true, 0}.encode() == 0x0000'0003'8000'0000u);
+  // Tags of one target and side sort by their source.
+  CHECK(ghost_tag{3, true, 1}.encode() < ghost_tag{3, true, 2}.encode());
+  // A source of 2^31 would read as the other side.
+  CHECK_THROWS_AS((ghost_tag{3, false, 0x8000'0000u}.encode()), sirius::invalid_input_exception);
+}
+
+TEST_CASE("a ghost sink tags each slice with the partition that needs it", "[exchange][operators]")
+{
+  // Seven partitions of a sort on three workers, 100 keys each: partitions 0 to 3 from key 100 g
+  // on, 5 and 6 from 400 and 500, and 4 is empty. Worker 0 holds 0, 2 and 3: two neighbours, and
+  // one apart from them.
+  std::vector<std::int64_t> const boundaries{100, 200, 300, 400, 400, 500};
+  std::vector<worker_t> const owners{0, 1, 0, 0, 2, 1, 2};
+  std::vector<std::uint32_t> const positions{1, 0, 4, 6, 2, 3, 5};
+  auto const partitions = owners.size();
+  // A frame reaches all of the partition below and the last 30 keys of the one below that, and
+  // the first 20 keys of the partition above.
+  constexpr std::int64_t preceding = 130;
+  constexpr std::int64_t following = 20;
+  std::vector<std::vector<std::int64_t>> keys(partitions);
+  for (std::size_t g = 0; g < partitions; ++g) {
+    auto const first = g == 0 ? 0 : boundaries[g - 1];
+    auto const end   = g == partitions - 1 ? 600 : boundaries[g];
+    keys[g].resize(static_cast<std::size_t>(end - first));
+    std::iota(keys[g].begin(), keys[g].end(), first);
+  }
+
+  workers c(3);
   auto const ghosts = receive_on_every_worker(c, 40);
   for (worker_t r = 0; r < c.world(); ++r) {
-    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, 40, spec);
-    sink.set_range_boundaries(boundary_table(boundaries));
-    for (int i = 0; i < batches; ++i) {
-      sink_batch(sink, key_value_batch(r, i));
+    sirius_physical_exchange_sink sink(
+      key_value_types(), 0, c.all[r].service, 40, ghost_spec(preceding, following));
+    sink.set_ghost_partitions(boundary_table(boundaries), owners, positions);
+    // As MERGE_SORT's tasks finish: in any order, each partition one batch at its position.
+    for (std::size_t g = partitions; g-- > 0;) {
+      if (owners[g] != r) { continue; }
+      std::vector<std::int32_t> const values(keys[g].size(), static_cast<std::int32_t>(g));
+      sink_batch(sink, gpu_batch(key_value_table(keys[g], values)), positions[g]);
+    }
+    sink.finalize_operator();
+  }
+  for (worker_t r = 0; r < c.world(); ++r) {
+    wait_for_every_end(*ghosts[r], c.world());
+  }
+
+  auto const slice = [&](std::size_t from, std::size_t to) {
+    auto const& sent = ghosts[owners[to]]->batches[owners[from]];
+    auto const found =
+      sent.find(ghost_tag{positions[to], /*following=*/from > to, positions[from]}.encode());
+    return found == sent.end() ? std::vector<std::int64_t>{} : keys_of(*found->second);
+  };
+  std::vector<std::size_t> slices(c.world(), 0);
+  for (std::size_t from = 0; from < partitions; ++from) {
+    for (std::size_t to = 0; to < partitions; ++to) {
+      // Partition `to` holds the keys from boundary to - 1 to boundary to. Its frames start
+      // `preceding` below the first and end `following` above the last.
+      std::vector<std::int64_t> want;
+      for (auto const k : keys[from]) {
+        if (from < to ? k >= boundaries[to - 1] - preceding
+                      : from > to && k < boundaries[to] + following) {
+          want.push_back(k);
+        }
+      }
+      CAPTURE(from, to);
+      CHECK(slice(from, to) == want);
+      if (!want.empty()) { ++slices[owners[to]]; }
+    }
+  }
+  // Nothing else arrived: no slice for a partition out of reach, none under another tag.
+  for (worker_t r = 0; r < c.world(); ++r) {
+    std::size_t got = 0;
+    for (auto const& [from, batches] : ghosts[r]->batches) {
+      got += batches.size();
+    }
+    CHECK(got == slices[r]);
+  }
+
+  // On worker 0 alone: partition 2 gets the last 30 keys of partition 0, and its neighbour 3 all
+  // of it. Partition 3 is out of partition 0's reach.
+  CHECK(slice(0, 2).size() == 30);
+  CHECK(slice(2, 3).size() == 100);
+  CHECK(slice(3, 2) == std::vector<std::int64_t>{300, 301, 302, 303, 304, 305, 306, 307, 308, 309,
+                                                 310, 311, 312, 313, 314, 315, 316, 317, 318, 319});
+  CHECK(slice(0, 3).empty());
+  // The empty partition 4 sends nothing, and is sent what its frames would reach.
+  CHECK(slice(4, 3).empty());
+  CHECK(slice(3, 4).size() == 100);
+  CHECK(slice(5, 4).size() == 20);
+}
+
+TEST_CASE("a ghost source releases one task for each partition and side", "[exchange][operators]")
+{
+  // Worker 0 holds the partitions at positions 1 and 4. A batch's one key says who sent it:
+  // 100 * the sender + its source partition.
+  workers c(3);
+  stream_id const stream = sirius::exchange::make_stream_id(45, 1);
+  sirius_physical_exchange_source source(key_value_types(),
+                                         0,
+                                         c.all[0].service,
+                                         stream,
+                                         {0, 1, 2},
+                                         /*ordered=*/false,
+                                         /*ghost=*/true);
+  auto const send = [&](worker_t from, ghost_tag tag) {
+    auto const key = std::int64_t{from} * 100 + tag.source;
+    c.all[from].service->send(
+      stream, 0, gpu_batch(key_value_table({key}, {0})), /*wait_for_room=*/true, tag.encode());
+  };
+  // Not in key order: each sender's tasks finish in any order.
+  send(2, {.target = 4, .following = true, .source = 2});
+  send(2, {.target = 1, .following = true, .source = 2});
+  send(1, {.target = 1, .following = true, .source = 3});
+  send(1, {.target = 4, .following = true, .source = 3});
+  send(1, {.target = 1, .following = true, .source = 0});
+  send(0, {.target = 1, .following = true, .source = 4});
+  send(0, {.target = 4, .following = false, .source = 1});
+  c.all[0].service->close(stream, 0);
+  c.all[1].service->close(stream, 0);
+
+  // Worker 0's own batches are here, and worker 2 has not ended.
+  CHECK(source.get_next_task_input_data() == nullptr);
+  CHECK(source.get_next_task_hint().value().hint ==
+        sirius::op::TaskCreationHint::WAITING_FOR_INPUT_DATA);
+  CHECK_FALSE(source.all_ports_empty());
+  c.all[2].service->close(stream, 0);
+
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
+  std::map<std::uint64_t, std::vector<std::int64_t>> tasks;
+  while (!source.all_ports_empty()) {
+    REQUIRE(std::chrono::steady_clock::now() < deadline);
+    auto data = source.get_next_task_input_data();
+    if (!data) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      continue;
+    }
+    // The position goes on to the next operator of the source's pipeline.
+    auto const out   = source.execute(*data, utils::default_stream());
+    auto const& task = dynamic_cast<pipelineable_operator_data&>(*out);
+    REQUIRE(task.get_position().has_value());
+    auto& keys = tasks[*task.get_position()];
+    REQUIRE(keys.empty());
+    for (auto const& batch : task.get_data_batches()) {
+      keys.push_back(keys_of(*batch).front());
+    }
+  }
+  // One task per (target, side), named by the tag without a source; inside it by sender worker,
+  // then source partition.
+  std::map<std::uint64_t, std::vector<std::int64_t>> const want{
+    {ghost_tag{1, true, 0}.encode(), {4, 100, 103, 202}},
+    {ghost_tag{4, false, 0}.encode(), {1}},
+    {ghost_tag{4, true, 0}.encode(), {103, 202}}};
+  CHECK(tasks == want);
+}
+
+TEST_CASE(
+  "partitions evaluate a RANGE frame with tagged ghost segments, delivered in a random order",
+  "[exchange][operators]")
+{
+  struct frame {
+    std::int64_t preceding;
+    std::int64_t following;
+  };
+  // The second is wider than a neighbouring partition, which holds 10 keys: it reaches partitions
+  // of other workers past the neighbour.
+  auto const f = GENERATE(frame{3, 2}, frame{25, 12});
+  // Every key three times, so each cut has equal keys on its upper side. Partition g holds the
+  // keys from 10 g on; partition 5 is empty and partition 6 holds its keys too. Worker w holds
+  // partitions 3 w to 3 w + 2, at positions with gaps.
+  constexpr std::size_t partitions = 12;
+  std::vector<std::int64_t> const boundaries{10, 20, 30, 40, 50, 50, 70, 80, 90, 100, 110};
+  std::vector<std::int64_t> keys(360);
+  std::vector<std::int32_t> values(keys.size());
+  for (std::size_t i = 0; i < keys.size(); ++i) {
+    keys[i]   = static_cast<std::int64_t>(i / 3);
+    values[i] = static_cast<std::int32_t>((i + 1) * (i + 1));
+  }
+  auto const whole = key_value_table(keys, values);
+  std::vector<cudf::size_type> cut{0};
+  for (auto const boundary : boundaries) {
+    cut.push_back(static_cast<cudf::size_type>(
+      std::lower_bound(keys.begin(), keys.end(), boundary) - keys.begin()));
+  }
+  cut.push_back(whole->num_rows());
+  std::vector<worker_t> owners;
+  std::vector<std::uint32_t> positions;
+  std::vector<std::shared_ptr<cucascade::data_batch>> own;
+  for (std::size_t g = 0; g < partitions; ++g) {
+    owners.push_back(static_cast<worker_t>(g / 3));
+    positions.push_back(static_cast<std::uint32_t>(2 * (g % 3) + 1));
+    auto const rows = cudf::slice(whole->view(), {cut[g], cut[g + 1]}).front();
+    own.push_back(gpu_batch(std::make_unique<cudf::table>(rows)));
+  }
+  REQUIRE(view_of(*own[5]).num_rows() == 0);
+
+  workers c(4, {.shuffle = true, .deliver_every = 3});
+  stream_id const stream = sirius::exchange::make_stream_id(46, 1);
+  std::vector<std::unique_ptr<sirius_physical_exchange_source>> sources;
+  for (worker_t r = 0; r < c.world(); ++r) {
+    sources.push_back(
+      std::make_unique<sirius_physical_exchange_source>(key_value_types(),
+                                                        0,
+                                                        c.all[r].service,
+                                                        stream,
+                                                        std::set<worker_t>{0, 1, 2, 3},
+                                                        /*ordered=*/false,
+                                                        /*ghost=*/true));
+  }
+  for (worker_t r = 0; r < c.world(); ++r) {
+    sirius_physical_exchange_sink sink(
+      key_value_types(), 0, c.all[r].service, stream, ghost_spec(f.preceding, f.following));
+    sink.set_ghost_partitions(boundary_table(boundaries), owners, positions);
+    // Each worker's tasks, last partition first.
+    for (std::size_t g = partitions; g-- > 0;) {
+      if (owners[g] == r) { sink_batch(sink, own[g], positions[g]); }
     }
     sink.finalize_operator();
   }
 
-  for (worker_t to = 0; to < c.world(); ++to) {
-    // The end of every worker's stream arrives, its own included.
-    wait_for_every_end(*ghosts[to], c.world());
-    for (worker_t from = 0; from < c.world(); ++from) {
-      // Worker `to` owns the keys from boundary to - 1 to boundary to. Its frames start
-      // `preceding` below the first and end `following` above the last.
-      std::vector<std::int64_t> want;
-      std::size_t want_batches = 0;
-      for (int i = 0; i < batches && from != to; ++i) {
-        auto const before = want.size();
-        for (auto const k : keys_of(*key_value_batch(from, i))) {
-          if (from < to ? k >= boundaries[to - 1] - preceding : k < boundaries[to] + following) {
-            want.push_back(k);
-          }
-        }
-        if (want.size() > before) { ++want_batches; }
-      }
-      std::vector<std::int64_t> got;
-      for (auto const& [number, batch] : ghosts[to]->batches[from]) {
-        auto k = keys_of(*batch);
-        got.insert(got.end(), k.begin(), k.end());
-      }
-      CHECK(got == want);
-      // A batch with no row in reach sends nothing, and neither does a worker to itself.
-      CHECK(ghosts[to]->batches[from].size() == want_batches);
-    }
+  std::vector<std::map<std::uint64_t, std::vector<std::shared_ptr<cucascade::data_batch>>>> ghosts;
+  for (auto& source : sources) {
+    ghosts.push_back(drain_by_position(*source));
   }
-  if (preceding < 1'000'000) {
-    // Worker 1 gets worker 0's keys from 1500 on, and worker 0 the first 300 of worker 1.
-    CHECK(ghosts[1]->batches[0].size() == 2);
-    CHECK(ghosts[0]->batches[1].size() == 1);
-    // Out of reach: workers 2 and 3 get nothing from worker 0, and worker 0 nothing from them.
-    for (worker_t far : {worker_t{2}, worker_t{3}}) {
-      CHECK(ghosts[far]->batches[0].empty());
-      CHECK(ghosts[0]->batches[far].empty());
+  std::vector<std::int64_t> got;
+  for (std::size_t g = 0; g < partitions; ++g) {
+    // A partition's task finds its segments by its own position: pre ++ own ++ post.
+    std::vector<cudf::table_view> parts;
+    cudf::size_type first_own = 0;
+    for (bool const following : {false, true}) {
+      if (following) { parts.push_back(view_of(*own[g])); }
+      auto const segments = ghosts[owners[g]].find(ghost_tag{positions[g], following, 0}.encode());
+      if (segments == ghosts[owners[g]].end()) { continue; }
+      for (auto const& batch : segments->second) {
+        parts.push_back(view_of(*batch));
+        if (!following) { first_own += parts.back().num_rows(); }
+      }
     }
-  } else {
-    // Worker 3 gets every row of the three workers below it.
-    CHECK(ghosts[3]->batches[0].size() == 2);
-    // Worker 0 gets all of worker 1 and, past it, worker 2's first 1000 keys.
-    CHECK(ghosts[0]->batches[1].size() == 2);
-    CHECK(ghosts[0]->batches[2].size() == 1);
+    auto const rows = cudf::concatenate(parts);
+    auto const sums = range_frame_sums(rows->view(), f.preceding, f.following);
+    // Only its own rows' results are complete, and only they are kept.
+    got.insert(
+      got.end(), sums.begin() + first_own, sums.begin() + first_own + view_of(*own[g]).num_rows());
+  }
+  CHECK(got == range_frame_sums(whole->view(), f.preceding, f.following));
+  // Partition 6, on worker 2, starts at key 50. Under 25 PRECEDING its frames reach back to key
+  // 25, in partition 2 on worker 0: past the empty partition 5 and all of 4 and 3 on worker 1.
+  if (f.preceding == 25) {
+    auto const& pre = ghosts[2].at(ghost_tag{positions[6], false, 0}.encode());
+    CHECK(pre.size() == 3);
+    CHECK(keys_of(*pre.front()).front() == 25);
   }
 }
 
@@ -542,20 +765,16 @@ TEST_CASE("workers evaluate a RANGE frame over their own rows and their ghost ro
   cut.push_back(whole->num_rows());
 
   workers c(4);
-  exchange_spec spec{.routing         = mode::ghost,
-                     .key_columns     = {0},
-                     .column_order    = {cudf::order::ASCENDING},
-                     .null_precedence = {cudf::null_order::BEFORE},
-                     .preceding       = f.preceding,
-                     .following       = f.following};
   auto const ghosts = receive_on_every_worker(c, 41);
   std::vector<std::shared_ptr<cucascade::data_batch>> own;
   for (worker_t r = 0; r < c.world(); ++r) {
     auto const range = cudf::slice(whole->view(), {cut[r], cut[r + 1]}).front();
     own.push_back(gpu_batch(std::make_unique<cudf::table>(range)));
-    sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[r].service, 41, spec);
-    sink.set_range_boundaries(boundary_table(f.boundaries));
-    sink_batch(sink, own[r]);
+    sirius_physical_exchange_sink sink(
+      key_value_types(), 0, c.all[r].service, 41, ghost_spec(f.preceding, f.following));
+    // Each worker's range is one partition, at position 0: a worker sends another one slice.
+    sink.set_ghost_partitions(boundary_table(f.boundaries), {0, 1, 2, 3}, {0, 0, 0, 0});
+    sink_batch(sink, own[r], std::size_t{0});
     sink.finalize_operator();
   }
 
@@ -573,25 +792,35 @@ TEST_CASE("workers evaluate a RANGE frame over their own rows and their ghost ro
   if (f.preceding == 3) { CHECK(got[5] == 16 + 25 + 36 + 49 + 64 + 81); }
 }
 
-TEST_CASE("a ghost exchange in a world of one sends nothing", "[exchange][operators]")
+TEST_CASE("a ghost exchange in a world of one sends ghost rows between its own partitions",
+          "[exchange][operators]")
 {
   workers c(1);
   auto const ghosts = receive_on_every_worker(c, 42);
-  sirius_physical_exchange_sink sink(key_value_types(),
-                                     0,
-                                     c.all[0].service,
-                                     42,
-                                     exchange_spec{.routing         = mode::ghost,
-                                                   .key_columns     = {0},
-                                                   .column_order    = {cudf::order::ASCENDING},
-                                                   .null_precedence = {cudf::null_order::BEFORE},
-                                                   .preceding       = 3,
-                                                   .following       = 2});
-  // As after a sort on one worker, which sets no boundaries.
-  sink_batch(sink, key_value_batch(0, 0));
-  sink.finalize_operator();
-  wait_for_every_end(*ghosts[0], 1);
-  CHECK(ghosts[0]->batches[0].empty());
+  sirius_physical_exchange_sink sink(key_value_types(), 0, c.all[0].service, 42, ghost_spec(3, 2));
+  SECTION("two partitions")
+  {
+    // The batches hold the keys below 2000 and from 2000 on.
+    sink.set_ghost_partitions(boundary_table({2000}), {0, 0}, {0, 1});
+    sink_batch(sink, key_value_batch(0, 1), std::size_t{1});
+    sink_batch(sink, key_value_batch(0, 0), std::size_t{0});
+    sink.finalize_operator();
+    wait_for_every_end(*ghosts[0], 1);
+    auto const& sent = ghosts[0]->batches[0];
+    REQUIRE(sent.size() == 2);
+    CHECK(keys_of(*sent.at(ghost_tag{1, false, 0}.encode())) ==
+          std::vector<std::int64_t>{1997, 1998, 1999});
+    CHECK(keys_of(*sent.at(ghost_tag{0, true, 1}.encode())) ==
+          std::vector<std::int64_t>{2000, 2001});
+  }
+  SECTION("one partition has no other to send to")
+  {
+    sink.set_ghost_partitions(boundary_table({}), {0}, {0});
+    sink_batch(sink, key_value_batch(0, 0), std::size_t{0});
+    sink.finalize_operator();
+    wait_for_every_end(*ghosts[0], 1);
+    CHECK(ghosts[0]->batches[0].empty());
+  }
 }
 
 TEST_CASE("senders work out the ghost rows of a ROWS frame from all-gathered row counts",
@@ -1686,12 +1915,7 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
                     Catch::Matchers::ContainsSubstring("before its boundaries are set"));
 
   // Ghost routing takes one ascending BIGINT key and offsets of 0 or more.
-  exchange_spec const ghost{.routing         = mode::ghost,
-                            .key_columns     = {0},
-                            .column_order    = {cudf::order::ASCENDING},
-                            .null_precedence = {cudf::null_order::BEFORE},
-                            .preceding       = 3,
-                            .following       = 2};
+  auto const ghost = ghost_spec(3, 2);
   reject({.routing = mode::ghost});
   reject({.routing = mode::ghost, .key_columns = {0}});
   reject({.routing         = mode::ghost,
@@ -1711,29 +1935,64 @@ TEST_CASE("an exchange sink rejects a spec that does not fit", "[exchange][opera
   bad.following = -1;
   reject(bad);
 
-  // Worker 0 sends up from the boundary less `preceding`, worker 1 down to the boundary plus
-  // `following`: neither may pass the limits of the key's type.
-  for (worker_t r = 0; r < c.world(); ++r) {
-    sirius_physical_exchange_sink ghost_sink(key_value_types(), 0, c.all[r].service, 14, ghost);
-    CHECK_NOTHROW(ghost_sink.set_range_boundaries(boundary_table({100})));
-    auto const limit = r == 0 ? std::numeric_limits<std::int64_t>::min() + 2
-                              : std::numeric_limits<std::int64_t>::max() - 1;
-    CHECK_THROWS_WITH(ghost_sink.set_range_boundaries(boundary_table({limit})),
+  // Its partitions: one boundary fewer than partitions, each partition on a worker, at a position
+  // of its own there.
+  sirius_physical_exchange_sink ghost_sink(key_value_types(), 0, c.all[0].service, 14, ghost);
+  auto const reject_partitions = [&](std::shared_ptr<cudf::table const> table,
+                                     std::vector<worker_t> owners,
+                                     std::vector<std::uint32_t> positions) {
+    CHECK_THROWS_AS(
+      ghost_sink.set_ghost_partitions(std::move(table), std::move(owners), std::move(positions)),
+      sirius::invalid_input_exception);
+  };
+  reject_partitions(nullptr, {0, 1}, {0, 0});
+  reject_partitions(boundaries({100, 200}, 1), {0, 1}, {0, 0});
+  reject_partitions(boundaries({100}, 2), {0, 1}, {0, 0});
+  reject_partitions(boundaries({100}, 1), {0, 1}, {0});
+  reject_partitions(boundaries({100}, 1), {0, 2}, {0, 0});
+  reject_partitions(boundaries({100}, 1), {1, 1}, {3, 3});
+  // A partition's frames start `preceding` below its lower boundary and end `following` above
+  // its upper one: neither may pass the limits of the key's type.
+  for (auto const limit : {std::numeric_limits<std::int64_t>::min() + 2,
+                           std::numeric_limits<std::int64_t>::max() - 1}) {
+    CHECK_THROWS_WITH(ghost_sink.set_ghost_partitions(boundary_table({limit}), {0, 1}, {0, 0}),
                       Catch::Matchers::ContainsSubstring("past the limits of BIGINT"));
   }
-  sirius_physical_exchange_sink ghost_sink(key_value_types(), 0, c.all[0].service, 14, ghost);
   std::vector<std::unique_ptr<cudf::column>> null_key;
   null_key.push_back(
     numeric_column(cudf::data_type{cudf::type_id::INT64}, std::vector<std::int64_t>{100}));
   null_every_seventh(*null_key.back(), utils::default_stream());
-  CHECK_THROWS_WITH(
-    ghost_sink.set_range_boundaries(std::make_shared<cudf::table const>(std::move(null_key))),
-    Catch::Matchers::ContainsSubstring("without NULLs"));
-  ghost_sink.set_range_boundaries(boundary_table({100}));
+  CHECK_THROWS_WITH(ghost_sink.set_ghost_partitions(
+                      std::make_shared<cudf::table const>(std::move(null_key)), {0, 1}, {0, 0}),
+                    Catch::Matchers::ContainsSubstring("without NULLs"));
+
+  // Its input: a partition of this worker, named by the batch's position, without NULL keys.
+  CHECK_THROWS_WITH(sink_batch(ghost_sink, key_value_batch(0, 0), std::size_t{0}),
+                    Catch::Matchers::ContainsSubstring("before its partitions are set"));
+  CHECK_NOTHROW(ghost_sink.set_ghost_partitions(boundary_table({100, 200}), {0, 0, 1}, {0, 5, 0}));
+  CHECK_THROWS_WITH(sink_batch(ghost_sink, key_value_batch(0, 0)),
+                    Catch::Matchers::ContainsSubstring("has no position"));
+  CHECK_THROWS_WITH(sink_batch(ghost_sink, key_value_batch(0, 0), std::size_t{1}),
+                    Catch::Matchers::ContainsSubstring("no partition of worker 0"));
   auto null_keys = key_value_table({1, 2, 3}, {1, 2, 3});
   null_every_seventh(null_keys->get_column(0), utils::default_stream());
-  CHECK_THROWS_WITH(sink_batch(ghost_sink, gpu_batch(std::move(null_keys))),
+  CHECK_THROWS_WITH(sink_batch(ghost_sink, gpu_batch(std::move(null_keys)), std::size_t{0}),
                     Catch::Matchers::ContainsSubstring("no NULL keys"));
+  // A partition is one batch: a second one at its position would repeat the first one's tags,
+  // which the transport refuses.
+  sink_batch(ghost_sink, gpu_batch(key_value_table({99}, {1})), std::size_t{0});
+  CHECK_THROWS_WITH(sink_batch(ghost_sink, gpu_batch(key_value_table({99}, {1})), std::size_t{0}),
+                    Catch::Matchers::ContainsSubstring("Duplicate batch position"));
+
+  // A source reads a batch's number as a gather's position or as a ghost tag, not both.
+  CHECK_THROWS_AS(sirius_physical_exchange_source(key_value_types(),
+                                                  0,
+                                                  c.all[0].service,
+                                                  15,
+                                                  {0, 1},
+                                                  /*ordered=*/true,
+                                                  /*ghost=*/true),
+                  sirius::invalid_input_exception);
 }
 
 TEST_CASE("a waiting exchange source walks on to this worker's unfinished producer",

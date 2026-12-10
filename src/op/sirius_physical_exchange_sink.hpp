@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace sirius::exchange {
@@ -43,11 +44,12 @@ struct exchange_spec {
                 ///< slice stays sorted.
     broadcast,  ///< Every row to every worker.
     gather,     ///< Every row to worker `target`.
-    ghost,      ///< Ghost rows of a window: each other worker gets the rows of this worker that
-                ///< its `RANGE BETWEEN preceding PRECEDING AND following FOLLOWING` frames reach,
-                ///< and this worker gets none. The input is this worker's range of a distributed
-                ///< sort on key_columns, one ascending BIGINT key without NULLs, and the
-                ///< boundaries are that sort's. Each slice stays sorted.
+    ghost,      ///< Ghost rows of a window: each other partition of a distributed sort on
+                ///< key_columns gets the rows of the input partition that its `RANGE BETWEEN
+                ///< preceding PRECEDING AND following FOLLOWING` frames reach, under a ghost_tag
+                ///< that names it; see set_ghost_partitions(). A task's input is one partition
+                ///< of that sort, as one batch at its MERGE_SORT position, on one ascending
+                ///< BIGINT key without NULLs. Each slice stays sorted.
   };
 
   /// Distinct from PARTITION's seed, which partitions each worker's share afterwards.
@@ -113,13 +115,21 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
 
   /// range: the world size - 1 boundary rows, over key_columns only, ascending in the spec's
   /// order; worker i gets rows from boundary i - 1 (inclusive) to boundary i (exclusive).
-  /// ghost: the same boundaries, which say that worker i owns the keys from boundary i - 1
-  /// (inclusive) to boundary i (exclusive). A row's frame spans its key - preceding to its key +
-  /// following, so a higher worker i gets the rows with a key of at least boundary i - 1 -
-  /// preceding, and a lower worker i those with a key below boundary i + following. The table is
-  /// read here, so it must be complete; a NULL boundary, or one that an offset carries past the
-  /// limits of BIGINT, is refused.
   void set_range_boundaries(std::shared_ptr<cudf::table const> boundaries);
+
+  /// ghost: every partition of the distributed sort, in key order. Partition g holds the keys
+  /// from boundary g - 1 (inclusive) to boundary g (exclusive). It lives on worker owners[g], as
+  /// that worker's partition positions[g] (its MERGE_SORT position). A row's frame spans its key -
+  /// preceding to its key + following, so an input partition below g sends it the rows with a key
+  /// of at least boundary g - 1 - preceding, tagged preceding, and one above g the rows with a key
+  /// below boundary g + following, tagged following. The slice goes to owners[g], which may be
+  /// this worker. The table is read here, so it must be complete; a NULL boundary, or one that an
+  /// offset carries past the limits of BIGINT, is refused.
+  /// @throws sirius::invalid_input_exception unless there is one boundary row fewer than
+  ///         partitions, every owner is a worker, and no worker has two partitions at one position.
+  void set_ghost_partitions(std::shared_ptr<cudf::table const> boundaries,
+                            std::vector<exchange::worker_t> owners,
+                            std::vector<std::uint32_t> positions);
 
   /// Splits each batch into its workers' slices, as routed_operator_data. Done here rather than in
   /// sink(): an OOM here reschedules the task, while one in sink() fails the query, since sink()
@@ -128,8 +138,8 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
                                          ::cuda::stream_ref stream) override;
 
   /// Sends each slice to its worker. An ordered gather forwards each batch's optional position
-  /// to the transport, which rejects repeated positions or mixed numbering on that stream to
-  /// that worker.
+  /// to the transport, and a ghost sink each slice's ghost_tag; the transport rejects repeated
+  /// numbers or mixed numbering on that stream to that worker.
   void sink(const operator_data& input_data, ::cuda::stream_ref stream) override;
 
   /// An empty table shaped like the batches this sink's input produced, or null before the first
@@ -152,12 +162,28 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
     std::shared_ptr<cucascade::data_batch> const& handle,
     ::cuda::stream_ref stream);
 
+  struct ghost_partitions {
+    /// Each boundary less `preceding`, then each boundary plus `following`.
+    std::unique_ptr<cudf::table> reach;
+    std::vector<exchange::worker_t> owners;
+    std::vector<std::uint32_t> positions;
+  };
+
+  /// Appends the slices of @p batch, this worker's partition at @p position, that the other
+  /// partitions need, each with its worker and its ghost_tag.
+  void route_ghost(cucascade::read_only_data_batch const& batch,
+                   std::optional<std::size_t> position,
+                   ::cuda::stream_ref stream,
+                   std::vector<std::shared_ptr<cucascade::data_batch>>& slices,
+                   std::vector<std::size_t>& workers,
+                   std::vector<std::uint64_t>& numbers);
+
   std::shared_ptr<exchange::exchange_service> _service;
   exchange::stream_id _stream;
   exchange_spec _spec;
   std::mutex _boundaries_mutex;
-  /// ghost: boundary i + following below this worker, boundary i - preceding from it on.
   std::shared_ptr<cudf::table const> _boundaries;
+  std::shared_ptr<ghost_partitions const> _ghost_partitions;
   mutable std::mutex _input_schema_mutex;
   /// Empty, with the columns of the first input batch.
   std::unique_ptr<cudf::table> _input_schema;
