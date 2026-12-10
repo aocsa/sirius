@@ -9,7 +9,9 @@
 #include "exec/query_group.hpp"
 #include "exec/streaming_fragment.hpp"
 #include "expression/ast/node.hpp"
+#include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_filter.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_nested_loop_join.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -24,6 +26,7 @@
 #include <unistd.h>
 #include <utils/sirius_test_env.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -1777,4 +1780,243 @@ TEST_CASE("a member that joins after a normal end of its execution is cancelled 
   CHECK_THROWS_WITH(refused.fragment->start(), ContainsSubstring("has ended"));
   CHECK_THROWS_WITH(refused.fragment->wait(), ContainsSubstring("has ended"));
   CHECK(await([&] { return told->failed(); }));
+}
+
+TEST_CASE("a split scan with a predicate returns the rows that the predicate keeps",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  auto const path  = data_path("lineitem");
+  auto const lines = flags(all_of_lineitem());
+  auto const kept =
+    lines
+      .scan_predicate(lines.column(0)
+                        .value()
+                        .compare(Comparison::equal, Expression::literal_string("R").value())
+                        .value())
+      .value();
+  auto const rows = counts(*result_of(one, plan_of(counted(kept).output("result").value())));
+  CHECK(rows == counts(*one.answer("SELECT l_returnflag, count(*) FROM read_parquet('" + path +
+                                   "') WHERE l_returnflag = 'R' GROUP BY l_returnflag")));
+  CHECK(rows.size() == 1);
+}
+
+TEST_CASE(
+  "a partial aggregate that states a HAVING drops whole groups where the footers of its "
+  "scan show them",
+  "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  // 5 row groups in the order of l_orderkey: the key ranges of two of them meet at an end, so
+  // their mins and maxes are 8 values. Every row group has every l_partkey.
+  Field fields[] = {{"l_partkey", DataType::int64, true}, {"l_orderkey", DataType::int64, true}};
+  auto const scan =
+    PlanNode::scan_parquet_splits("lineitem", all_of_lineitem(), schema_of(fields)).value();
+
+  /// The HAVING that a partial aggregate of @p rows by @p keys with @p measure gets, which
+  /// states that its second output column is more than 1.
+  auto const lowered = [&](const PlanNode& rows, std::vector<std::size_t> keys, Measure measure) {
+    Measure measures[] = {measure};
+    auto const partial = rows.aggregate(AggregatePhase::partial, keys, measures).value();
+    auto const stated =
+      partial
+        .having(partial.column(keys.size())
+                  .value()
+                  .compare(Comparison::greater, Expression::literal_int64(1).value())
+                  .value())
+        .value();
+    auto const body = one.operators_of(plan_of(stated.output("result").value()));
+    REQUIRE(body->type == T::HASH_GROUP_BY);
+    return body->Cast<sirius::op::sirius_physical_grouped_aggregate>().complete_groups;
+  };
+  const Measure count{AggregateFunction::count_star, 0, "lines"};
+
+  one.in_transaction([&] {
+    // The order key is the second key: the first one that the footers show in row groups
+    // whose ranges meet at most at their ends.
+    auto const by_order = lowered(scan, {0, 1}, count);
+    REQUIRE(by_order);
+    CHECK(by_order->key == 1);
+    CHECK(by_order->row_group_bounds->size() == 8);
+    // Through a filter and a column that a project node passes on.
+    auto const kept = scan
+                        .filter(scan.column(0)
+                                  .value()
+                                  .compare(Comparison::less, Expression::literal_int64(9).value())
+                                  .value())
+                        .value();
+    NamedExpression key_only[] = {{"k", kept.column(1).value()}};
+    auto const passed          = lowered(kept.project(key_only).value(), {0}, count);
+    REQUIRE(passed);
+    CHECK(passed->key == 0);
+    // No key that is whole in a row group, and a sum of Int64, whose state is not its value:
+    // nothing is dropped.
+    CHECK_FALSE(lowered(scan, {0}, count));
+    CHECK_FALSE(lowered(scan, {1}, {AggregateFunction::sum, 0, "parts"}));
+    // The engine's setting turns it off.
+    auto sirius_ctx = one.con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    auto& enabled   = sirius_ctx->get_config().get_operator_params().enable_complete_group_having;
+    enabled         = false;
+    CHECK_FALSE(lowered(scan, {1}, count));
+    enabled = true;
+  });
+}
+
+TEST_CASE("a count join returns each right key with the number of left rows that match it",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  auto const whole = [](const char* table) {
+    auto const path = data_path(table);
+    return std::vector<ScanSplit>{
+      {path, 0, static_cast<std::uint64_t>(std::filesystem::file_size(path))}};
+  };
+  Field customer_fields[] = {custkey};
+  Field order_fields[]    = {order_custkey};
+  auto const customers =
+    PlanNode::scan_parquet_splits("customer", whole("customer"), schema_of(customer_fields))
+      .value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", whole("orders"), schema_of(order_fields)).value();
+  std::size_t key[] = {0};
+  auto const plan =
+    plan_of(orders.hash_join_count(customers, JoinBuildSide::right, key, key, "c_count").value());
+
+  one.in_transaction([&] {
+    auto const body = one.operators_of(plan);
+    REQUIRE(body->type == T::HASH_JOIN);
+    auto const& join = body->Cast<sirius::op::sirius_physical_hash_join>();
+    CHECK(join.join_type == duckdb::JoinType::RIGHT);
+    CHECK(join.build_counts().has_value());
+  });
+  auto rows = rows_of(*result_of(one, plan));
+  auto expected =
+    rows_of(*one.answer("SELECT c_custkey, count(o_custkey) FROM read_parquet('" +
+                        data_path("customer") + "') LEFT JOIN read_parquet('" +
+                        data_path("orders") + "') ON c_custkey = o_custkey GROUP BY c_custkey"));
+  std::ranges::sort(rows);
+  std::ranges::sort(expected);
+  CHECK_FALSE(rows.empty());
+  CHECK(rows == expected);
+
+  // A count join builds no runtime filter.
+  auto const filtering =
+    orders
+      .hash_join_count(
+        customers.runtime_filter_sink(7, 0).value(), JoinBuildSide::right, key, key, "c_count")
+      .value();
+  CHECK_THAT(refusal_of(filtering).reason, ContainsSubstring("builds no runtime filter"));
+}
+
+TEST_CASE("exchange sources that share an edge each read every row of it", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  auto const path  = data_path("lineitem");
+  auto const whole = counts(*one.answer("SELECT l_returnflag, count(*) FROM read_parquet('" + path +
+                                        "') GROUP BY l_returnflag"));
+  auto const port  = hash_port(3, 1);
+  auto const sender = plan_of(flags(all_of_lineitem()).exchange_sink(port).value());
+  std::size_t key[] = {0};
+  // Every flag of the left source is one of the right source's: the semi join keeps every row.
+  auto const reader = [&](const PlanNode& left, const PlanNode& right) {
+    return plan_of(
+      counted(left.hash_join(right, JoinType::left_semi, JoinBuildSide::right, key, key).value())
+        .output("result")
+        .value());
+  };
+  auto const shared  = flags_from(port).shared().value();
+  auto const reading = reader(shared, flags_from(port).shared().value());
+  loopback_workers alone(1, one.gpu());
+  const sirius_plan* given[] = {sender.c_plan(), reading.c_plan()};
+  std::map<std::string, std::int64_t> rows;
+  one.in_transaction([&] {
+    auto spec        = spec_of(given, bindings_of(alone, 0, "shared", {{3, {0}}}));
+    auto const query = spec.edges->query;
+    spec.operators   = [operators = std::move(spec.operators)](duckdb::ClientContext& context) {
+      auto body = operators(context);
+      // The edge's one source is the definition of a CTE that both readers scan.
+      REQUIRE(body->type == T::CTE);
+      CHECK(body->Cast<sirius::op::sirius_physical_cte>().cte_scans.size() == 2);
+      return body;
+    };
+    streaming_fragment fragment(*one.con.context, std::move(spec));
+    fragment.build();
+    run_within_a_minute(fragment, *alone.all[0].service, query);
+    auto result = fragment.take_result();
+    REQUIRE_FALSE(result->HasError());
+    rows = counts(*result);
+    exchange::end_query(*alone.all[0].service, query);
+  });
+  CHECK(rows == whole);
+
+  // Two sources of one edge that do not state it shared, sources of which one states it, and
+  // one source that states it.
+  auto const bindings           = bindings_of(alone, 0, "refused", {{3, {0}}});
+  auto const apart              = reader(flags_from(port), flags_from(port));
+  const sirius_plan* unstated[] = {sender.c_plan(), apart.c_plan()};
+  CHECK_THAT(refusal_of(unstated, bindings).reason,
+             ContainsSubstring("unless each states it shared"));
+  auto const mixed          = reader(flags_from(port), shared);
+  const sirius_plan* half[] = {sender.c_plan(), mixed.c_plan()};
+  CHECK_THROWS_WITH(prepare(half, bindings), ContainsSubstring("not every one states it shared"));
+  auto const lone           = plan_of(counted(shared).output("result").value());
+  const sirius_plan* once[] = {sender.c_plan(), lone.c_plan()};
+  CHECK_THROWS_WITH(prepare(once, bindings),
+                    ContainsSubstring("one exchange source of this process reads it"));
+}
+
+TEST_CASE("prepare() refuses runtime filter merges that the caller got wrong", "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  Field line_fields[]      = {{"l_orderkey", DataType::int64, true},
+                              {"l_partkey", DataType::int64, true}};
+  Field order_fields[]     = {{"o_orderkey", DataType::int64, true},
+                              {"o_custkey", DataType::int64, true}};
+  ScanSplit line_splits[]  = {{data_path("lineitem"), 0, 100}};
+  ScanSplit order_splits[] = {{data_path("orders"), 0, 100}};
+  auto const lines = PlanNode::scan_parquet_splits("lineitem", line_splits, schema_of(line_fields))
+                       .value()
+                       .runtime_filter_source(7, 0, FilterWait::build)
+                       .value()
+                       .runtime_filter_source(8, 1, FilterWait::build)
+                       .value();
+  auto const orders =
+    PlanNode::scan_parquet_splits("orders", order_splits, schema_of(order_fields)).value();
+  std::size_t keys[] = {0, 1};
+  /// lineitem joined with orders on two keys, which builds filter 7 with @p first and filter 8
+  /// with @p second.
+  auto const joined = [&](std::optional<FilterMerge> first, std::optional<FilterMerge> second) {
+    auto built = orders.runtime_filter_sink(7, 0).value();
+    if (first) { built = built.runtime_filter_sink_merge(*first).value(); }
+    built = built.runtime_filter_sink(8, 1).value();
+    if (second) { built = built.runtime_filter_sink_merge(*second).value(); }
+    return plan_of(
+      lines.hash_join(built, JoinType::inner, JoinBuildSide::right, keys, keys).value());
+  };
+  loopback_workers alone(1, one.gpu());
+  auto const bindings    = bindings_of(alone, 0, "merges", {});
+  auto const prepared_of = [&](const Plan& plan) {
+    const sirius_plan* given[] = {plan.c_plan()};
+    return prepare(given, bindings);
+  };
+
+  // One merge on both sinks, across the one rank of the exchange.
+  CHECK(std::holds_alternative<prepared>(
+    prepared_of(joined(FilterMerge{40, 1, 1000}, FilterMerge{40, 1, 1000}))));
+  CHECK_THROWS_WITH(prepared_of(joined(FilterMerge{40, 1, 1000}, std::nullopt)),
+                    ContainsSubstring("do not state one merge"));
+  CHECK_THROWS_WITH(prepared_of(joined(FilterMerge{40, 1, 1000}, FilterMerge{41, 1, 1000})),
+                    ContainsSubstring("do not state one merge"));
+  CHECK_THROWS_WITH(prepared_of(joined(FilterMerge{40, 2, 1000}, FilterMerge{40, 2, 1000})),
+                    ContainsSubstring("and the exchange has 1 rank(s)"));
+  // The two keys take two edge numbers, of which the second does not fit a stream id.
+  auto const last =
+    static_cast<std::uint32_t>((std::uint64_t{1} << exchange::query_stream_bits) - 1);
+  CHECK_THROWS_WITH(prepared_of(joined(FilterMerge{last, 1, 1000}, FilterMerge{last, 1, 1000})),
+                    ContainsSubstring("takes edge number"));
 }

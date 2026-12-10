@@ -492,8 +492,31 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   that feed one another in a circle, and a group that states no timeout unless it states one
   member, where a member that never joins or a seal that never comes would hold the group's
   permit for ever.
-- **Nothing the plans cause throws in `build()`.** Every check of the plans is in `prepare()`.
-  The operator source throws only for what the connection lacks, such as its Sirius state.
+- **Nothing the plans cause throws in `build()`.** Every check of the plans is in `prepare()`,
+  but two of a filter merge (see Engine statements). The operator source otherwise throws only
+  for what the connection lacks, such as its Sirius state.
+
+### Engine statements
+
+Five factories of the plan API state an engine feature on a node, and `prepare()` lowers each
+to that feature:
+
+| Statement | Lowers to |
+| --- | --- |
+| `sirius_plan_scan_predicate()` | The `GPU_SCAN` gets the predicate as the table filters a planned scan gets from the optimizer: it prunes row groups by their statistics and drops rows. |
+| `sirius_plan_aggregate_having()` | The `HASH_GROUP_BY` of the PARTIAL aggregate gets the `complete_group_having` that `distribute_plan()` gives a partial aggregate under a HAVING (`planner::install_complete_group_having()`), for the first Int64 or Int32 key it reads from a split scan through filters, runtime filter sources and passed-on columns. The footers are read when the fragment is built. That no group is in two files is the host's statement. |
+| `sirius_plan_hash_join_count()` | A `HASH_JOIN` of type `RIGHT` that counts the matches of each build key (`enable_build_counts()`). A runtime filter sink on its right input is `unsupported`. |
+| `sirius_plan_exchange_source_shared()` | The sources of one edge become one `EXCHANGE_SOURCE`, the definition of a `CTE` at the top of the fragment, and a `CTE_SCAN` each. Such a source takes no sink of a plan that this process does not read, and no runtime filter crosses its edge. |
+| `sirius_plan_runtime_filter_sink_merge()` | The join builds Bloom filters of one size, for the stated build rows within the Bloom budget of a GPU, and publishes the union of every rank's (`op::bloom_all_gather_merge`), on the stream of the merge's edge number and the next for each further key. |
+
+`prepare()` throws `sirius::invalid_input_exception` on sources of one edge of which only some
+state it shared or that differ in column types or senders, on a lone source that states it, on
+a plan that no plan of the process reads under a shared edge or under the right input of a join
+that merges, on sinks of one join that do not state one merge, on a merge whose sender count is
+not the number of ranks of the exchange, and on a merge edge number that a port or another merge
+uses or that does not fit a stream id. Two checks of a merge are left to the build of the
+operators, which needs the engine's settings: the exchange service of the bindings, and Bloom
+filters that fit the budget of a GPU at their smallest size.
 
 ## Executions
 

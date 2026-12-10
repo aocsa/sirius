@@ -21,9 +21,10 @@ extern "C" {
  * Optional diagnostics follow sirius_error's ownership contract. No exceptions cross the ABI.
  *
  * A plan is a tree of nodes. Its leaves are Parquet scans, of a local file, of an S3 object or of
- * a list of byte-range splits of local files, and exchange sources. Over them are filters,
- * project nodes, aggregates, sorts, top-N nodes, hash joins of seven types, nested-loop joins
- * and the sinks and sources of runtime filters. The root can be a terminal, an exchange sink or a
+ * a list of byte-range splits of local files, which can apply a predicate, and exchange sources.
+ * Over them are filters, project nodes, aggregates, sorts, top-N nodes, hash joins of seven
+ * types, a hash join that counts matches, nested-loop joins and the sinks and sources of
+ * runtime filters. The root can be a terminal, an exchange sink or a
  * named output, which is the input of no node. An exchange sink and an exchange source are the
  * ports of a plan: each states the contract of its edge, and nothing in this API connects two ports
  * or compares their contracts. Expressions are column references, literals, comparisons, AND, OR
@@ -142,6 +143,24 @@ SIRIUS_EXPORT sirius_status sirius_plan_scan_parquet_splits(const char* table,
                                                             sirius_plan_node** out_node,
                                                             sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
+/** Describe a split scan that applies predicate itself: it reads no row group that the file's
+ * statistics rule out and returns only the rows for which predicate is true. scan is a node of
+ * sirius_plan_scan_parquet_splits() without a predicate; the result is a scan of the same
+ * splits and schema, and the expressions above it are scoped to the result. predicate is
+ * Boolean, scoped to scan, and is one term or terms joined by AND. A term compares one column
+ * with one literal of the column's type, on either side, by any sirius_comparison; or it is
+ * equalities of one column with literals, joined by OR (an IN list). Literals are not NULL.
+ * Column types: Int64, Int32, Float64, Date32, String. Anything else is refused: state it as a
+ * sirius_plan_filter() over the scan. scan, predicate, and out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *pruned = NULL;
+ * sirius_status status = sirius_plan_scan_predicate(scan, predicate, &pruned, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_scan_predicate(const sirius_plan_node* scan,
+                                                       const sirius_expression* predicate,
+                                                       sirius_plan_node** out_node,
+                                                       sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Create a reference scoped to input at a zero-based column position. Its type and
  * nullability come from the schema. input and out_expression must not be NULL.
  * @code{.c}
@@ -480,6 +499,35 @@ SIRIUS_EXPORT sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
                                                   size_t measure_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** State the HAVING of the query on a PARTIAL aggregate. The result is partial with one more
+ * property: it may leave out a group for which predicate is not TRUE, where it has every row of
+ * the group in one batch of its input. Its input, keys, measures, states and schema are those
+ * of partial, a SIRIUS_AGGREGATE_PARTIAL aggregate with at least one key and no HAVING.
+ * predicate is Boolean and reads the columns of partial, as
+ * sirius_expression_column(partial, ...) names them, or none.
+ *
+ * With it the host states that no group of the aggregate has rows in two files of the split scan
+ * it reads, over the splits of every process that runs the aggregate. The engine knows a group
+ * whole where an Int64 or Int32 key, which the aggregate reads from that scan through filters,
+ * runtime filter sources and columns that a project node passes on, lies inside the key range
+ * of one row group and the row groups of each file hold key ranges that meet at most at their
+ * ends; it reads that from the footers. Any other group stays, and so does every group where a
+ * measure's state is not its value: an average, or a sum of an Int64 column. The plans still
+ * merge the states in a FINAL aggregate and filter them by the predicate.
+ * @code{.c}
+ * sirius_expression *sum = NULL, *limit = NULL, *large = NULL;
+ * sirius_expression_column(partial, 1, &sum, NULL);
+ * sirius_expression_literal_float64(300, &limit, NULL);
+ * sirius_expression_compare(sum, SIRIUS_COMPARISON_GREATER, limit, &large, NULL);
+ * sirius_plan_node *kept = NULL;
+ * sirius_status status = sirius_plan_aggregate_having(partial, large, &kept, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_aggregate_having(const sirius_plan_node* partial,
+                                                         const sirius_expression* predicate,
+                                                         sirius_plan_node** out_node,
+                                                         sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Fixed-width selector of the rows a hash join returns, named by its left and right input. */
 typedef uint32_t sirius_join_type;
 enum {
@@ -538,6 +586,37 @@ SIRIUS_EXPORT sirius_status sirius_plan_hash_join(const sirius_plan_node* left,
                                                   size_t key_count,
                                                   sirius_plan_node** out_node,
                                                   sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** Count the rows of left, the first input, that match each key of right, the second: a hash
+ * join that returns no pair. `left_keys[0]` and `right_keys[0]` are zero-based columns of one
+ * type, and key_count is 1. The output is the right key column, then count_name, an Int64 that
+ * is never NULL: for each value of the right key, NULL among them, the number of pairs of a
+ * right row and a left row whose keys are equal and not NULL, which is 0 where no left row
+ * matches. Where the right keys are distinct that is each right row's key with the number of
+ * left rows that match it. A key that several right rows have may be in more than one row of
+ * the output, whose counts add up to that number. It is the count of the left key by the right
+ * key over a SIRIUS_JOIN_RIGHT join, from the join alone. The inputs are not swapped, and
+ * build_side is that of sirius_plan_hash_join(). A process counts the rows it reads: where
+ * several processes run the join, an edge hashes both inputs on the key. count_name is
+ * nonempty UTF-8 without NUL, is copied, and is not the name of the key column. left, right
+ * and out_node must not be NULL.
+ * @code{.c}
+ * size_t order_customer = 0, customer_key = 0;
+ * sirius_plan_node *counts = NULL;
+ * sirius_status status = sirius_plan_hash_join_count(
+ *   orders, customers, SIRIUS_JOIN_BUILD_RIGHT, &order_customer, &customer_key, 1, "c_count", 7,
+ *   &counts, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_hash_join_count(const sirius_plan_node* left,
+                                                        const sirius_plan_node* right,
+                                                        sirius_join_build_side build_side,
+                                                        const size_t* left_keys,
+                                                        const size_t* right_keys,
+                                                        size_t key_count,
+                                                        const char* count_name,
+                                                        size_t count_name_size,
+                                                        sirius_plan_node** out_node,
+                                                        sirius_error** out_error) SIRIUS_C_NOEXCEPT;
 /** Pair each row of left, the first input, with each row of right, the second: an inner
  * nested-loop join without a condition. The output is left's columns, then right's, and their
  * names are unique together. The inputs are not swapped. A condition on the pairs is a filter
@@ -677,6 +756,23 @@ SIRIUS_EXPORT sirius_status sirius_plan_exchange_source(const sirius_schema* sch
                                                         uint32_t partition,
                                                         sirius_plan_node** out_node,
                                                         sirius_error** out_error) SIRIUS_C_NOEXCEPT;
+/** State that more than one exchange source reads the partition of source in its process.
+ * source is a node of sirius_plan_exchange_source() that does not state it; the result is a
+ * source of the same schema, port and partition. Each of the sources reads every row that the
+ * edge brings the partition, one time, and the rows cross the edge one time. The sources are in
+ * one plan, or in plans of one execution that one process runs, and every one of them states
+ * it, with the same column types and port. No runtime filter crosses the edge: a runtime filter
+ * source in a plan that sends on it applies a filter whose sink is in that plan. source and
+ * out_node must not be NULL.
+ * @code{.c}
+ * sirius_plan_node *shared = NULL;
+ * sirius_status status = sirius_plan_exchange_source_shared(source, &shared, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_exchange_source_shared(const sirius_plan_node* source,
+                                                               sirius_plan_node** out_node,
+                                                               sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
 /** Give the rows of input as a result of the plan, under a nonempty UTF-8 name. The node is a
  * terminal: it keeps its input's schema and cannot be the input of another node. input and
  * out_node must not be NULL.
@@ -714,6 +810,38 @@ SIRIUS_EXPORT sirius_status sirius_plan_runtime_filter_sink(const sirius_plan_no
                                                             size_t column,
                                                             sirius_plan_node** out_node,
                                                             sirius_error** out_error)
+  SIRIUS_C_NOEXCEPT;
+/** How a runtime filter sink merges its filter across the processes of an execution. It is for
+ * an input that an edge hashed across the processes, where the filter of one process lacks the
+ * values of the others: each process builds a filter of one size from the values its sink
+ * gets, and the sources of the filter in every process apply the union. sender_count is the
+ * number of processes that run a plan with the sink, at least 1. edge_id is an edge number of
+ * the execution that the merge takes for itself: no port and no other merge uses it. build_rows
+ * is the number of rows the sinks get over all the processes, at least 1, which sizes the
+ * filters. Every process states the same merge.
+ *
+ * The sinks on the right input of one hash join merge together: all of them state one merge,
+ * which takes n edge numbers from edge_id on, n being the number of columns those sinks name.
+ */
+typedef struct sirius_filter_merge {
+  uint32_t edge_id;
+  uint32_t sender_count;
+  uint64_t build_rows;
+} sirius_filter_merge;
+/** State that a runtime filter sink merges its filter across processes. sink is a node of
+ * sirius_plan_runtime_filter_sink() without a merge; the result is a sink of the same input,
+ * filter id and column that merges as merge states. A merge that breaks a rule of
+ * sirius_filter_merge is refused. sink, merge and out_node must not be NULL.
+ * @code{.c}
+ * sirius_filter_merge merge = {40, 4, 1500000000};
+ * sirius_plan_node *merged = NULL;
+ * sirius_status status = sirius_plan_runtime_filter_sink_merge(held, &merge, &merged, NULL);
+ * @endcode
+ */
+SIRIUS_EXPORT sirius_status sirius_plan_runtime_filter_sink_merge(const sirius_plan_node* sink,
+                                                                  const sirius_filter_merge* merge,
+                                                                  sirius_plan_node** out_node,
+                                                                  sirius_error** out_error)
   SIRIUS_C_NOEXCEPT;
 /** A source of runtime filter filter_id: keeps the rows of input whose column can match a value
  * the filter holds. It can let extra rows pass and never drops a row that matches. The node

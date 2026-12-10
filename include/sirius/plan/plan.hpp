@@ -128,6 +128,20 @@ struct AggregateState {
   AggregateFunction function{AggregateFunction::count_star};  ///< What the measure computes.
   std::optional<DataType> input;  ///< The type the measure reads; none for a count_star.
 };
+/// How PlanNode::runtime_filter_sink_merge() merges a runtime filter across the processes of an
+/// execution: each of sender_count processes builds a filter of one size from the values its
+/// sink gets, and the sources of the filter in every process apply the union. edge_id is an
+/// edge number of the execution that the merge takes for itself, and build_rows the number of
+/// rows the sinks get over all the processes. The sinks on the right input of one hash join
+/// state one merge, which takes one edge number from edge_id on for each column they name.
+/// @code{.cpp}
+/// sirius::FilterMerge merge{40, 4, 1'500'000'000};
+/// @endcode
+struct FilterMerge {
+  std::uint32_t edge_id{};       ///< The first edge number the merge takes.
+  std::uint32_t sender_count{};  ///< The processes that run a plan with the sink.
+  std::uint64_t build_rows{};    ///< The rows the sinks get over all the processes.
+};
 /// One split of a scan: the byte range [offset, offset + length) of a local Parquet file.
 /// A split owns the row groups that start inside its range.
 /// @code{.cpp}
@@ -649,6 +663,28 @@ class PlanNode {
     }
   }
 
+  /// This node, a scan_parquet_splits() node without a predicate, as a scan that applies
+  /// @p predicate itself: it reads no row group that the file's statistics rule out and
+  /// returns only the rows for which the predicate is true. The predicate is scoped to this
+  /// node, and the expressions above the scan to the result. It is one term or terms joined by
+  /// and_(): a comparison of one column with one literal of its type, or equalities of one
+  /// column with literals joined by or_(). Anything else returns ErrorCode::invalid_argument:
+  /// state it as a filter() over the scan.
+  /// @code{.cpp}
+  /// auto pruned = scan->scan_predicate(*predicate);
+  /// if (!pruned) return std::unexpected(pruned.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> scan_predicate(
+    const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_scan_predicate(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Reference the column at a zero-based position in this node's output. The
   /// expression retains this node and inherits the field's type and nullability.
   /// An index at or beyond schema().size() returns ErrorCode::invalid_argument.
@@ -821,6 +857,59 @@ class PlanNode {
     return PlanNode(result);
   }
 
+  /// This node, a partial aggregate with keys and no HAVING, with the HAVING of the query: it
+  /// may leave out a group for which @p predicate is not true, where it has every row of the
+  /// group in one batch of its input. The predicate reads the columns of this node. The host
+  /// states with it that no group has rows in two files of the split scan the aggregate reads.
+  /// The plans still merge the states in a final aggregate and filter them by the predicate.
+  /// @code{.cpp}
+  /// auto kept = partial->having(*large);
+  /// if (!kept) return std::unexpected(kept.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> having(const Expression& predicate) const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_aggregate_having(handle_, predicate.handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// Count the rows of this node, the left input, that match each key of @p right: a hash join
+  /// that returns no pair. The output is the key column of @p right, then @p count_name, an
+  /// Int64 that is never NULL: 0 where no row of this node matches. It has one key. The inputs
+  /// are not swapped, and @p build_side is that of hash_join().
+  /// @code{.cpp}
+  /// std::size_t order_customer[] = {0}, customer_key[] = {0};
+  /// auto counts = orders->hash_join_count(
+  ///   *customers, sirius::JoinBuildSide::right, order_customer, customer_key, "c_count");
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> hash_join_count(
+    const PlanNode& right,
+    JoinBuildSide build_side,
+    std::span<const std::size_t> left_keys,
+    std::span<const std::size_t> right_keys,
+    std::string_view count_name) const noexcept
+  {
+    if (left_keys.size() != right_keys.size())
+      return std::unexpected(Error{ErrorCode::invalid_argument, {}});
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_hash_join_count(handle_,
+                                                    right.handle_,
+                                                    static_cast<sirius_join_build_side>(build_side),
+                                                    left_keys.data(),
+                                                    right_keys.data(),
+                                                    left_keys.size(),
+                                                    count_name.data(),
+                                                    count_name.size(),
+                                                    &result,
+                                                    &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Inner nested-loop join of this node, the left input, with @p right: each row of this node
   /// with each row of @p right, this node's columns, then those of @p right. The inputs are
   /// not swapped. A condition on the pairs is a filter() of the result, whose predicate reads
@@ -985,6 +1074,22 @@ class PlanNode {
     }
   }
 
+  /// This node, an exchange_source(), stated as one of several sources that read its partition
+  /// in a process. Each of them reads every row the edge brings the partition, one time, and
+  /// every one states it, with the same column types and port.
+  /// @code{.cpp}
+  /// auto shared = source->shared();
+  /// if (!shared) return std::unexpected(shared.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> shared() const noexcept
+  {
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status        = sirius_plan_exchange_source_shared(handle_, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
   /// Give this node's rows as a result of the plan, under a name. The result is a terminal: it
   /// keeps this node's schema and cannot be the input of another node.
   /// @code{.cpp}
@@ -1018,6 +1123,24 @@ class PlanNode {
     sirius_error* diagnostic = nullptr;
     const auto status =
       sirius_plan_runtime_filter_sink(handle_, filter_id, column, &result, &diagnostic);
+    if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
+    return PlanNode(result);
+  }
+
+  /// This node, a runtime_filter_sink() without a merge, as a sink that merges its filter
+  /// across processes as @p merge states.
+  /// @code{.cpp}
+  /// auto merged = held->runtime_filter_sink_merge({40, 4, 1'500'000'000});
+  /// if (!merged) return std::unexpected(merged.error());
+  /// @endcode
+  [[nodiscard]] std::expected<PlanNode, Error> runtime_filter_sink_merge(
+    const FilterMerge& merge) const noexcept
+  {
+    const sirius_filter_merge stated{merge.edge_id, merge.sender_count, merge.build_rows};
+    sirius_plan_node* result = nullptr;
+    sirius_error* diagnostic = nullptr;
+    const auto status =
+      sirius_plan_runtime_filter_sink_merge(handle_, &stated, &result, &diagnostic);
     if (status != SIRIUS_SUCCESS) return std::unexpected(Error::from_c(status, diagnostic));
     return PlanNode(result);
   }

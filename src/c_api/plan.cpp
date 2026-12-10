@@ -293,6 +293,34 @@ std::string port_text(const sirius_schema& schema, const port& port)
          " partitions=" + std::to_string(port.partition_count) +
          " senders=" + std::to_string(port.sender_count) + states;
 }
+/// The predicate @p terms of a scan of @p schema, as ` where=[a >= 5 AND b IN ("x", "y")]`.
+std::string scan_predicate_text(const sirius_schema& schema, const std::vector<scan_term>& terms)
+{
+  if (terms.empty()) { return {}; }
+  auto text = [](const sirius_expression& literal) -> std::string {
+    if (auto value = std::get_if<int64_t>(&literal.value)) { return std::to_string(*value); }
+    if (auto value = std::get_if<int32_t>(&literal.value)) { return std::to_string(*value); }
+    if (auto value = std::get_if<double>(&literal.value)) { return absl::StrCat(*value); }
+    if (auto value = std::get_if<date>(&literal.value)) {
+      return "date32 '" + date_text(value->days) + "'";
+    }
+    return quoted(std::get<std::string>(literal.value));
+  };
+  std::string result;
+  for (const auto& term : terms) {
+    result += (result.empty() ? "" : " AND ") + absl::CHexEscape(schema.fields[term.column].name);
+    if (term.literals.size() == 1) {
+      constexpr std::array symbols{"=", "!=", "<", "<=", ">", ">="};
+      result += std::string(" ") + symbols[term.operation] + " " + text(*term.literals[0]);
+      continue;
+    }
+    for (size_t i = 0; i < term.literals.size(); ++i) {
+      result += (i ? ", " : " IN (") + text(*term.literals[i]);
+    }
+    result += ")";
+  }
+  return " where=[" + result + "]";
+}
 /// The keys of a sort or a top-N over @p schema, as `a asc, b desc nulls first`.
 std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_key>& keys)
 {
@@ -326,14 +354,14 @@ std::string node_text(const sirius_plan_node& node,
   }
   if (auto scan = std::get_if<parquet_split_scan>(&node.value)) {
     return "Scan " + absl::CHexEscape(scan->table) + " [" + column_names(*node.schema) +
-           "]  shards=explicit_splits";
+           "]  shards=explicit_splits" + scan_predicate_text(*node.schema, scan->predicate);
   }
   if (auto sink = std::get_if<exchange_sink>(&node.value)) {
     return "ExchangeSink " + port_text(*node.schema, sink->port);
   }
   if (auto source = std::get_if<exchange_source>(&node.value)) {
     return "ExchangeSource " + port_text(*node.schema, source->port) +
-           " partition=" + std::to_string(source->partition);
+           " partition=" + std::to_string(source->partition) + (source->shared ? " shared" : "");
   }
   if (auto result = std::get_if<output>(&node.value)) { return "Output " + quoted(result->name); }
   if (auto value = std::get_if<project>(&node.value)) {
@@ -355,7 +383,8 @@ std::string node_text(const sirius_plan_node& node,
   if (auto value = std::get_if<hash_join>(&node.value)) {
     constexpr std::array types{
       "inner", "left_semi", "left", "right_semi", "right_anti", "null_aware_left_anti", "right"};
-    return std::string("HashJoin ") + types[value->type - SIRIUS_JOIN_INNER] + " [" +
+    return std::string("HashJoin ") +
+           (value->count ? "count" : types[value->type - SIRIUS_JOIN_INNER]) + " [" +
            column_names(*value->left->schema, &value->left_keys) + "] = [" +
            column_names(*value->right->schema, &value->right_keys) + "]" +
            build_side_text(value->build_side);
@@ -365,7 +394,11 @@ std::string node_text(const sirius_plan_node& node,
   }
   if (auto value = std::get_if<runtime_filter_sink>(&node.value)) {
     return "RuntimeFilterSink filter=" + std::to_string(value->filter_id) +
-           " column=" + absl::CHexEscape(node.schema->fields[value->column].name);
+           " column=" + absl::CHexEscape(node.schema->fields[value->column].name) +
+           (value->merge ? " merge=edge " + std::to_string(value->merge->edge_id) +
+                             " senders=" + std::to_string(value->merge->sender_count) +
+                             " rows=" + std::to_string(value->merge->build_rows)
+                         : "");
   }
   if (auto value = std::get_if<runtime_filter_source>(&node.value)) {
     return "RuntimeFilterSource filter=" + std::to_string(value->filter_id) +
@@ -384,7 +417,9 @@ std::string node_text(const sirius_plan_node& node,
   }
   constexpr std::array phases{"single", "partial", "final"};
   return std::string("Aggregate ") + phases[value.phase - SIRIUS_AGGREGATE_SINGLE] + " keys=[" +
-         column_names(input, &value.keys) + "] measures=[" + measures + "]";
+         column_names(input, &value.keys) + "] measures=[" + measures + "]" +
+         (value.having ? " having=" + expression_text(*value.having, expressions, definitions)
+                       : "");
 }
 /// The lines of @p node and of what is under it: @p first before its own line, @p rest before
 /// the lines of its inputs.
@@ -604,6 +639,98 @@ sirius_status sirius_plan_scan_parquet_splits(const char* table,
     }
     return new sirius_plan_node(
       acquire(schema), parquet_split_scan{std::move(name), std::move(result)}, 1);
+  });
+}
+namespace {
+bool is_scan_literal(const sirius_expression& expression)
+{
+  return std::holds_alternative<int64_t>(expression.value) ||
+         std::holds_alternative<int32_t>(expression.value) ||
+         std::holds_alternative<double>(expression.value) ||
+         std::holds_alternative<date>(expression.value) ||
+         std::holds_alternative<std::string>(expression.value);
+}
+/// The term of a scan's predicate that @p expression is: a comparison of a column with a
+/// literal, the literal put on the right.
+scan_term scan_comparison_of(const sirius_expression& expression)
+{
+  constexpr auto refusal =
+    "A scan predicate term is not a comparison of a column with a literal or an IN list";
+  auto compared = std::get_if<comparison>(&expression.value);
+  require(compared != nullptr, refusal);
+  auto* left     = compared->left.get();
+  auto* right    = compared->right.get();
+  auto operation = compared->operation;
+  if (!std::holds_alternative<column>(left->value)) {
+    std::swap(left, right);
+    // 5 < a is a > 5.
+    constexpr std::array<sirius_comparison, 6> mirrored{SIRIUS_COMPARISON_EQUAL,
+                                                        SIRIUS_COMPARISON_NOT_EQUAL,
+                                                        SIRIUS_COMPARISON_GREATER,
+                                                        SIRIUS_COMPARISON_GREATER_EQUAL,
+                                                        SIRIUS_COMPARISON_LESS,
+                                                        SIRIUS_COMPARISON_LESS_EQUAL};
+    operation = mirrored[operation];
+  }
+  auto reference = std::get_if<column>(&left->value);
+  require(reference != nullptr, refusal);
+  require(left->type != SIRIUS_TYPE_BOOLEAN,
+          "A scan predicate column is not Int64, Int32, Float64, Date32 or String");
+  require(!std::holds_alternative<null_literal>(right->value), "A scan predicate literal is NULL");
+  require(is_scan_literal(*right), refusal);
+  scan_term term{reference->index, operation, {}};
+  term.literals.push_back(acquire(right));
+  return term;
+}
+/// Adds to @p list the literals of @p expression: equalities of the list's column with a
+/// literal, joined by OR.
+void scan_in_list_of(const sirius_expression& expression, scan_term& list)
+{
+  if (auto either = std::get_if<logical>(&expression.value);
+      either && either->operation == SIRIUS_LOGICAL_OR) {
+    scan_in_list_of(*either->left, list);
+    return scan_in_list_of(*either->right, list);
+  }
+  auto term = scan_comparison_of(expression);
+  require(term.operation == SIRIUS_COMPARISON_EQUAL &&
+            (list.literals.empty() || term.column == list.column),
+          "A scan predicate OR is not an IN list: equalities of one column with literals");
+  list.column = term.column;
+  list.literals.push_back(std::move(term.literals[0]));
+}
+/// Adds to @p terms the terms of the scan predicate @p expression, which AND joins.
+void scan_terms_of(const sirius_expression& expression, std::vector<scan_term>& terms)
+{
+  auto both = std::get_if<logical>(&expression.value);
+  if (both && both->operation == SIRIUS_LOGICAL_AND) {
+    scan_terms_of(*both->left, terms);
+    return scan_terms_of(*both->right, terms);
+  }
+  if (both) {
+    terms.push_back({0, SIRIUS_COMPARISON_EQUAL, {}});
+    return scan_in_list_of(expression, terms.back());
+  }
+  terms.push_back(scan_comparison_of(expression));
+}
+}  // namespace
+sirius_status sirius_plan_scan_predicate(const sirius_plan_node* scan,
+                                         const sirius_expression* predicate,
+                                         sirius_plan_node** out_node,
+                                         sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(scan && predicate, "Scan or predicate is NULL");
+    auto splits = std::get_if<parquet_split_scan>(&scan->value);
+    require(splits != nullptr, "A scan predicate is stated on a split scan");
+    require(splits->predicate.empty(), "The scan already has a predicate");
+    require(predicate->type == SIRIUS_TYPE_BOOLEAN, "Scan predicate is not Boolean");
+    require(!predicate->scope || predicate->scope.get() == scan,
+            "Scan predicate belongs to another input scope");
+    std::vector<scan_term> terms;
+    scan_terms_of(*predicate, terms);
+    return new sirius_plan_node(acquire(scan->schema.get()),
+                                parquet_split_scan{splits->table, splits->splits, std::move(terms)},
+                                1);
   });
 }
 sirius_status sirius_expression_column(const sirius_plan_node* input,
@@ -1043,6 +1170,30 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
     return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
   });
 }
+sirius_status sirius_plan_aggregate_having(const sirius_plan_node* partial,
+                                           const sirius_expression* predicate,
+                                           sirius_plan_node** out_node,
+                                           sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(partial && predicate, "Aggregate or predicate is NULL");
+    auto* stated = std::get_if<aggregate>(&partial->value);
+    // Only the PARTIAL aggregate sees a group whole before an edge, and only a group has a key.
+    require(stated && stated->phase == SIRIUS_AGGREGATE_PARTIAL && !stated->keys.empty(),
+            "A HAVING is stated on a partial aggregate with keys");
+    require(!stated->having, "The aggregate has a HAVING");
+    require(predicate->type == SIRIUS_TYPE_BOOLEAN, "HAVING predicate is not Boolean");
+    require(!predicate->scope || predicate->scope.get() == partial,
+            "HAVING predicate belongs to another input scope");
+    return new sirius_plan_node(acquire(partial->schema.get()),
+                                aggregate{acquire(stated->input.get()),
+                                          stated->phase,
+                                          stated->keys,
+                                          stated->measures,
+                                          acquire(predicate)},
+                                partial->depth);
+  });
+}
 sirius_status sirius_plan_hash_join(const sirius_plan_node* left,
                                     const sirius_plan_node* right,
                                     sirius_join_type type,
@@ -1092,6 +1243,42 @@ sirius_status sirius_plan_hash_join(const sirius_plan_node* left,
       require(names.insert(column.name).second, "Duplicate output column name");
     }
     owner<sirius_schema> schema(new sirius_schema(std::move(output)));
+    return new sirius_plan_node(std::move(schema), std::move(value), depth);
+  });
+}
+sirius_status sirius_plan_hash_join_count(const sirius_plan_node* left,
+                                          const sirius_plan_node* right,
+                                          sirius_join_build_side build_side,
+                                          const size_t* left_keys,
+                                          const size_t* right_keys,
+                                          size_t key_count,
+                                          const char* count_name,
+                                          size_t count_name_size,
+                                          sirius_plan_node** out_node,
+                                          sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(left && right, "Join input is NULL");
+    require(!is_terminal(*left) && !is_terminal(*right), "A terminal node cannot be an input");
+    require(build_side <= SIRIUS_JOIN_BUILD_RIGHT, "Unknown join build side");
+    // The engine's join counts the matches of one right key, which is all of its output.
+    require(left_keys && right_keys && key_count == 1, "A count join has one key");
+    auto depth = 1 + std::max(left->depth, right->depth);
+    require(depth <= max_depth, "Plan node depth exceeds 256");
+    const auto& left_columns  = left->schema->fields;
+    const auto& right_columns = right->schema->fields;
+    require(*left_keys < left_columns.size() && *right_keys < right_columns.size(),
+            "Join key column is out of range");
+    require(left_columns[*left_keys].type == right_columns[*right_keys].type,
+            "Join key types differ");
+    auto name = bytes(count_name, count_name_size);
+    require(is_valid_utf8(name), "Count name is not UTF-8");
+    require(name != right_columns[*right_keys].name, "Duplicate output column name");
+    hash_join value{
+      acquire(left), acquire(right), {*left_keys}, {*right_keys}, SIRIUS_JOIN_RIGHT, build_side};
+    value.count = true;
+    owner<sirius_schema> schema(new sirius_schema(
+      std::vector<field>{right_columns[*right_keys], {std::move(name), SIRIUS_TYPE_INT64, false}}));
     return new sirius_plan_node(std::move(schema), std::move(value), depth);
   });
 }
@@ -1191,6 +1378,19 @@ sirius_status sirius_plan_exchange_source(const sirius_schema* schema,
       acquire(schema), exchange_source{std::move(contract), partition}, 1);
   });
 }
+sirius_status sirius_plan_exchange_source_shared(const sirius_plan_node* source,
+                                                 sirius_plan_node** out_node,
+                                                 sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(source != nullptr, "Source is NULL");
+    auto* stated = std::get_if<exchange_source>(&source->value);
+    require(stated != nullptr, "Only an exchange source is stated shared");
+    require(!stated->shared, "The source is already stated shared");
+    return new sirius_plan_node(
+      acquire(source->schema.get()), exchange_source{stated->port, stated->partition, true}, 1);
+  });
+}
 sirius_status sirius_plan_output(const sirius_plan_node* input,
                                  const char* name,
                                  size_t name_size,
@@ -1221,6 +1421,27 @@ sirius_status sirius_plan_runtime_filter_sink(const sirius_plan_node* input,
     return new sirius_plan_node(acquire(input->schema.get()),
                                 runtime_filter_sink{acquire(input), filter_id, column},
                                 input->depth + 1);
+  });
+}
+sirius_status sirius_plan_runtime_filter_sink_merge(const sirius_plan_node* sink,
+                                                    const sirius_filter_merge* merge,
+                                                    sirius_plan_node** out_node,
+                                                    sirius_error** out_error) noexcept
+{
+  return create(out_node, out_error, [&] {
+    require(sink && merge, "Sink or merge is NULL");
+    auto* stated = std::get_if<runtime_filter_sink>(&sink->value);
+    require(stated != nullptr, "A filter merge is stated on a runtime filter sink");
+    require(!stated->merge, "The sink already has a merge");
+    require(merge->sender_count != 0, "A filter merge has at least one sender");
+    require(merge->build_rows != 0, "A filter merge needs the number of build rows");
+    return new sirius_plan_node(
+      acquire(sink->schema.get()),
+      runtime_filter_sink{acquire(stated->input.get()),
+                          stated->filter_id,
+                          stated->column,
+                          filter_merge{merge->edge_id, merge->sender_count, merge->build_rows}},
+      sink->depth);
   });
 }
 sirius_status sirius_plan_runtime_filter_source(const sirius_plan_node* input,

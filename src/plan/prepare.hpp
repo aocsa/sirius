@@ -53,7 +53,8 @@ struct unsupported {
 struct prepared {
   /// Ready for an exec::streaming_fragment on the rank the bindings describe. Its operator
   /// source builds the operators when the fragment is built, and throws nothing that the
-  /// plans cause.
+  /// plans cause but for a join that merges its runtime filters: without an exchange service
+  /// in the bindings, or where the Bloom budget of a GPU does not hold the smallest filters.
   exec::fragment_spec spec;
 };
 
@@ -125,6 +126,31 @@ struct prepared {
 ///   port by the hash of its keys, a BROADCAST port every row to every rank, and a SINGLE port
 ///   every row to `edge_ranks[edge_id][0]`.
 ///
+/// Five statements of the plan API lower to an engine feature each:
+/// - A split scan with a predicate (sirius_plan_scan_predicate()) prunes its row groups and
+///   drops its rows by it, as a planned scan does with the filters the optimizer pushed into it.
+/// - A PARTIAL aggregate that states a HAVING (sirius_plan_aggregate_having()) gets the
+///   op::complete_group_having that distribute_plan() gives the partial aggregate under a HAVING
+///   (planner::install_complete_group_having()): it drops the groups of a scan batch that are
+///   whole in one row group and fail the predicate. The key is the first Int64 or Int32 one
+///   that the aggregate reads from a split scan through filters, runtime filter sources and
+///   passed-on columns, where the footers of that scan's files, read when the fragment is
+///   built, show row groups whose key ranges meet at most at their ends. distribute_plan() also
+///   all-gathers the key ranges of every worker's files; a process here has its own splits
+///   only, so that no group is in two files is the host's statement. Without such a key, with
+///   a measure whose state is not its value, or with `enable_complete_group_having` off, the
+///   aggregate drops no group.
+/// - A join that counts (sirius_plan_hash_join_count()) is a RIGHT join counting the matches of
+///   each build key (enable_build_counts()), whose output is the right key and the count.
+/// - Sources that share an edge (sirius_plan_exchange_source_shared()) become one
+///   EXCHANGE_SOURCE, the definition of a CTE at the top of the fragment's operators, and a
+///   CTE_SCAN each: the edge has one receiver, and the CTE hands each batch to every reader.
+/// - A join whose runtime filter sinks merge (sirius_plan_runtime_filter_sink_merge()) builds
+///   Bloom filters of one size, for the stated build rows within the Bloom budget of a GPU,
+///   and publishes the union of every rank's (op::bloom_all_gather_merge, on the stream of the
+///   merge's edge number, and the next for each further key), as distribute_plan() has a join
+///   behind hash exchanges do.
+///
 /// The exchange's number for the execution is derived from `execution_id` with a fixed hash
 /// (FNV-1a 64, reduced to the width a stream id keeps), so every process that is given the same
 /// id names the same streams. It is `spec.edges->query` of a fragment that has ports.
@@ -137,7 +163,8 @@ struct prepared {
 /// @return The fragment's spec, or the first node of @p plans that the engine cannot run:
 ///         a scan of an S3 object, a join whose build side is AUTO or LEFT, an edge id that
 ///         does not fit a stream id, a sink that sends two partitions to one rank, two exchange
-///         sources that read one edge, a source with more senders than the exchange has ranks,
+///         sources that read one edge and do not state it shared, a runtime filter sink on
+///         a join that counts, a source with more senders than the exchange has ranks,
 ///         and chains that no edge joins where no later chain has an exchange source for the
 ///         earlier one to go under. Of runtime filters: a sink that is not on the right input
 ///         of a hash join that can build a filter or not on one of its keys, a source that is
@@ -149,7 +176,13 @@ struct prepared {
 ///         id that is empty where a plan has a port, a sink edge without ranks in @p bindings,
 ///         with a rank count other than its partition count or with a rank outside the
 ///         exchange's world, two plans with a result, two plans that send on one edge, two
-///         sinks of one runtime filter, plans that feed one another in a circle, and a group
+///         sinks of one runtime filter, plans that feed one another in a circle, sources
+///         of one edge of which only some state it shared or that differ in column types or
+///         senders, a lone source that states it, a plan that no plan of this process reads
+///         under a shared edge or under the right input of a join that merges its filters,
+///         sinks of one join that do not state one merge, a merge whose sender count is not
+///         the number of ranks of the exchange or whose edge numbers a port or another merge
+///         uses or do not fit a stream id, and a group
 ///         that states no timeout and expects two or more members or states no number of them:
 ///         a member that never joins, or a seal that never comes, would then hold the group's
 ///         admission permit for ever.

@@ -49,6 +49,7 @@ class ClientContext;
 
 namespace sirius::op {
 class sirius_physical_exchange_sink;
+class sirius_physical_grouped_aggregate;
 class sirius_physical_hash_join;
 class sirius_physical_sort_sample;
 class sirius_physical_table_scan;
@@ -56,6 +57,10 @@ class sirius_physical_table_scan;
 
 namespace sirius::op::scan {
 class parquet_ingestible_table_info;
+}
+
+namespace sirius::ast {
+struct node;
 }
 
 namespace sirius {
@@ -181,6 +186,20 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
 void install_filter_merge(op::sirius_physical_hash_join& join,
                           std::shared_ptr<op::cross_worker_filter_merge> merge,
                           std::size_t bloom_keys);
+
+/// Gives @p partial a complete_group_having of @p predicate, a HAVING over its output, for its
+/// output column @p key, a group key that it reads unchanged as column @p column of the Parquet
+/// files @p files. It is for a caller that knows what distribute_plan() all-gathers: that no
+/// group of @p partial is in two files of the scan, on any worker. The rest of the condition is
+/// checked here as it is there: an integer key, aggregates whose partial is their merged value,
+/// and in each of @p files row groups whose key ranges meet at most at their ends.
+/// @return Whether @p partial got it.
+bool install_complete_group_having(op::sirius_physical_grouped_aggregate& partial,
+                                   sirius::ast::node const& predicate,
+                                   std::size_t key,
+                                   std::vector<std::string> const& files,
+                                   std::string const& column,
+                                   parquet_footer_reader const& footers);
 
 /// Has @p sample take its boundaries from every worker's sample, all-gathered on @p stream, and
 /// give the range exchange's boundaries to @p sink, the EXCHANGE_SINK after it, in whose order
