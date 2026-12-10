@@ -21,6 +21,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -57,6 +58,11 @@ struct prepared {
   /// in the bindings, or where the Bloom budget of a GPU does not hold the smallest filters.
   exec::fragment_spec spec;
 };
+
+/// The exchange's number for the execution that @p execution_id names: the FNV-1a 64 hash of its
+/// bytes, reduced to the numbers a stream id keeps. It is `spec.edges->query` of the fragment
+/// that prepare() makes of plans with ports.
+[[nodiscard]] std::uint64_t exchange_query(std::string_view execution_id);
 
 /// @p plans, the plans of one execution that one process runs, with each plan after the plans
 /// that send on an edge it reads. The order is read from the plans' own ports.

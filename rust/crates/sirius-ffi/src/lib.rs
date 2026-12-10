@@ -53,17 +53,17 @@ unsafe impl Send for FragmentPtr {}
 /// One engine: the C++ context, and the lock that serializes every call into it and into the
 /// fragments made from it.
 ///
-/// One thread at a time enters the C++ context, and the C++ fragments for every call but the
-/// two that block on a run. That is what makes [`Fragment`] `Send` and [`SiriusContext`]
+/// One thread at a time enters the C++ context and its fragments, for every call but the
+/// three that block on a run. That is what makes [`Fragment`] `Send` and [`SiriusContext`]
 /// `Send + Sync`.
 ///
 /// Invariant: no safe item returns a reference to, a `Pin` of, or a raw pointer to the guarded
 /// `bridge::Context` or `bridge::Fragment`, and every C++ entry of a guarded object, its
-/// destruction included, goes through this lock. The exceptions are [`Fragment::run`] and
-/// [`Fragment::wait`], which block until a run is over: a fragment that reads an exchange waits
-/// there for a fragment that is built and started after it, so they cannot hold the lock. The
-/// raw items re-exported from [`bridge`] reach only contexts the caller creates, which are not
-/// `Send`.
+/// destruction included, goes through this lock. The exceptions are [`Fragment::run`],
+/// [`Fragment::wait`] and [`StageRun::run`], which block until a run is over: a fragment that
+/// reads an exchange waits there for a fragment that is built and started after it, and a
+/// cancel must reach a run in progress, so they cannot hold the lock. The raw items
+/// re-exported from [`bridge`] reach only contexts the caller creates, which are not `Send`.
 struct Engine {
     context: Mutex<ContextPtr>,
 }
@@ -104,8 +104,8 @@ impl Drop for Engine {
 ///
 /// A context can be shared between threads. Calls into one engine, from the context or
 /// from its fragments, currently run one at a time: a call waits while another is in progress.
-/// [`Fragment::run`] and [`Fragment::wait`] are the exceptions. That is a limitation of this
-/// version of the binding, not a guarantee of its API.
+/// [`Fragment::run`], [`Fragment::wait`] and [`StageRun::run`] are the exceptions. That is a
+/// limitation of this version of the binding, not a guarantee of its API.
 pub struct SiriusContext {
     engine: Arc<Engine>,
 }
@@ -231,6 +231,45 @@ impl SiriusContext {
             .map_err(SiriusError::Engine)
     }
 
+    /// A run of the stages that the stage folder `stage_dir` states for worker `worker`, this
+    /// context's worker on the exchange: the typed-plan path, which runs the host's plans as
+    /// stated instead of translating them to Substrait. `execution_id` names the query, the
+    /// same on every worker, and `timeout_ms`, when not zero, is its deadline. Nothing runs
+    /// before [`StageRun::run`], which may be called on another thread.
+    pub fn stage_run(
+        &self,
+        stage_dir: &Path,
+        worker: u32,
+        execution_id: &str,
+        timeout_ms: u64,
+    ) -> StageRun {
+        StageRun {
+            engine: Arc::clone(&self.engine),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            worker,
+            execution_id: execution_id.to_string(),
+            timeout_ms,
+        }
+    }
+
+    /// Stops the execution that a [`StageRun`] runs, or will run, under `execution_id`, with
+    /// `reason`. With `normal_end` the host has what it needed: the run returns no rows and no
+    /// error. Without it the execution also fails on every worker.
+    pub fn cancel_execution(
+        &self,
+        execution_id: &str,
+        reason: &str,
+        normal_end: bool,
+    ) -> Result<(), SiriusError> {
+        let_cxx_string!(execution_id = execution_id);
+        let_cxx_string!(reason = reason);
+        let context = self.engine.lock();
+        context
+            .0
+            .cancel_execution(&execution_id, &reason, normal_end)
+            .map_err(SiriusError::Engine)
+    }
+
     /// The host has finished with exchange query `query` on this worker, whether it succeeded or
     /// was aborted: waits (up to a minute) for the batches this worker sent for it, then drops what
     /// the exchange keeps for the query and whatever still arrives for it. Call it once every
@@ -265,6 +304,55 @@ fn collect_arrow_stream(stream: FFI_ArrowArrayStream) -> Result<SubstraitResult,
         .collect::<Result<Vec<_>, _>>()
         .map_err(SiriusError::Arrow)?;
     Ok(SubstraitResult { schema, batches })
+}
+
+/// One run of a worker's stages, made by [`SiriusContext::stage_run`]. It keeps its engine
+/// alive, so it may outlive its [`SiriusContext`] and run on another thread.
+pub struct StageRun {
+    engine: Arc<Engine>,
+    stage_dir: String,
+    worker: u32,
+    execution_id: String,
+    timeout_ms: u64,
+}
+
+impl StageRun {
+    /// Runs the stages and blocks until the execution is over. The rows of the query's output
+    /// when this worker has it; `None` on a worker without it, and when
+    /// [`SiriusContext::cancel_execution`] ended the execution normally.
+    pub fn run(self) -> Result<Option<SubstraitResult>, SiriusError> {
+        let mut stream = FFI_ArrowArrayStream::empty();
+        let out_stream_addr = std::ptr::addr_of_mut!(stream) as usize;
+        let_cxx_string!(stage_dir = self.stage_dir);
+        let_cxx_string!(execution_id = self.execution_id);
+        let context: *const bridge::Context = {
+            let context = self.engine.lock();
+            context.0.as_ref().expect("the context is initialized")
+        };
+        // SAFETY: `self.engine` keeps the C++ context alive at this address until this call
+        // returns. C++ documents `Context::run_stages` as thread-safe, so it runs beside the
+        // calls that hold the engine's lock; held here, the lock would keep
+        // `cancel_execution` out for the whole run. `out_stream_addr` is the address of
+        // `stream`, a live, writable `FFI_ArrowArrayStream` owned by this stack frame for the
+        // call's duration.
+        let wrote = unsafe {
+            (*context)
+                .run_stages(
+                    &stage_dir,
+                    self.worker,
+                    &execution_id,
+                    self.timeout_ms,
+                    out_stream_addr,
+                )
+                .map_err(SiriusError::Engine)?
+        };
+        if !wrote {
+            return Ok(None);
+        }
+        // Drained under the engine's lock: the conversion dereferences the context.
+        let _engine = self.engine.lock();
+        collect_arrow_stream(stream).map(Some)
+    }
 }
 
 /// Name of the view a plan reads to consume input stream `stream_id`: [`Fragment::build`]

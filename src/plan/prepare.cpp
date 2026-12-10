@@ -228,19 +228,6 @@ refusal refuse(const sirius_plan_node& node, std::string reason)
   return unsupported{node_name(node), std::move(reason)};
 }
 
-/// The exchange's number for the execution that @p id names: the FNV-1a 64 hash of its bytes,
-/// reduced to the numbers a stream id keeps. std::hash can differ between two builds, and every
-/// process of the execution must get this number.
-std::uint64_t exchange_query(std::string_view id)
-{
-  std::uint64_t hash = 0xcbf29ce484222325ULL;
-  for (unsigned char const byte : id) {
-    hash ^= byte;
-    hash *= 0x100000001b3ULL;
-  }
-  return hash % (exchange::distributed_query_limit - 1) + 1;
-}
-
 /// An edge is a stream of the execution, and a stream id numbers streams in its low bits.
 refusal check_edge(const sirius_plan_node& node, const ir::port& port)
 {
@@ -1507,6 +1494,18 @@ void reads_of(const sirius_plan_node& node, std::set<std::uint32_t>& edges)
 }
 
 }  // namespace
+
+// std::hash can differ between two builds, and every process of the execution must get this
+// number.
+std::uint64_t exchange_query(std::string_view execution_id)
+{
+  std::uint64_t hash = 0xcbf29ce484222325ULL;
+  for (unsigned char const byte : execution_id) {
+    hash ^= byte;
+    hash *= 0x100000001b3ULL;
+  }
+  return hash % (exchange::distributed_query_limit - 1) + 1;
+}
 
 std::vector<const sirius_plan*> in_dependency_order(std::span<const sirius_plan* const> plans)
 {

@@ -29,6 +29,7 @@
 #include "utils/sirius_test_env.hpp"
 
 #include <catch.hpp>
+#include <duckdb.h>
 #include <duckdb.hpp>  // IWYU pragma: keep
 #include <duckdb/common/arrow/arrow.hpp>
 #include <substrait/plan.pb.h>
@@ -38,7 +39,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -767,4 +770,76 @@ TEST_CASE("FFI concurrent run() and execute_substrait on one Context wait for ea
   REQUIRE(result_i64s(*first) == expected);
   REQUIRE(result_i64s(*second) == expected);
   REQUIRE(collect_i64_column(direct) == expected);
+}
+
+// One worker of a query per process and GPU: each process runs the stages that a stage folder
+// states for it through Context::run_stages(), and the process with the query's output writes
+// the rows to result.tsv in the folder, a tab between two columns and NULL for a null.
+//
+//   SIRIUS_STAGE_DIR=<folder with query.json> SIRIUS_EXCHANGE_WORKER=<i>
+//   SIRIUS_EXCHANGE_PEERS=<host:port of every worker> SIRIUS_TEST_INTEGRATION_CONFIG=<yaml>
+//   sirius_unittest '[stage_run_ffi]'
+TEST_CASE("FFI run_stages runs one worker's stages of a stage folder and returns the output",
+          "[.][isolated_context][stage_run_ffi]")
+{
+  auto const* worker_text = std::getenv("SIRIUS_EXCHANGE_WORKER");
+  auto const* peers_text  = std::getenv("SIRIUS_EXCHANGE_PEERS");
+  auto const* dir_text    = std::getenv("SIRIUS_STAGE_DIR");
+  auto const* config_text = std::getenv("SIRIUS_TEST_INTEGRATION_CONFIG");
+  REQUIRE(worker_text != nullptr);
+  REQUIRE(peers_text != nullptr);
+  REQUIRE(dir_text != nullptr);
+  REQUIRE(config_text != nullptr);
+  auto const worker = static_cast<std::uint32_t>(std::stoul(worker_text));
+  std::string const peers{peers_text};
+  fs::path const dir{dir_text};
+  auto const workers = static_cast<std::uint32_t>(std::ranges::count(peers, ',')) + 1;
+  auto const ran     = [&dir](std::uint32_t rank) { return dir / ("ran." + std::to_string(rank)); };
+
+  // Before the context: it returns once every worker is connected, so no worker sees the marker
+  // of an earlier run of the folder.
+  fs::remove(ran(worker));
+  auto ctx = sirius::ffi::make_context_with_exchange(config_text, peers, worker);
+
+  ArrowArrayStream stream{};
+  auto const wrote = ctx->run_stages(dir.string(),
+                                     worker,
+                                     "stage folder " + dir.string(),
+                                     std::chrono::milliseconds{std::chrono::minutes{20}}.count(),
+                                     reinterpret_cast<std::uintptr_t>(&stream));
+  if (wrote) {
+    // The stream outlives the connection its rows were made on.
+    sirius::test::scoped_sirius_disable disable;
+    duckdb_database db;
+    duckdb_connection con;
+    REQUIRE(duckdb_open(nullptr, &db) == DuckDBSuccess);
+    REQUIRE(duckdb_connect(db, &con) == DuckDBSuccess);
+    REQUIRE(duckdb_arrow_scan(con, "output", reinterpret_cast<duckdb_arrow_stream>(&stream)) ==
+            DuckDBSuccess);
+    auto const copy = "COPY (SELECT * FROM output) TO " +
+                      sirius::test::sql_literal((dir / "result.tsv").string()) +
+                      " (FORMAT CSV, DELIMITER '\t', HEADER false, NULLSTR 'NULL', QUOTE '')";
+    duckdb_result copied;
+    auto const state = duckdb_query(con, copy.c_str(), &copied);
+    INFO(duckdb_result_error(&copied));
+    CHECK(state == DuckDBSuccess);
+    duckdb_destroy_result(&copied);
+    duckdb_disconnect(&con);
+    duckdb_close(&db);
+    release_if(stream);
+  }
+
+  // No worker leaves the exchange while another still runs.
+  std::ofstream{ran(worker)}.flush();
+  auto const everyone_ran = [&] {
+    for (std::uint32_t rank = 0; rank < workers; ++rank) {
+      if (!fs::exists(ran(rank))) { return false; }
+    }
+    return true;
+  };
+  auto const give_up = std::chrono::steady_clock::now() + std::chrono::minutes{20};
+  while (!everyone_ran()) {
+    REQUIRE(std::chrono::steady_clock::now() < give_up);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+  }
 }

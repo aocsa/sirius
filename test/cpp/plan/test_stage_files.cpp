@@ -22,8 +22,8 @@
 #include "plan/execution.hpp"
 #include "plan/port_contract.hpp"
 #include "plan/prepare.hpp"
+#include "plan/stage_files.hpp"
 #include "sirius_context.hpp"
-#include "stage_files.hpp"
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -55,7 +55,7 @@ using sirius::exchange::worker_t;
 
 namespace {
 
-using namespace sirius::test::stage_files;  // NOLINT
+using namespace sirius::plan::stage_files;  // NOLINT
 
 duckdb::Connection engine_connection()
 {
