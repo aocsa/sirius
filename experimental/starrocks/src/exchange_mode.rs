@@ -8,6 +8,7 @@
 //! at most: one instance of a fragment per CN.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use starrocks_thrift::types::TNetworkAddress;
@@ -26,6 +27,9 @@ pub struct ExchangeWorld {
     worker: u32,
     /// The worker of the CN advertising each brpc address, which is how the FE names a destination.
     workers: HashMap<TNetworkAddress, u32>,
+    /// Typed mode, when the CN was started with it: the folder its machine's CNs share, and the
+    /// program that translates a query's fragments there (see `typed_mode`).
+    typed: Option<(PathBuf, PathBuf)>,
 }
 
 impl ExchangeWorld {
@@ -78,7 +82,19 @@ impl ExchangeWorld {
             peers: exchange_peers.to_vec(),
             worker,
             workers,
+            typed: None,
         }))
+    }
+
+    /// The same world with its CN in typed mode, when `typed` names the shared folder and the
+    /// translator.
+    pub fn with_typed_plans(mut self, typed: Option<(PathBuf, PathBuf)>) -> Self {
+        self.typed = typed;
+        self
+    }
+
+    pub(crate) fn typed_plans(&self) -> Option<&(PathBuf, PathBuf)> {
+        self.typed.as_ref()
     }
 
     /// Every worker's engine exchange listener as `host:port`, in worker order.

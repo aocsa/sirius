@@ -16,7 +16,7 @@
 //! waits for its senders keeps neither a sender on this CN nor the end of a query from the engine
 //! thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -50,6 +50,20 @@ struct ExecuteRequest {
 /// One request to the engine thread, the only one that touches the context.
 enum EngineRequest {
     Run(ExecuteRequest),
+    /// Typed mode: run a worker's stages of a stage folder as one execution.
+    RunStages {
+        stage_dir: PathBuf,
+        worker: u32,
+        execution_id: String,
+        timeout_ms: u64,
+        respond: Sender<Result<Option<FragmentResult>, String>>,
+    },
+    /// Typed mode: stop the execution `execution_id`. Nobody waits for it.
+    CancelExecution {
+        execution_id: String,
+        reason: String,
+        normal_end: bool,
+    },
     /// Stop the engine's query group `query`. Nobody waits for it.
     CancelQuery {
         query: u64,
@@ -194,6 +208,39 @@ fn serve<'scope, 'ctx: 'scope>(
                 };
                 // Ignore a send error: the waiting fragment may have been dropped/cancelled.
                 let _ = request.respond.send(result);
+            }
+            EngineRequest::RunStages {
+                stage_dir,
+                worker,
+                execution_id,
+                timeout_ms,
+                respond,
+            } => {
+                // The run blocks until the query is over, so it goes to a thread of its own:
+                // this one stays free for the query's cancel.
+                let run = context.stage_run(&stage_dir, worker, &execution_id, timeout_ms);
+                let answer = respond.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("sirius-stages".to_string())
+                    .spawn_scoped(workers, move || {
+                        let rows = run
+                            .run()
+                            .map(|rows| rows.map(|rows| FragmentResult::new(rows.batches)))
+                            .map_err(|err| format!("failed to run the stages: {err}"));
+                        let _ = respond.send(rows);
+                    });
+                if let Err(err) = spawned {
+                    let _ = answer.send(Err(format!("failed to spawn a stage thread: {err}")));
+                }
+            }
+            EngineRequest::CancelExecution {
+                execution_id,
+                reason,
+                normal_end,
+            } => {
+                if let Err(err) = context.cancel_execution(&execution_id, &reason, normal_end) {
+                    warn!(execution_id, error = %err, "failed to cancel an execution");
+                }
             }
             EngineRequest::CancelQuery {
                 query,
@@ -427,6 +474,37 @@ impl FragmentExecutor for SiriusEngine {
         answer
             .recv()
             .map_err(|_| "sirius-engine thread dropped the response".to_string())?
+    }
+
+    fn run_stages(
+        &self,
+        stage_dir: &Path,
+        worker: u32,
+        execution_id: &str,
+        timeout_ms: u64,
+    ) -> Result<Option<FragmentResult>, String> {
+        let (respond, answer) = channel();
+        self.send(EngineRequest::RunStages {
+            stage_dir: stage_dir.to_path_buf(),
+            worker,
+            execution_id: execution_id.to_string(),
+            timeout_ms,
+            respond,
+        })?;
+        answer
+            .recv()
+            .map_err(|_| "sirius-engine thread dropped the response".to_string())?
+    }
+
+    fn cancel_execution(&self, execution_id: &str, reason: &str, normal_end: bool) {
+        let request = EngineRequest::CancelExecution {
+            execution_id: execution_id.to_string(),
+            reason: reason.to_string(),
+            normal_end,
+        };
+        if let Err(err) = self.send(request) {
+            warn!(execution_id, error = %err, "failed to queue an execution's cancel");
+        }
     }
 
     fn refuse_query(&self, query: FragmentInstanceId) {

@@ -69,6 +69,23 @@ struct EngineConfig {
     /// where its own address (--advertise-host and --brpc-port) is in the list.
     #[arg(long, value_delimiter = ',')]
     brpc_peers: Vec<String>,
+
+    /// Typed mode, for CNs that are all on one machine: a query's fragments run as typed plans
+    /// of the engine, as the FE stated them, instead of as Substrait. This is the folder the
+    /// CNs share, where each records its fragments of a query and one of them writes the
+    /// query's stage files.
+    #[arg(
+        long,
+        env = "SIRIUS_CN_TYPED_PLANS",
+        requires_all = ["typed_translate", "exchange_peers"]
+    )]
+    typed_plans: Option<PathBuf>,
+
+    /// Typed mode: the program a CN runs as `<program> <query folder>` once every CN has
+    /// recorded its fragments there. It writes the stage files to `<query folder>/stages`
+    /// (integration/typed-translate.sh).
+    #[arg(long, env = "SIRIUS_CN_TYPED_TRANSLATE", requires = "typed_plans")]
+    typed_translate: Option<PathBuf>,
 }
 
 impl Args {
@@ -84,7 +101,11 @@ impl Args {
             &self.engine.brpc_peers,
             &self.compute_node,
         )
-        .map_err(|err| anyhow!(err))?;
+        .map_err(|err| anyhow!(err))?
+        .map(|world| {
+            let typed = self.engine.typed_plans.clone();
+            world.with_typed_plans(typed.zip(self.engine.typed_translate.clone()))
+        });
         #[cfg(feature = "sirius-engine")]
         let transport = match &exchange {
             Some(world) => EngineTransport::Exchange {
