@@ -65,7 +65,7 @@ struct fixture {
 
 fixture make_fixture(column_options const& options)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const column                  = make_random_column(cudf::type_id::STRING, options, stream);
 
   fixture f{compress_column_with_plan(column->view(), kStringSplitPlan, stream)};
@@ -127,14 +127,14 @@ void decode_guarded(fixture const& f,
                     std::uint64_t end,
                     std::size_t misalign = 0)
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto const label                   = "range " + range_label(begin, end) + ": ";
   auto const bytes                   = static_cast<std::size_t>(end - begin);
 
   std::vector<std::uint8_t> const guard(misalign + kGuard + bytes + kGuard, kGuardByte);
   rmm::device_buffer out(guard.size(), stream);
   cuda_check(cudaMemcpyAsync(
-    out.data(), guard.data(), guard.size(), cudaMemcpyHostToDevice, stream.value()));
+    out.data(), guard.data(), guard.size(), cudaMemcpyHostToDevice, stream.get()));
   auto* const dst = static_cast<std::uint8_t*>(out.data()) + misalign + kGuard;
 
   chunk::decode_ans_range(leaves, state, begin, end, dst, stream);
@@ -286,12 +286,12 @@ class host_source final : public payload_source {
   void read_to_device(std::uint64_t offset,
                       std::uint64_t size,
                       void* dst,
-                      rmm::cuda_stream_view stream) override
+                      ::cuda::stream_ref stream) override
   {
     check(offset + size <= _bytes.size(), "host_source: read past the payload");
     reads.emplace_back(offset, size);
     cuda_check(
-      cudaMemcpyAsync(dst, _bytes.data() + offset, size, cudaMemcpyHostToDevice, stream.value()));
+      cudaMemcpyAsync(dst, _bytes.data() + offset, size, cudaMemcpyHostToDevice, stream.get()));
   }
 
   std::vector<std::pair<std::uint64_t, std::uint64_t>> reads;
@@ -356,7 +356,7 @@ void test_many_blocks_staged()
   constexpr std::uint64_t kStagedBytes  = std::uint64_t{1} << 20;
   constexpr std::uint64_t kScratchBytes = std::uint64_t{1} << 20;
 
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto f                             = make_fixture(many_blocks_column());
   std::uint64_t const t              = f.total();
   auto const largest_block = *std::max_element(f.block_sizes.begin(), f.block_sizes.end());
@@ -444,7 +444,7 @@ void test_many_blocks_staged()
                                source.data(),
                                source.size(),
                                cudaMemcpyDeviceToDevice,
-                               stream.value()));
+                               stream.get()));
     f.leaves         = std::make_unique<device_leaf_access>(description, std::move(payload));
     auto const state = chunk::make_ans_state(f.leaves->column(), f.ans);
     decode_and_check(f, *state, 0, t, true);
@@ -459,7 +459,7 @@ void test_many_blocks_staged()
 /// destination byte written.
 void test_corrupt_frames()
 {
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto f                             = make_fixture(big_column());
   std::uint64_t const n              = f.num_blocks();
   auto const& good                   = f.leaves->column();
@@ -508,7 +508,7 @@ void test_corrupt_frames()
     auto bytes                                     = payload;
     if (c.value) { std::memcpy(bytes.data() + frame_offset + c.poke_at, &*c.value, 8); }
     rmm::device_buffer device(bytes.data(), bytes.size(), stream);
-    stream.synchronize();
+    stream.sync();
     device_leaf_access leaves{description, std::move(device)};
     auto const state = chunk::make_ans_state(leaves.column(), f.ans);
 
@@ -571,7 +571,7 @@ void test_rejections()
   column_options options;
   options.rows                       = 5000;
   auto f                             = make_fixture(options);
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
 
   // Unknown payload formats are rejected before any byte is fetched.
   for (std::uint8_t const format :
@@ -618,7 +618,7 @@ void test_misaligned_payload()
 {
   // The compressed span arrives at an odd device address (the payload region shifted by a few
   // bytes): the decoder must realign it before handing blocks to nvCOMP.
-  rmm::cuda_stream_view const stream = cudf::get_default_stream();
+  ::cuda::stream_ref const stream = cudf::get_default_stream();
   auto f                             = make_fixture(big_column());
   std::uint64_t const t              = f.total();
   std::uint64_t const n              = f.num_blocks();
@@ -638,7 +638,7 @@ void test_misaligned_payload()
                                source.data(),
                                source.size(),
                                cudaMemcpyDeviceToDevice,
-                               stream.value()));
+                               stream.get()));
 
     f.leaves = std::make_unique<device_leaf_access>(description, std::move(payload));
 

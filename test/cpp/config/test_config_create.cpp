@@ -250,9 +250,10 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.mark", o.mark_join_build_switch_ratio)(
     "op.distinct", o.enable_runtime_distinct_build_probe)("op.df", o.enable_dynamic_filter)(
     "op.df_multi", o.enable_dynamic_filter_multi_partition)("op.peers", o.exchange_peers)(
-    "op.rank", o.exchange_rank)("op.staging", o.exchange_host_staging)(
-    "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_cover",
-                                                    o.dynamic_filter_domain_coverage_threshold)(
+    "op.worker", o.exchange_worker)("op.staging", o.exchange_host_staging)(
+    "op.df_zone", o.enable_dynamic_zone_map_filter)("op.df_rg_prune",
+                                                    o.enable_dynamic_filter_row_group_pruning)(
+    "op.df_cover", o.dynamic_filter_domain_coverage_threshold)(
     "op.df_l2", o.dynamic_filter_inlist_max_l2_fraction)(
     "op.df_keep", o.dynamic_filter_keep_threshold)("op.size_est", o.enable_runtime_size_estimation)(
     "op.sum_bound", o.enable_decimal_sum_stats_bound)(
@@ -260,7 +261,9 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.cm", o.enable_compressed_materialization)("op.dict", o.enable_dictionary_carrier)(
     "op.unique", o.prove_unique_keys)("op.unique_bytes", o.unique_exact_max_bytes)(
     "op.dense", o.enable_dense_count_join)("op.delim", o.enable_delim_aggregate_reuse)(
-    "op.minmax", o.enable_exists_minmax_rewrite)(
+    "op.equal_joins", o.enable_equal_join_sharing)(
+    "op.subquery_aggregates", o.enable_subquery_aggregate_reuse)("op.minmax",
+                                                                 o.enable_exists_minmax_rewrite)(
     "op.partial", o.enable_partial_aggregate_below_join)("op.carry", o.enable_subquery_key_carry)(
     "op.exists", o.enable_exists_from_aggregate)("op.having", o.enable_complete_group_having)(
     "op.late_join", o.enable_late_dimension_join)("op.narrow_expr",
@@ -461,6 +464,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
       CHECK(k->disk_id == 1);
       CHECK(k->memory_capacity == 2 * TiB);
       CHECK(k->mount_paths == "/tmp");
+      CHECK_FALSE(k->allow_gds);
     }
   }
   CHECK(gpus == 1);
@@ -489,6 +493,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(sm.httpfs_external_file_cache);
   CHECK(sm.max_readahead_scans == 5);
   CHECK(sm.readahead_strategy == sirius::scan_manager::prefetch_strategy::opportunistic);
+  CHECK(sm.cufile_bulk_read == sirius::scan_manager::cufile_bulk_read_mode::off);
 
   CHECK(sm.uring.n_max_concurrent_scans == 7);
   CHECK(sm.uring.n_max_concurrent_scans_explicit);
@@ -500,6 +505,17 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(sm.gds.read_timeout == std::chrono::seconds{45});
   CHECK(sm.gds.slow_read_ms_per_mib == 2.5);
   CHECK(sm.gds.max_gb_per_s == 12.5);
+
+  CHECK(sm.cufile.lanes == 16);
+  CHECK(sm.cufile.lane_bytes == 4 * MiB);
+  CHECK(sm.cufile.coalesce_gap_bytes == 256 * KiB);
+  CHECK(sm.cufile.coalesce_gap_ratio == 0.25);
+  CHECK(sm.cufile.read_slots_per_lane == 3);
+  CHECK_FALSE(sm.cufile.register_per_slot);
+  CHECK_FALSE(sm.cufile.high_priority_copies);
+  CHECK_FALSE(sm.cufile.async_copies);
+  CHECK(sm.cufile.copy_poll_us == 20);
+  CHECK(sm.cufile.devices == std::vector<int>{0});
 
   auto const& r = sm.rest;
   CHECK(r.n_max_concurrent_scans == 12);
@@ -632,6 +648,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK_FALSE(o.enable_dynamic_filter);
   CHECK_FALSE(o.enable_dynamic_filter_multi_partition);
   CHECK(o.enable_dynamic_zone_map_filter);
+  CHECK_FALSE(o.enable_dynamic_filter_row_group_pruning);
   CHECK(o.dynamic_filter_domain_coverage_threshold == 0.8);
   CHECK(o.dynamic_filter_inlist_max_l2_fraction == 0.25);
   CHECK(o.dynamic_filter_keep_threshold == 0.8);
@@ -641,6 +658,8 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK(o.enable_dictionary_carrier);
   CHECK_FALSE(o.enable_dense_count_join);
   CHECK_FALSE(o.enable_delim_aggregate_reuse);
+  CHECK_FALSE(o.enable_equal_join_sharing);
+  CHECK_FALSE(o.enable_subquery_aggregate_reuse);
   CHECK_FALSE(o.prove_unique_keys);
   CHECK(o.unique_exact_max_bytes == 256 * MiB);
   CHECK_FALSE(o.enable_exists_minmax_rewrite);

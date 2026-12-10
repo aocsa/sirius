@@ -124,7 +124,7 @@ struct scoped_disk_context {
   std::shared_ptr<cucascade::io::ioctx> previous;
 
   explicit scoped_disk_context(std::shared_ptr<cucascade::io::ioctx> context)
-    : previous(env().disk->get_or_init_io_context(cucascade::default_disk_io_context))
+    : previous(cucascade::resolve_disk_io_context(*env().disk))
   {
     env().disk->set_io_context(std::move(context));
   }
@@ -135,6 +135,9 @@ struct scoped_disk_context {
 
 std::shared_ptr<cucascade::io::ioctx> make_spill_disk_context(cucascade::disk_io_backend backend)
 {
+  if (backend == cucascade::disk_io_backend::cufile && !sirius::test::cufile_usable()) {
+    SKIP("forced cuFile is unavailable: libcufile or its driver does not open");
+  }
   if (backend == cucascade::disk_io_backend::uring) {
     // Probe independently of the factory: only known process/kernel restrictions may skip.
     // Resource exhaustion, unexpected setup errors and every backend construction error fail.
@@ -1000,7 +1003,8 @@ TEST_CASE("spill IO: compressed disk conversion lazily adopts the shared default
   CHECK(disk->get_size_in_bytes() < ro.get_data()->get_size_in_bytes());
   auto adopted = disk_space.get_io_context();
   REQUIRE(adopted != nullptr);
-  CHECK(adopted == cucascade::default_disk_io_context());
+  // The shared context of the mount: what another space on it adopts.
+  CHECK(adopted == cucascade::resolve_disk_io_context(*env().disk));
   auto const path = disk->path();
   CHECK(fs::exists(path));
 
@@ -1012,7 +1016,7 @@ TEST_CASE("spill IO: compressed disk conversion lazily adopts the shared default
   CHECK_FALSE(fs::exists(path));
 }
 
-TEST_CASE("spill IO: each disk conversion submits exactly one vectored request",
+TEST_CASE("spill IO: the device route submits one vectored request, the host route none",
           "[compression][spill][io]")
 {
   if (!has_gpu()) { return; }
@@ -1026,38 +1030,39 @@ TEST_CASE("spill IO: each disk conversion submits exactly one vectored request",
 
   auto disk           = input.to_disk();
   auto const observed = context->observed();
-  CHECK(observed.calls == 1);
   if (via_host) {
-    CHECK(observed.host_slices > 1);  // Header plus pinned payload blocks.
-    CHECK(observed.device_slices == 0);
+    // Header and pinned payload blocks go to the file with buffered writes, not through the
+    // context.
+    CHECK(observed.calls == 0);
   } else {
+    CHECK(observed.calls == 1);
     CHECK(observed.host_slices == 1);  // Header only; payload stays on the device.
     CHECK(observed.device_slices > 0);
+    CHECK(observed.requested_bytes == disk->get_size_in_bytes());
+    CHECK(observed.inner_bytes == observed.requested_bytes);
+    CHECK(observed.header_bytes == disk->header_bytes());
+    CHECK(observed.last_path == disk->path());
   }
-  CHECK(observed.requested_bytes == disk->get_size_in_bytes());
-  CHECK(observed.inner_bytes == observed.requested_bytes);
-  CHECK(observed.header_bytes == disk->header_bytes());
-  CHECK(observed.last_path == disk->path());
-  CHECK(fs::file_size(disk->path()) == observed.requested_bytes);
+  CHECK(fs::file_size(disk->path()) == disk->get_size_in_bytes());
   auto decoded =
     input.registry.convert<cucascade::gpu_table_representation>(*disk, env().gpu, env().stream);
   CHECK(digest(decoded->get_table_view()) == expected);
 }
 
-TEST_CASE("spill IO: incorrect counts and failures reject both disk conversion routes",
+TEST_CASE("spill IO: incorrect counts and failures reject the device route",
           "[compression][spill][io]")
 {
   if (!has_gpu()) { return; }
-  using context_type  = sirius::test::spill_io_test_context;
-  auto const via_host = GENERATE(false, true);
+  using context_type = sirius::test::spill_io_test_context;
   auto const failure =
     GENERATE(context_type::completion::short_count, context_type::completion::failure);
-  CAPTURE(via_host, static_cast<int>(failure));
+  CAPTURE(static_cast<int>(failure));
   scoped_settings settings(enabled_settings());
   auto context              = std::make_shared<context_type>();
   context->write_completion = failure;
   scoped_disk_context install(context);
-  direct_spill_input input(via_host);
+  // The host route does not write through the context, so the context cannot fail it.
+  direct_spill_input input(/*via_host=*/false);
 
   if (failure == context_type::completion::short_count) {
     REQUIRE_THROWS_WITH(input.to_disk(),
@@ -1097,8 +1102,7 @@ TEST_CASE("spill IO: unsupported write capabilities reject before submission",
     if (via_host) {
       // Flushing an already compressed host batch must not require device writes.
       auto disk = input.to_disk();
-      CHECK(context->observed().calls == 1);
-      CHECK(context->observed().device_slices == 0);
+      CHECK(context->observed().calls == 0);
       return;
     }
     REQUIRE_THROWS_WITH(input.to_disk(), Catch::Matchers::ContainsSubstring("cannot write"));

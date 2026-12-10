@@ -31,11 +31,28 @@
 #include <cudf/search.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <format>
 #include <limits>
 #include <numeric>
+#include <sstream>
+#include <string>
 
 namespace sirius {
 namespace op {
+
+namespace {
+double batch_cut_offset(std::uint64_t id)
+{
+  // SplitMix64 maps batch IDs to a reproducible offset with 53 bits of precision.
+  id += 0x9e3779b97f4a7c15ULL;
+  id = (id ^ (id >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  id = (id ^ (id >> 27)) * 0x94d049bb133111ebULL;
+  id ^= id >> 31;
+  return static_cast<double>(id >> 11) * 0x1.0p-53;
+}
+}  // namespace
 
 sirius_physical_sort_partition::sirius_physical_sort_partition(sirius_physical_order* order_by)
   : sirius_physical_sort_partition(order_by->types,
@@ -109,11 +126,10 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
   auto& input               = dynamic_cast<const pipelineable_operator_data&>(input_data);
   const auto& input_batches = input.get_read_only_batches();
 
-  // After a range exchange the sample runs in another pipeline. Passing rows through to
-  // partition 0 before it has stored this process's boundaries would mix every range into one
-  // partition: the exchange's source holds its batches until then.
-  if (_sample_op && _sample_op->cross_rank_boundaries() != nullptr &&
-      !_sample_op->boundaries_computed()) {
+  // In a sort across workers the range exchange's source holds every batch until this worker has
+  // its boundaries. One passed through before that would put all its rows in the first range.
+  if (_sample_op && _sample_op->cross_worker_boundaries() != nullptr &&
+      !_sample_op->boundaries_computed() && !input_batches.empty()) {
     throw internal_exception("Sort partition: a batch arrived before the sort boundaries");
   }
 
@@ -126,10 +142,29 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
       input.get_data_batches(), std::vector<std::size_t>(input.get_data_batches().size(), 0));
   }
 
-  auto start       = std::chrono::high_resolution_clock::now();
-  size_t num_parts = _sample_op->get_num_partitions();
+  auto start            = std::chrono::high_resolution_clock::now();
+  size_t num_parts      = _sample_op->get_num_partitions();
+  auto const key_count  = _sample_op->boundary_key_count();
+  auto const& fractions = _sample_op->get_equal_key_fractions();
+  if (!fractions.empty() && key_count < orders.size()) {
+    throw internal_exception("Sort partition cannot split equal keys with incomplete boundaries");
+  }
+  bool const split_equal_keys =
+    std::any_of(fractions.begin(), fractions.end(), [](double fraction) { return fraction > 0; });
+  // Boundaries without fractions (a cross-worker hook's) repeat a key value that fills several
+  // ranges. Where equal keys may be split, its rows are spread over those ranges.
+  bool const spread_repeats =
+    fractions.empty() && _sample_op->split_equal_keys() == op::split_equal_keys::yes;
 
-  // Build cudf order vectors from BoundOrderByNode
+  // Compare on the leading sort keys the boundaries hold, which a batch sorted on the full key is
+  // also sorted on. lower_bound cuts before the first row not less than each boundary, so
+  // without equal-key fractions rows equal on these keys all fall on the same side of every
+  // boundary. Fractions, which need boundaries on every sort key, move a cut into the run of rows
+  // equal to its boundary.
+  if (key_count == 0 || key_count > orders.size()) {
+    throw internal_exception("Sort partition boundaries have " + std::to_string(key_count) +
+                             " key columns for " + std::to_string(orders.size()) + " sort keys");
+  }
   std::vector<int> order_key_idx;
   std::vector<cudf::order> column_order;
   std::vector<cudf::null_order> null_precedence;
@@ -146,6 +181,12 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     column_order.push_back(to_cudf_order(ord.type));
     null_precedence.push_back(to_cudf_null_order(ord.type, ord.null_order));
   }
+  // The order of the keys the boundaries hold. A run built from several batches is sorted on all
+  // the keys.
+  std::vector<cudf::order> const boundary_order(
+    column_order.begin(), column_order.begin() + static_cast<std::ptrdiff_t>(key_count));
+  std::vector<cudf::null_order> const boundary_null_precedence(
+    null_precedence.begin(), null_precedence.begin() + static_cast<std::ptrdiff_t>(key_count));
 
   std::vector<std::shared_ptr<cucascade::data_batch>> output_batches;
   std::vector<std::size_t> output_partitions;
@@ -175,34 +216,48 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     if (num_rows == 0) { continue; }
     ++cut_batches;
 
-    // Extract sort key columns from the input batch
+    // Extract the sort key columns the boundaries hold from the input batch
     std::vector<cudf::column_view> sort_key_cols;
-    for (int idx : order_key_idx) {
-      sort_key_cols.push_back(input_table.column(idx));
+    for (std::size_t k = 0; k < key_count; ++k) {
+      sort_key_cols.push_back(input_table.column(order_key_idx[k]));
     }
     cudf::table_view batch_sort_keys(sort_key_cols);
 
     // The boundaries as a table on this batch's GPU (the sample operator keeps one copy per GPU)
     auto boundaries_view = _sample_op->get_partition_boundaries(*space, stream);
+    if (static_cast<std::size_t>(boundaries_view.num_columns()) != key_count) {
+      throw internal_exception("Sort partition boundaries have " +
+                               std::to_string(boundaries_view.num_columns()) +
+                               " key columns, expected " + std::to_string(key_count));
+    }
+
+    // Boundary rows were gathered from the sample batches. They can only be compared with this
+    // batch if each key column is held in the same physical type in both.
+    for (std::size_t k = 0; k < key_count; ++k) {
+      if (batch_sort_keys.column(k).type() != boundaries_view.column(k).type()) {
+        throw internal_exception("Sort partition key " + std::to_string(k) +
+                                 " has a different physical type from the sampled boundaries");
+      }
+    }
 
     // Use lower_bound: haystack=batch (sorted), needles=boundaries
     // Returns P-1 split positions in the batch
     auto split_positions_col = cudf::lower_bound(batch_sort_keys,
                                                  boundaries_view,
-                                                 column_order,
-                                                 null_precedence,
+                                                 boundary_order,
+                                                 boundary_null_precedence,
                                                  stream,
                                                  space->get_default_allocator());
 
     // Copy split positions to host (only P-1 values)
     auto splits_host  = host_positions(split_positions_col->view(), stream);
     size_t num_splits = splits_host.size();
-    if (boundary_run_end.empty() && num_splits > 0) {
+    if (spread_repeats && boundary_run_end.empty() && num_splits > 0) {
       // The boundaries are sorted, so the upper bound of each among them ends its run of equals.
       boundary_run_end = host_positions(cudf::upper_bound(boundaries_view,
                                                           boundaries_view,
-                                                          column_order,
-                                                          null_precedence,
+                                                          boundary_order,
+                                                          boundary_null_precedence,
                                                           stream,
                                                           space->get_default_allocator())
                                           ->view(),
@@ -214,13 +269,45 @@ std::unique_ptr<operator_data> sirius_physical_sort_partition::execute(
     if (boundaries_repeat) {
       auto const upper = host_positions(cudf::upper_bound(batch_sort_keys,
                                                           boundaries_view,
-                                                          column_order,
-                                                          null_precedence,
+                                                          boundary_order,
+                                                          boundary_null_precedence,
                                                           stream,
                                                           space->get_default_allocator())
                                           ->view(),
                                         stream);
       spread_repeated_boundaries(splits_host, upper, boundary_run_end);
+    }
+
+    if (!fractions.empty() && fractions.size() != num_splits) {
+      throw internal_exception("Sort partition fraction count does not match boundaries");
+    }
+    if (split_equal_keys) {
+      auto upper_positions_col = cudf::upper_bound(batch_sort_keys,
+                                                   boundaries_view,
+                                                   boundary_order,
+                                                   boundary_null_precedence,
+                                                   stream,
+                                                   space->get_default_allocator());
+      std::vector<int32_t> upper_host(num_splits);
+      CUDF_CUDA_TRY(cudaMemcpyAsync(upper_host.data(),
+                                    upper_positions_col->view().data<int32_t>(),
+                                    num_splits * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost,
+                                    stream.get()));
+      CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+      auto const offset = batch_cut_offset(batch.get_batch_id());
+      int32_t previous  = 0;
+      for (std::size_t i = 0; i < num_splits; ++i) {
+        auto const lo  = splits_host[i];
+        auto const hi  = upper_host[i];
+        auto const cut = lo + static_cast<int32_t>(
+                                std::floor(fractions[i] * static_cast<double>(hi - lo) + offset));
+        if (lo < 0 || hi < lo || cut < previous || cut > hi) {
+          throw internal_exception("Sort partition equal-key cuts are out of order");
+        }
+        splits_host[i] = cut;
+        previous       = cut;
+      }
     }
 
     // Build slice indices: [0, split[0], split[0], split[1], ..., split[P-2], num_rows]
@@ -335,15 +422,36 @@ void sirius_physical_sort_partition::sink(const operator_data& output, ::cuda::s
   // their indices; merge-sort skips them after the FULL barrier.
   std::call_once(_initialize_partitions, [&] {
     auto count = _sample_op ? _sample_op->get_num_partitions() : std::size_t{1};
+    {
+      std::lock_guard lock(_range_sizes_mutex);
+      _range_sizes.resize(count);
+    }
     for (auto const& next : next_port_after_sink) {
       auto* repo = next.next_operator->get_port(next.next_operator_port_name)->repo;
       if (count > repo->num_partitions()) { repo->set_num_partitions(count); }
     }
   });
   for (std::size_t i = 0; i < batches.size(); ++i) {
+    std::size_t rows  = 0;
+    std::size_t bytes = 0;
+    {
+      auto const handle = batches[i]->to_read_only();
+      rows              = static_cast<std::size_t>(get_cudf_table_view(handle).num_rows());
+      bytes             = handle.get_data()->get_size_in_bytes();
+    }
     for (auto const& next : next_port_after_sink) {
       next.next_operator->push_data_batch_partitioned(
         next.next_operator_port_name, batches[i], slices.partitions[i]);
+    }
+    {
+      std::lock_guard lock(_range_sizes_mutex);
+      if (slices.partitions[i] >= _range_sizes.size()) {
+        _range_sizes.resize(slices.partitions[i] + 1);
+      }
+      auto& size = _range_sizes[slices.partitions[i]];
+      size.rows += rows;
+      size.bytes += bytes;
+      ++size.slices;
     }
   }
 }
@@ -359,6 +467,82 @@ void sirius_physical_sort_partition::on_finalize_operator()
       _output_batches.load(std::memory_order_relaxed),
       _sample_op ? _sample_op->get_num_partitions() : 1);
   }
+  sirius::log::log_noexcept([&] {
+    auto sizes        = get_range_sizes();
+    auto const sample = _sample_op ? _sample_op->get_range_sample_stats()
+                                   : sirius_physical_sort_sample::range_sample_stats{};
+    sizes.resize(std::max(sizes.size(), sample.num_ranges));
+    std::vector<std::size_t> rows, bytes;
+    rows.reserve(sizes.size());
+    bytes.reserve(sizes.size());
+    std::size_t empty = 0, rows_total = 0, bytes_total = 0;
+    std::ostringstream detail;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+      auto const& size = sizes[i];
+      rows.push_back(size.rows);
+      bytes.push_back(size.bytes);
+      rows_total += size.rows;
+      bytes_total += size.bytes;
+      empty += size.rows == 0;
+      if (i != 0) { detail << ','; }
+      detail << i << ":rows=" << size.rows << ":bytes=" << size.bytes;
+    }
+    std::sort(rows.begin(), rows.end());
+    std::sort(bytes.begin(), bytes.end());
+    auto const median = [](std::vector<std::size_t> const& values) {
+      if (values.empty()) { return 0.0; }
+      if (values.size() % 2 != 0) { return static_cast<double>(values[values.size() / 2]); }
+      return static_cast<double>(values[values.size() / 2 - 1]) / 2.0 +
+             static_cast<double>(values[values.size() / 2]) / 2.0;
+    };
+    auto const rows_min        = rows.empty() ? 0 : rows.front();
+    auto const bytes_min       = bytes.empty() ? 0 : bytes.front();
+    auto const rows_max        = rows.empty() ? 0 : rows.back();
+    auto const bytes_max       = bytes.empty() ? 0 : bytes.back();
+    auto const max_over_target = sample.target_range_bytes == 0
+                                   ? 0.0
+                                   : static_cast<double>(bytes_max) / sample.target_range_bytes;
+    auto const largest_share =
+      bytes_total == 0 ? 0.0 : static_cast<double>(bytes_max) / bytes_total;
+    auto const summary = std::format(
+      "Sort ranges: ranges={} empty={} rows_total={} bytes_total={} input_batches={} "
+      "target_bytes={} "
+      "est_total_bytes={} est_source={} complete_input={} sample_batches={} sample_rows={} "
+      "sample_key_rows={} sample_stride={} "
+      "repeated_boundaries={} split_equal_keys={} split_boundaries={} "
+      "rows_min={} rows_median={} rows_max={} bytes_min={} "
+      "bytes_median={} bytes_max={} max_over_target={:.3f} largest_share={:.3f}",
+      sizes.size(),
+      empty,
+      rows_total,
+      bytes_total,
+      _sample_op ? _sample_op->get_input_batch_count() : 0,
+      sample.target_range_bytes,
+      sample.estimated_total_bytes,
+      sample.est_source,
+      sample.complete_input,
+      sample.sample_batches,
+      sample.sample_rows,
+      sample.sample_key_rows,
+      sample.sample_stride,
+      sample.repeated_boundaries ? std::to_string(*sample.repeated_boundaries) : "unavailable",
+      sample.split_equal_keys,
+      sample.split_boundaries,
+      rows_min,
+      median(rows),
+      rows_max,
+      bytes_min,
+      median(bytes),
+      bytes_max,
+      max_over_target,
+      largest_share);
+    if (sizes.size() > 1) {
+      SIRIUS_LOG_INFO("{}", summary);
+    } else {
+      SIRIUS_LOG_DEBUG("{}", summary);
+    }
+    SIRIUS_LOG_DEBUG("Sort range sizes: {}", detail.str());
+  });
   if (_sample_op) { _sample_op->clear_partition_boundaries(); }
 }
 

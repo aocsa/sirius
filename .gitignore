@@ -69,6 +69,9 @@ test/tpch_performance/log/
 test/sort_performance/__pycache__/
 test/sort_performance/output/
 test/sort_performance/results/
+test/performance/__pycache__/
+test/performance/output/
+test/performance/log/
 
 PR_digests/
 plans/
@@ -79,3 +82,6 @@ core.*
 
 # sirius-cluster: `init` writes the user's hosts and addresses here
 .claude/skills/sirius-cluster/clusters/
+
+# rattler-build output
+/output/

@@ -21,6 +21,7 @@
 #include "event/query_event_publisher.hpp"
 #include "exec/scoped_dispatcher.hpp"
 #include "exec/thread_pool.hpp"
+#include "io/bulk_read.hpp"
 #include "io/gds/gds_ioctx.hpp"
 #include "io/scoped_object_store_configs.hpp"
 #include "late_mat/column_origin.hpp"
@@ -188,6 +189,16 @@ class cache_entry_info {
   [[nodiscard]] std::vector<std::size_t> column_projection_for(
     duckdb::vector<duckdb::ColumnIndex> const& requested_ids) const;
 
+  /// As above, for a scan whose files name its columns @p scan_names (the scan's schema by
+  /// primary index, under the files' own names and not a query's aliases). A Parquet file is known
+  /// by its path and a column by its position, so a file replaced since the pin may hold another
+  /// column at a requested position: the result is also empty unless the scan knows each requested
+  /// column by the name the pin holds it under. A DuckDB table's pin is matched by table identity
+  /// and needs no such check.
+  [[nodiscard]] std::vector<std::size_t> column_projection_for(
+    duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+    duckdb::vector<std::string> const& scan_names) const;
+
   /// Column names in @c column_ids order — the keys @c data_batches_by_column uses.
   [[nodiscard]] const std::vector<std::string>& column_names() const { return names; }
 };
@@ -319,7 +330,8 @@ struct pinned_entry {
 /// a nullptr batch as end-of-stream, so a column with fewer chunks (or a null
 /// chunk) would silently end the scan early — fewer rows than requested, no
 /// error. @ref sirius_scan_manager::try_match_cached_entry calls this before
-/// recording the assignment and converts a throw into a disk-read fallback.
+/// recording the assignment; on a throw it tries the next entry, and the scan
+/// reads disk only when no entry can serve it.
 void validate_pinned_entry_for_serving(pinned_entry const& entry,
                                        std::span<std::size_t const> selected_columns);
 
@@ -599,17 +611,17 @@ class sirius_scan_manager {
   void close_preparation(sirius::query_id_t, stop_reason) noexcept;
   void release_footer_hold_for_testing(uint64_t file_number)
   {
-    if (auto completion = _execution_completion.load())
+    if (auto completion = _execution_completion.load().lock())
       completion->release_footer_for_testing(file_number);
   }
   bool wait_for_preparation_error_for_testing(std::chrono::milliseconds timeout)
   {
-    auto completion = _execution_completion.load();
+    auto completion = _execution_completion.load().lock();
     return completion && completion->wait_for_error_for_testing(timeout);
   }
   bool wait_for_publication_for_testing(std::chrono::milliseconds timeout)
   {
-    auto completion = _execution_completion.load();
+    auto completion = _execution_completion.load().lock();
     return completion && completion->wait_for_publication_for_testing(timeout);
   }
 
@@ -665,6 +677,14 @@ class sirius_scan_manager {
   /// default local context's cache and before it builds the new one, as a failed
   /// rebuild would. Set only while no reset can run.
   void fail_next_reset_for_testing(std::exception_ptr error) { _reset_fault = std::move(error); }
+
+  /// Test-only: @p probe is called with the name of each pinned entry a scan is about to be
+  /// served from, where a malformed entry would throw. A probe that throws makes that entry fail
+  /// to serve, which fails the query if the entry is an MVCC pin. Set only while no query runs.
+  void probe_pin_serving_for_testing(std::function<void(std::string_view)> probe)
+  {
+    _serve_probe = std::move(probe);
+  }
 
   /// Retain a checkpoint key until this execution window is reset. Pinning may hold
   /// keys without registering scan providers, so their lifetime is tracked separately.
@@ -1163,7 +1183,10 @@ class sirius_scan_manager {
   ///        already pending (a self-join queues ONE job per entry), and
   ///        returns the assignment for the post-mask-run provider handoff.
   ///        Returns nullopt on a miss (the caller then builds the
-  ///        disk-reading split_provider for this operator).
+  ///        disk-reading split_provider for this operator). An entry that
+  ///        throws while it is made ready is skipped and the next one tried,
+  ///        so the scan reads disk only when no entry can serve it; an MVCC
+  ///        entry that throws fails the query.
   ///
   ///        Mask and insert-delta jobs are queued into @p state, and @p state 's
   ///        pruning_enabled decides whether the survivor plan applies zone-map filters. The
@@ -1291,6 +1314,10 @@ class sirius_scan_manager {
   std::mutex _gds_query_mutex;
   std::unordered_map<sirius::query_id_t, gds_snapshot> _gds_query_start;
   void log_gds_proof(sirius::query_id_t query_id);
+  /// Asks for the bulk Parquet read route on `_io_ctx` when it is the cuFile context and
+  /// `cufile_bulk_read` resolves to on (see sirius::io::prefers_bulk_read).  Declared after
+  /// `_io_ctx`, so it is withdrawn before the context is released.
+  sirius::io::bulk_read_registration _cufile_bulk_read;
   /// `[uring_gauges]` DEBUG sampler of `_io_ctx` when it is a uring ioctx (null
   /// otherwise).  Stopped in @ref stop, before any ioctx is released.
   std::unique_ptr<uring_gauges_sampler> _uring_gauges_sampler;
@@ -1393,6 +1420,8 @@ class sirius_scan_manager {
     _pinned_parquet_sources;
   /// Consumed by the next @ref reset_caches; see @ref fail_next_reset_for_testing.
   std::exception_ptr _reset_fault;
+  /// See @ref probe_pin_serving_for_testing. Empty outside tests.
+  std::function<void(std::string_view)> _serve_probe;
   /// Source of pin generations. Never 0 — that value means "invalidated", so
   /// an origin holding it can never resolve.
   std::atomic<late_mat::pin_generation_t> _next_pin_generation{1};
@@ -1422,29 +1451,44 @@ class sirius_scan_manager {
   void release_checkpoint_keys(sirius::query_id_t query_id);
   std::map<sirius::query_id_t, std::vector<checkpoint_lock_entry>> _checkpoint_locks;
   mutable std::mutex _checkpoint_locks_mutex;
-  std::atomic<std::shared_ptr<pipeline::completion_handler>> _execution_completion;
+  std::atomic<std::weak_ptr<pipeline::completion_handler>> _execution_completion;
 
   cucascade::io::io_context_registry _ioctx_registry;
 };
 
 /**
- * @brief Reserve the registered cuFile staging the default cufile pool will use,
- *        before the GPU memory pools claim the devices.
+ * @brief Reserve the registered cuFile arena of each GPU Sirius reads into for the
+ *        default cufile context and for spills through cuCascade's shared cuFile DISK
+ *        context, before the GPU memory pools claim the devices.
  *
- * cuFile staging slots are allocated with @c cudaMalloc outside RMM and kept for the
- * life of the process.  The pool reserves them when it starts, which is after the
- * memory manager's pools took their share of each GPU; called first, this takes the
- * slots the pool plans for @p gpu_ids while the memory is still free, and the pool
- * then reuses them.  Does nothing unless @c backend is @c cufile with a planned pool
- * (@c cufile_n_reactors == 0) and the plan stages (see @c cufile.staging_mode): on a
- * host without GPUDirect Storage, @c automatic reserves nothing.
+ * A cuFile reactor's arena is allocated with @c cudaMalloc outside RMM
+ * (@c cufile::config::arena_bytes(): @c cufile.lane_bytes for each of
+ * @c cufile.read_slots_per_lane read slots and one write slot per lane) and kept for the
+ * life of the process.  A context takes it when it starts, which is after the memory
+ * manager's pools took their share of each GPU (for the DISK context: at the first
+ * spill); called first, this takes the arenas for @p gpu_ids while the memory is still
+ * free, and every context on the GPU the arena covers (see @c cufile::reserve_arena) then
+ * shares them.  Does nothing unless @c backend is @c cufile or @p spills_through_cufile.
+ *
+ * The scan reservation is mandatory and throws when it fails.  The spill reservation is
+ * optional: it asks for an arena covering the DISK context's shape (cuCascade's default
+ * @c cufile::config), which the scan arena already is with the default @c cufile block;
+ * when it cannot be had -- or when @c cufile.register_per_slot differs from the DISK
+ * context's, since replacing the scan arena would leave the scan context to allocate again
+ * after the pools -- a warning is logged and the first spill tries again (and spills
+ * through io_uring if that fails too).
  *
  * @param config The scan manager configuration the default context is built from.
  * @param gpu_ids The GPUs Sirius reads into (the default for @c cufile.devices).
- * @param topology The discovered hardware topology.
+ * @param spills_through_cufile Whether a DISK space adopts the shared cuFile context
+ *        (it allows GDS and its mount serves GDS: @c cucascade::disk_mount_uses_gds).
+ * @param pool_bytes The capacity of each GPU's memory pool, in @p gpu_ids' order, which is
+ *        primed whole once the arenas are taken.  The spills' arena is not reserved (nor the
+ *        scan arena grown for it) on a GPU whose free memory would then no longer hold its pool.
  */
-void reserve_cufile_staging(scan_manager_config const& config,
-                            std::span<int const> gpu_ids,
-                            cucascade::memory::system_topology_info const& topology);
+void reserve_cufile_arenas(scan_manager_config const& config,
+                           std::span<int const> gpu_ids,
+                           bool spills_through_cufile              = false,
+                           std::span<std::size_t const> pool_bytes = {});
 
 }  // namespace sirius::scan_manager

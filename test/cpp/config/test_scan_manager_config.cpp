@@ -23,6 +23,7 @@
 #include <cucascade/exec/thread_util.hpp>
 #include <cucascade/io/cache/config.hpp>
 #include <cucascade/io/config.hpp>
+#include <cucascade/io/cufile/config.hpp>
 #include <cucascade/io/rest/config.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/tls/config.hpp>
@@ -40,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -935,20 +937,14 @@ TEST_CASE("scan_manager_config defaults to the native backend", "[scan_manager][
   scan_manager_config cfg{};
 
   CHECK(cfg.backend == io_backend::native);
-  CHECK(cfg.cufile_n_reactors == 0);  // planned per GPU
-  CHECK(cfg.cufile.max_inflight == 32);
-  CHECK(cfg.cufile.max_op_bytes == (64UL << 20));
-  CHECK(cfg.cufile.gds_threshold == (256UL << 10));
-  CHECK(cfg.cufile.use_odirect);
-  CHECK_FALSE(cfg.cufile.compat_mode.has_value());
-  CHECK(cfg.cufile.staging_mode == cucascade::io::cufile::staging::automatic);
-  CHECK(cfg.cufile.staging_piece_bytes == (8UL << 20));
-  CHECK(cfg.cufile.staging_slots_per_reactor == 2);
-  CHECK(cfg.cufile.max_staging_bytes_per_device == (1UL << 30));
-  CHECK(cfg.cufile.reactors_per_device == 0);
-  CHECK(cfg.cufile.pin_to_device_cpus);
+  CHECK(cfg.cufile.lanes == 32);
+  CHECK(cfg.cufile.lane_bytes == (8UL << 20));
+  CHECK(cfg.cufile.coalesce_gap_bytes == (1UL << 20));
+  CHECK(cfg.cufile.coalesce_gap_ratio == 0.15);
+  CHECK(cfg.cufile.read_slots_per_lane == 2);
+  CHECK(cfg.cufile.register_per_slot);
+  CHECK(cfg.cufile.arena_bytes() == (768UL << 20));
   CHECK(cfg.cufile.devices.empty());
-  CHECK(cfg.cufile.storage_hint_path.empty());
   CHECK_NOTHROW(sirius::scan_manager::validate_scan_manager_config(cfg));
 }
 
@@ -958,29 +954,31 @@ TEST_CASE("the default cuFile pool serves the GPUs Sirius reads into",
   scan_manager_config cfg{};
   std::vector<int> const sirius_gpus{0, 1};
   CHECK(cfg.resolved_cufile(sirius_gpus).devices == sirius_gpus);
-  // An explicit list is kept as configured when Sirius reads into those GPUs...
-  cfg.cufile.devices = {1};
-  CHECK(cfg.resolved_cufile(sirius_gpus).devices == std::vector<int>{1});
-  // ...and refused when it names another one.
+  // An explicit list is kept as configured when it names the GPUs Sirius reads into...
+  cfg.cufile.devices = {1, 0};
+  CHECK(cfg.resolved_cufile(sirius_gpus).devices == std::vector<int>{1, 0});
+  // ...refused when it names another one...
   cfg.cufile.devices = {1, 2};
   CHECK_THROWS_WITH(cfg.resolved_cufile(sirius_gpus),
                     Catch::Matchers::ContainsSubstring("'cufile.devices': GPU 2"));
+  // ...and when it leaves one out: scans are placed on every GPU Sirius reads into.
+  cfg.cufile.devices = {1};
+  CHECK_THROWS_WITH(cfg.resolved_cufile(sirius_gpus),
+                    Catch::Matchers::ContainsSubstring("'cufile.devices': must list GPU 0"));
 }
 
 TEST_CASE("cuFile C++ config is validated before starting the scan manager",
           "[scan_manager][config][backend][cufile]")
 {
   scan_manager_config cfg{};
-  SECTION("inflight window") { cfg.cufile.max_inflight = 0; }
-  SECTION("operation bytes") { cfg.cufile.max_op_bytes = 4095; }
-  SECTION("zero staging piece") { cfg.cufile.staging_piece_bytes = 0; }
-  SECTION("unaligned staging piece") { cfg.cufile.staging_piece_bytes = (8UL << 20) + 512; }
-  SECTION("staging slots") { cfg.cufile.staging_slots_per_reactor = 0; }
-  SECTION("direct policy")
+  SECTION("no lanes") { cfg.cufile.lanes = 0; }
+  SECTION("no read slots") { cfg.cufile.read_slots_per_lane = 0; }
+  SECTION("an arena larger than the address space")
   {
-    cfg.cufile.use_odirect = false;
-    cfg.cufile.compat_mode = cucascade::io::cufile::compat::off;
+    cfg.cufile.read_slots_per_lane = std::size_t{1} << 60;
   }
+  SECTION("zero lane size") { cfg.cufile.lane_bytes = 0; }
+  SECTION("unaligned lane size") { cfg.cufile.lane_bytes = (8UL << 20) + 512; }
   CHECK_THROWS_AS(sirius::scan_manager::validate_scan_manager_config(cfg), std::invalid_argument);
 }
 
@@ -1049,127 +1047,80 @@ TEST_CASE("sirius_config reads cuFile read tuning", "[scan_manager][config][back
 {
   auto const cfg =
     load_scan_manager("sirius_backend_cufile.yaml",
-                      single_gpu_scan_manager_yaml(
-                        "      backend: cufile\n"
-                        "      cufile_n_reactors: 3\n"
-                        "      cache:\n"
-                        "        mode: cucs\n"
-                        "      cufile:\n"
-                        "        max_inflight: 7\n"
-                        "        max_op_bytes: 8 MiB\n"
-                        "        gds_threshold: 128 KiB\n"
-                        "        use_odirect: false\n"
-                        "        compat_mode: on\n"
-                        "        poll_interval_us: 75\n"
-                        "        low_service_interval: 0\n"
-                        "        staging_mode: always\n"
-                        "        staging_piece_bytes: 4 MiB\n"
-                        "        staging_slots_per_reactor: 1\n"
-                        "        max_staging_bytes_per_device: 0\n"
-                        "        reactors_per_device: 24\n"
-                        "        pin_to_device_cpus: false\n"
-                        "        devices: [1]\n"
-                        "        storage_hint_path: /nonexistent/sirius/lineitem.parquet\n"));
+                      single_gpu_scan_manager_yaml("      backend: cufile\n"
+                                                   "      cache:\n"
+                                                   "        mode: cucs\n"
+                                                   "      cufile:\n"
+                                                   "        lanes: 24\n"
+                                                   "        lane_bytes: 4 MiB\n"
+                                                   "        coalesce_gap_bytes: 64 KiB\n"
+                                                   "        coalesce_gap_ratio: 0.5\n"
+                                                   "        read_slots_per_lane: 3\n"
+                                                   "        register_per_slot: false\n"
+                                                   "        high_priority_copies: false\n"
+                                                   "        async_copies: false\n"
+                                                   "        copy_poll_us: 25\n"
+                                                   "        devices: [1]\n"));
   CHECK(cfg.backend == io_backend::cufile);
   auto const io = cfg.to_io_config();
   CHECK(io.backend == cucascade::io::io_backend::cufile);
-  CHECK(cfg.cufile_n_reactors == 3);
-  CHECK(cfg.cufile.max_inflight == 7);
-  CHECK(cfg.cufile.max_op_bytes == (8UL << 20));
-  CHECK(cfg.cufile.gds_threshold == (128UL << 10));
-  CHECK_FALSE(cfg.cufile.use_odirect);
-  CHECK(cfg.cufile.compat_mode == cucascade::io::cufile::compat::on);
-  CHECK(cfg.cufile.poll_interval_us == 75);
-  CHECK(cfg.cufile.low_service_interval == 0);
-  CHECK(cfg.cufile.staging_mode == cucascade::io::cufile::staging::always);
-  CHECK(cfg.cufile.staging_piece_bytes == (4UL << 20));
-  CHECK(cfg.cufile.staging_slots_per_reactor == 1);
-  CHECK(cfg.cufile.max_staging_bytes_per_device == 0);
-  CHECK(cfg.cufile.reactors_per_device == 24);
-  CHECK_FALSE(cfg.cufile.pin_to_device_cpus);
+  CHECK(cfg.cufile.lanes == 24);
+  CHECK(cfg.cufile.lane_bytes == (4UL << 20));
+  CHECK(cfg.cufile.coalesce_gap_bytes == (64UL << 10));
+  CHECK(cfg.cufile.coalesce_gap_ratio == 0.5);
+  CHECK(cfg.cufile.read_slots_per_lane == 3);
+  CHECK_FALSE(cfg.cufile.register_per_slot);
+  CHECK_FALSE(cfg.cufile.high_priority_copies);
+  CHECK_FALSE(cfg.cufile.async_copies);
+  CHECK(cfg.cufile.copy_poll_us == 25);
   CHECK(cfg.cufile.devices == std::vector<int>{1});
-  CHECK(cfg.cufile.storage_hint_path == "/nonexistent/sirius/lineitem.parquet");
 #ifdef CUCASCADE_HAS_CUFILE
-  CHECK(io.cufile_n_reactors == cfg.cufile_n_reactors);
-  CHECK(io.cufile.max_inflight == cfg.cufile.max_inflight);
-  CHECK(io.cufile.max_op_bytes == cfg.cufile.max_op_bytes);
-  CHECK(io.cufile.gds_threshold == cfg.cufile.gds_threshold);
-  CHECK(io.cufile.use_odirect == cfg.cufile.use_odirect);
-  CHECK(io.cufile.compat_mode == cfg.cufile.compat_mode);
-  CHECK(io.cufile.poll_interval_us == cfg.cufile.poll_interval_us);
-  CHECK(io.cufile.low_service_interval == cfg.cufile.low_service_interval);
-  CHECK(io.cufile.staging_mode == cfg.cufile.staging_mode);
-  CHECK(io.cufile.staging_piece_bytes == cfg.cufile.staging_piece_bytes);
-  CHECK(io.cufile.reactors_per_device == cfg.cufile.reactors_per_device);
+  CHECK(io.cufile.lanes == cfg.cufile.lanes);
+  CHECK(io.cufile.lane_bytes == cfg.cufile.lane_bytes);
+  CHECK(io.cufile.coalesce_gap_bytes == cfg.cufile.coalesce_gap_bytes);
+  CHECK(io.cufile.coalesce_gap_ratio == cfg.cufile.coalesce_gap_ratio);
+  CHECK(io.cufile.read_slots_per_lane == cfg.cufile.read_slots_per_lane);
+  CHECK(io.cufile.register_per_slot == cfg.cufile.register_per_slot);
+  CHECK(io.cufile.high_priority_copies == cfg.cufile.high_priority_copies);
+  CHECK(io.cufile.async_copies == cfg.cufile.async_copies);
+  CHECK(io.cufile.copy_poll_us == cfg.cufile.copy_poll_us);
   CHECK(io.cufile.devices == cfg.cufile.devices);
-  CHECK(io.cufile.storage_hint_path == cfg.cufile.storage_hint_path);
 #endif
-
-  for (auto const& [spelling, expected] :
-       {std::pair{"auto", cucascade::io::cufile::compat::automatic},
-        std::pair{"on", cucascade::io::cufile::compat::on},
-        std::pair{"off", cucascade::io::cufile::compat::off}}) {
-    auto const parsed =
-      load_scan_manager("sirius_cufile_compat.yaml",
-                        single_gpu_scan_manager_yaml(
-                          std::string{"      cufile:\n        compat_mode: "} + spelling + "\n"));
-    CHECK(parsed.cufile.compat_mode == expected);
-  }
-  for (auto const& [spelling, expected] :
-       {std::pair{"automatic", cucascade::io::cufile::staging::automatic},
-        std::pair{"always", cucascade::io::cufile::staging::always},
-        std::pair{"never", cucascade::io::cufile::staging::never}}) {
-    auto const parsed =
-      load_scan_manager("sirius_cufile_staging.yaml",
-                        single_gpu_scan_manager_yaml(
-                          std::string{"      cufile:\n        staging_mode: "} + spelling + "\n"));
-    CHECK(parsed.cufile.staging_mode == expected);
-  }
-  // 0 plans the pool per GPU.
-  CHECK(load_scan_manager("sirius_cufile_planned.yaml",
-                          single_gpu_scan_manager_yaml("      cufile_n_reactors: 0\n"))
-          .cufile_n_reactors == 0);
 }
 
 TEST_CASE("sirius_config rejects invalid cuFile settings with key context",
           "[scan_manager][config][backend][cufile]")
 {
   for (auto const& [body, key] :
-       {std::pair{"      cufile_n_reactors: -1\n", "scan_manager.cufile_n_reactors"},
-        std::pair{"      cufile:\n        max_inflight: 0\n", "cufile.max_inflight"},
-        std::pair{"      cufile:\n        max_inflight: -1\n", "cufile.max_inflight"},
-        std::pair{"      cufile:\n        max_op_bytes: 4095\n", "cufile.max_op_bytes"},
-        std::pair{"      cufile:\n        n_max_concurrent_scans: -1\n",
-                  "cufile.n_max_concurrent_scans"},
+       {std::pair{"      cufile:\n        lanes: 0\n", "cufile.lanes"},
+        std::pair{"      cufile:\n        lanes: -1\n", "cufile.lanes"},
+        std::pair{"      cufile:\n        lane_bytes: 0\n", "cufile.lane_bytes"},
+        std::pair{"      cufile:\n        lane_bytes: 6000\n", "cufile.lane_bytes"},
+        std::pair{"      cufile:\n        lane_bytes: -4096\n", "cufile.lane_bytes"},
+        std::pair{"      cufile:\n        coalesce_gap_bytes: -1\n", "cufile.coalesce_gap_bytes"},
+        std::pair{"      cufile:\n        coalesce_gap_ratio: 1.5\n", "cufile.coalesce_gap_ratio"},
+        std::pair{"      cufile:\n        read_slots_per_lane: 0\n", "cufile.read_slots_per_lane"},
+        std::pair{"      cufile:\n        read_slots_per_lane: 576460752303423488\n",
+                  "cufile.read_slots_per_lane"},
+        std::pair{"      cufile:\n        register_per_slot: maybe\n", "cufile.register_per_slot"},
+        std::pair{"      cufile:\n        high_priority_copies: maybe\n",
+                  "cufile.high_priority_copies"},
+        std::pair{"      cufile:\n        async_copies: maybe\n", "cufile.async_copies"},
+        // 0 would leave the completion thread spinning.
+        std::pair{"      cufile:\n        copy_poll_us: 0\n", "cufile.copy_poll_us"},
+        std::pair{"      cufile:\n        copy_poll_us: -1\n", "cufile.copy_poll_us"},
         std::pair{"      cufile:\n        n_max_concurrent_scans: 0\n", "not configurable"},
         std::pair{"      cufile:\n        n_max_concurrent_scans: 4\n", "not configurable"},
-        std::pair{"      cufile:\n        gds_threshold: -1\n", "cufile.gds_threshold"},
-        std::pair{"      cufile:\n        poll_interval_us: -1\n", "cufile.poll_interval_us"},
-        std::pair{"      cufile:\n        low_service_interval: -1\n",
-                  "cufile.low_service_interval"},
-        std::pair{"      cufile:\n        compat_mode: ON\n", "cufile.compat_mode"},
-        std::pair{"      cufile:\n        compat_mode: ''\n", "cufile.compat_mode"},
-        std::pair{"      cufile:\n        staging_mode: auto\n", "cufile.staging_mode"},
-        std::pair{"      cufile:\n        staging_piece_bytes: 0\n", "cufile.staging_piece_bytes"},
-        std::pair{"      cufile:\n        staging_piece_bytes: 6000\n",
-                  "cufile.staging_piece_bytes"},
-        std::pair{"      cufile:\n        staging_piece_bytes: -4096\n",
-                  "cufile.staging_piece_bytes"},
-        std::pair{"      cufile:\n        staging_slots_per_reactor: 0\n",
-                  "cufile.staging_slots_per_reactor"},
-        std::pair{"      cufile:\n        max_staging_bytes_per_device: -1\n",
-                  "cufile.max_staging_bytes_per_device"},
-        std::pair{"      cufile:\n        reactors_per_device: -1\n", "cufile.reactors_per_device"},
-        std::pair{"      cufile:\n        pin_to_device_cpus: maybe\n",
-                  "cufile.pin_to_device_cpus"},
         std::pair{"      cufile:\n        devices: [-1]\n", "cufile.devices"},
         std::pair{"      cufile:\n        devices: [0, 0]\n", "cufile.devices"},
         std::pair{"      cufile:\n        devices: 0\n", "cufile.devices"},
-        std::pair{"      cufile:\n        storage_hint_path: /\n", "cufile.storage_hint_path"},
-        std::pair{"      cufile:\n        use_odirect: false\n        compat_mode: off\n",
-                  "cufile.use_odirect"},
+        // The keys of the previous cuFile pool are unknown now.
+        std::pair{"      cufile_n_reactors: 1\n", "cufile_n_reactors"},
+        std::pair{"      cufile:\n        max_inflight: 32\n", "max_inflight"},
+        std::pair{"      cufile:\n        compat_mode: auto\n", "compat_mode"},
+        std::pair{"      cufile:\n        fused_reads: {enabled: true}\n", "fused_reads"},
+        std::pair{"      cufile:\n        host_batch: {enabled: true}\n", "host_batch"},
         std::pair{"      cufile:\n        write_split_bytes: 4096\n", "write_split_bytes"},
-        std::pair{"      cufile:\n        register_min_bytes: 4096\n", "register_min_bytes"},
         std::pair{"      io_backend: cufile\n", "io_backend"}}) {
     CAPTURE(body);
     scoped_yaml yaml("sirius_cufile_invalid.yaml", single_gpu_scan_manager_yaml(body));
@@ -1178,25 +1129,49 @@ TEST_CASE("sirius_config rejects invalid cuFile settings with key context",
   }
 }
 
-TEST_CASE("the documented cuFile configuration example loads",
-          "[scan_manager][config][backend][cufile]")
+TEST_CASE("sirius_config rejects nonpositive reactor and prefetcher counts",
+          "[scan_manager][config][backend]")
+{
+  for (auto const& [body, key] :
+       {std::pair{"      uring_n_reactors: 0\n", "uring_n_reactors"},
+        std::pair{"      uring_n_reactors: -1\n", "uring_n_reactors"},
+        std::pair{"      memory_prefetcher:\n        num_threads: 0\n", "num_threads"},
+        std::pair{"      memory_prefetcher:\n        num_threads: -1\n", "num_threads"},
+        std::pair{"      memory_prefetcher:\n        poll_interval_ms: 0\n", "poll_interval_ms"},
+        std::pair{"      memory_prefetcher:\n        poll_interval_ms: -1\n",
+                  "poll_interval_ms"}}) {
+    CAPTURE(body);
+    scoped_yaml yaml("sirius_count_invalid.yaml", single_gpu_scan_manager_yaml(body));
+    sirius::sirius_config cfg;
+    REQUIRE_THROWS_WITH(cfg.load_from_file(yaml.path()), Catch::Matchers::ContainsSubstring(key));
+  }
+}
+
+namespace {
+
+/// The YAML block that follows the HTML comment @p marker in configuration.md; there must be
+/// exactly one.
+std::string documented_yaml_example(std::string_view marker)
 {
   std::ifstream doc(SIRIUS_PROJECT_ROOT "/docs/super-sirius/configuration.md");
   REQUIRE(doc.is_open());
   bool in_yaml = false;
+  bool marked  = false;
   std::string block;
   std::string example;
   size_t examples = 0;
   for (std::string line; std::getline(doc, line);) {
+    if (line == marker) { marked = true; }
     if (!in_yaml) {
       if (line == "```yaml") {
         in_yaml = true;
         block.clear();
       }
     } else if (line == "```") {
-      if (block.find("backend: cufile") != std::string::npos) {
+      if (marked) {
         ++examples;
         example = block;
+        marked  = false;
       }
       in_yaml = false;
     } else {
@@ -1204,23 +1179,23 @@ TEST_CASE("the documented cuFile configuration example loads",
     }
   }
   REQUIRE(examples == 1);
+  return example;
+}
+
+}  // namespace
+
+TEST_CASE("the documented cuFile configuration example loads",
+          "[scan_manager][config][backend][cufile]")
+{
+  auto const example = documented_yaml_example("<!-- scan-cufile-example -->");
   scan_manager_config cfg;
   REQUIRE_NOTHROW(cfg = load_scan_manager("sirius_documented_cufile.yaml", example));
   CHECK(cfg.backend == io_backend::cufile);
-  CHECK(cfg.cufile_n_reactors == 0);
-  CHECK(cfg.cufile.storage_hint_path == "/gpfs/fs1/warehouse/lineitem/part-0.parquet");
-  CHECK(cfg.cufile.reactors_per_device == 0);
-  CHECK(cfg.cufile.staging_mode == cucascade::io::cufile::staging::automatic);
-  CHECK(cfg.cufile.staging_piece_bytes == (8UL << 20));
-  CHECK(cfg.cufile.staging_slots_per_reactor == 2);
-  CHECK(cfg.cufile.max_staging_bytes_per_device == (1UL << 30));
-  CHECK(cfg.cufile.pin_to_device_cpus);
+  CHECK(cfg.cufile.lanes == 32);
+  CHECK(cfg.cufile.lane_bytes == (8UL << 20));
+  CHECK(cfg.cufile.coalesce_gap_bytes == (1UL << 20));
+  CHECK(cfg.cufile.coalesce_gap_ratio == 0.15);
   CHECK(cfg.cufile.devices.empty());
-  CHECK(cfg.cufile.max_inflight == 32);
-  CHECK(cfg.cufile.max_op_bytes == (64UL << 20));
-  CHECK(cfg.cufile.gds_threshold == (256UL << 10));
-  CHECK(cfg.cufile.use_odirect);
-  CHECK(cfg.cufile.compat_mode == cucascade::io::cufile::compat::automatic);
 }
 
 TEST_CASE("sirius_config accepts the deprecated sirius backend as native",
@@ -1932,5 +1907,43 @@ TEST_CASE("metadata worker YAML records explicit counts even when equal to defau
   } else {
     CHECK(sirius::scan_manager::resolve_scan_manager_num_threads(config, more_domains) ==
           initial + 1);
+  }
+}
+
+TEST_CASE("sirius_config reads scan_manager.cufile_bulk_read",
+          "[scan_manager][config][cufile][bulk_read]")
+{
+  using mode = sirius::scan_manager::cufile_bulk_read_mode;
+  // Default: on.
+  scan_manager_config const defaults{};
+  CHECK(defaults.cufile_bulk_read == mode::on);
+  CHECK(defaults.reads_cufile_in_bulk());
+  CHECK(load_scan_manager("sirius_cufile_bulk_read_default.yaml",
+                          single_gpu_scan_manager_yaml("      backend: cufile\n"))
+          .cufile_bulk_read == mode::on);
+
+  // auto is kept as a spelling of on.
+  for (auto const& [spelling, expected, bulk] : {std::tuple{"auto", mode::on, true},
+                                                 std::tuple{"on", mode::on, true},
+                                                 std::tuple{"off", mode::off, false}}) {
+    CAPTURE(spelling);
+    auto const cfg = load_scan_manager(
+      "sirius_cufile_bulk_read.yaml",
+      single_gpu_scan_manager_yaml(std::string{"      backend: cufile\n      cufile_bulk_read: "} +
+                                   spelling + "\n"));
+    CHECK(cfg.cufile_bulk_read == expected);
+    CHECK(cfg.reads_cufile_in_bulk() == bulk);
+  }
+
+  for (auto const* bad : {"always", "true", "ON", "''"}) {
+    CAPTURE(bad);
+    scoped_yaml yaml(
+      "sirius_cufile_bulk_read_invalid.yaml",
+      single_gpu_scan_manager_yaml(std::string{"      cufile_bulk_read: "} + bad + "\n"));
+    sirius::sirius_config cfg;
+    REQUIRE_THROWS_WITH(cfg.load_from_file(yaml.path()),
+                        Catch::Matchers::ContainsSubstring(
+                          "'sirius.executor.scan_manager.cufile_bulk_read': invalid enum value") &&
+                          Catch::Matchers::ContainsSubstring("(expected on, off, auto)"));
   }
 }

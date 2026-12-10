@@ -180,7 +180,7 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
                                   gather_map map,
                                   cudf::size_type rows,
                                   cudf::size_type* valid_count,
-                                  rmm::cuda_stream_view stream,
+                                  ::cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
@@ -203,7 +203,7 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
     constexpr cudf::size_type block_size{256};
     cudf::detail::grid_1d const grid{rows, block_size};
     cudf::detail::valid_if_kernel<block_size>
-      <<<grid.num_blocks, grid.num_threads_per_block, 0, stream.value()>>>(
+      <<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
         static_cast<cudf::bitmask_type*>(result.mask.data()),
         cuda::counting_iterator<cudf::size_type>{0},
         rows,
@@ -219,7 +219,7 @@ rmm::device_buffer gather_fixed_values(std::span<const cudf::table_view> windows
                                        cudf::size_type column,
                                        gather_map map,
                                        cudf::size_type rows,
-                                       rmm::cuda_stream_view stream,
+                                       ::cuda::stream_ref stream,
                                        rmm::device_async_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
@@ -245,7 +245,7 @@ rmm::device_buffer gather_fixed_width(std::span<const cudf::table_view> windows,
                                       cudf::size_type column,
                                       gather_map map,
                                       cudf::size_type rows,
-                                      rmm::cuda_stream_view stream,
+                                      ::cuda::stream_ref stream,
                                       rmm::device_async_resource_ref mr)
 {
   switch (cudf::size_of(windows.front().column(column).type())) {
@@ -286,7 +286,7 @@ pending_column start_strings(std::span<const cudf::table_view> windows,
                              cudf::size_type rows,
                              cudf::size_type* valid_count,
                              std::int64_t* chars_bytes,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              rmm::device_async_resource_ref mr)
 {
   auto const temp_mr = cudf::get_current_device_resource_ref();
@@ -335,7 +335,7 @@ rmm::device_uvector<char> gather_chars_batched(cudf::column_view const& offsets,
                                                std::int64_t chars_bytes,
                                                PairIterator pairs,
                                                cudf::size_type rows,
-                                               rmm::cuda_stream_view stream,
+                                               ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   return cudf::strings::detail::make_chars_buffer(offsets, chars_bytes, pairs, rows, stream, mr);
@@ -351,7 +351,7 @@ std::pair<std::unique_ptr<cudf::column>, bool> finish_strings(pending_column&& p
                                                               cudf::size_type null_count,
                                                               std::int64_t chars_bytes,
                                                               std::int32_t* too_long,
-                                                              rmm::cuda_stream_view stream,
+                                                              ::cuda::stream_ref stream,
                                                               rmm::device_async_resource_ref mr)
 {
   auto const pairs     = string_pairs(pending, map);
@@ -397,7 +397,7 @@ std::pair<std::unique_ptr<cudf::column>, bool> finish_strings(pending_column&& p
 std::unique_ptr<cudf::column> regather_strings(std::unique_ptr<cudf::column> column,
                                                pending_column const& pending,
                                                gather_map map,
-                                               rmm::cuda_stream_view stream,
+                                               ::cuda::stream_ref stream,
                                                rmm::device_async_resource_ref mr)
 {
   auto const rows       = column->size();
@@ -415,15 +415,15 @@ std::unique_ptr<cudf::column> regather_strings(std::unique_ptr<cudf::column> col
 }
 
 /// Copies @p read_back.source to the host and waits for it.
-void copy_to_host(gather_read_back const& read_back, rmm::cuda_stream_view stream)
+void copy_to_host(gather_read_back const& read_back, ::cuda::stream_ref stream)
 {
   if (read_back.source.empty()) { return; }
   CUDF_CUDA_TRY(cudaMemcpyAsync(read_back.destination.data(),
                                 read_back.source.data(),
                                 read_back.source.size() * sizeof(cudf::size_type),
                                 cudaMemcpyDeviceToHost,
-                                stream.value()));
-  stream.synchronize();
+                                stream.get()));
+  stream.sync();
 }
 
 void validate_schema(std::span<const cudf::table_view> windows)
@@ -458,7 +458,7 @@ void validate_schema(std::span<const cudf::table_view> windows)
 std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windows,
                                          cudf::device_span<const std::int32_t> src_input,
                                          cudf::device_span<const cudf::size_type> src_row,
-                                         rmm::cuda_stream_view stream,
+                                         ::cuda::stream_ref stream,
                                          rmm::device_async_resource_ref mr,
                                          gather_read_back read_back)
 {
@@ -495,7 +495,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
   auto const num_counts = num_columns + read_back.source.size();
   rmm::device_uvector<std::int64_t> totals(num_strings + (num_counts + 1) / 2, stream, temp_mr);
   CUDF_CUDA_TRY(
-    cudaMemsetAsync(totals.data(), 0, totals.size() * sizeof(std::int64_t), stream.value()));
+    cudaMemsetAsync(totals.data(), 0, totals.size() * sizeof(std::int64_t), stream.get()));
   auto* const d_chars_bytes = totals.data();
   auto* const d_valid_count = reinterpret_cast<cudf::size_type*>(totals.data() + num_strings);
   if (!read_back.source.empty()) {
@@ -503,7 +503,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
                                   read_back.source.data(),
                                   read_back.source.size() * sizeof(cudf::size_type),
                                   cudaMemcpyDeviceToDevice,
-                                  stream.value()));
+                                  stream.get()));
   }
 
   std::vector<pending_column> pending;
@@ -526,7 +526,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
 
   // The one wait every call makes.
   auto const host_totals = cudf::detail::make_pinned_vector_async(totals, stream);
-  stream.synchronize();
+  stream.sync();
   std::vector<cudf::size_type> counts(num_counts);
   std::memcpy(
     counts.data(), host_totals.data() + num_strings, num_counts * sizeof(cudf::size_type));
@@ -540,7 +540,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
   rmm::device_uvector<std::int32_t> too_long(num_strings, stream, temp_mr);
   if (num_strings > 0) {
     CUDF_CUDA_TRY(cudaMemsetAsync(
-      too_long.data(), 0, too_long.size() * sizeof(std::int32_t), stream.value()));
+      too_long.data(), 0, too_long.size() * sizeof(std::int32_t), stream.get()));
   }
   bool check_too_long = false;
 
@@ -574,10 +574,10 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
   // short-string copies come back in the same wait.
   if (num_strings > 0) {
     if (!check_too_long) {
-      stream.synchronize();
+      stream.sync();
     } else {
       auto const host_too_long = cudf::detail::make_pinned_vector_async(too_long, stream);
-      stream.synchronize();
+      stream.sync();
       bool regathered = false;
       for (std::size_t c = 0, s = 0; c < num_columns; ++c) {
         if (!is_string(c)) { continue; }
@@ -586,7 +586,7 @@ std::unique_ptr<cudf::table> gather_kway(std::span<const cudf::table_view> windo
           regathered = true;
         }
       }
-      if (regathered) { stream.synchronize(); }
+      if (regathered) { stream.sync(); }
     }
   }
   return std::make_unique<cudf::table>(std::move(columns));

@@ -126,7 +126,7 @@ struct buffered_run {
   }
 
   /// Forgets the buffered rows and the reader state; keeps the allocation.
-  void clear_rows(rmm::cuda_stream_view stream)
+  void clear_rows(::cuda::stream_ref stream)
   {
     if (buffer && buffer->size() > 0) { buffer->consume(buffer->size(), stream); }
     start          = 0;
@@ -158,9 +158,9 @@ struct run_window {
 /// an exception.
 struct round_windows {
   std::vector<run_window> runs;
-  rmm::cuda_stream_view stream;
+  ::cuda::stream_ref stream;
 
-  round_windows(std::size_t num_runs, rmm::cuda_stream_view stream_)
+  round_windows(std::size_t num_runs, ::cuda::stream_ref stream_)
     : runs(num_runs), stream(stream_)
   {
   }
@@ -329,7 +329,7 @@ struct windowed_merger::impl {
   }
 
   /// Compact: carries the unread tail (less than half of the rows held) to the front, once.
-  static void compact(buffered_run& held, rmm::cuda_stream_view stream, merge_round_stats& stats)
+  static void compact(buffered_run& held, ::cuda::stream_ref stream, merge_round_stats& stats)
   {
     if (held.start == 0) { return; }
     held.view = cudf::table_view{};
@@ -342,7 +342,7 @@ struct windowed_merger::impl {
   /// effective_round_rows() of a batch sliced in place, at most window_rows of a buffered one.
   void fill_window(run_window& run,
                    std::size_t run_idx,
-                   rmm::cuda_stream_view stream,
+                   ::cuda::stream_ref stream,
                    rmm::device_async_resource_ref mr,
                    cucascade::memory::reservation* scratch,
                    merge_round_stats& stats)
@@ -500,7 +500,7 @@ struct windowed_merger::impl {
                std::size_t run_idx,
                round_windows& windows,
                std::size_t consumed,
-               rmm::cuda_stream_view stream)
+               ::cuda::stream_ref stream)
   {
     if (consumed == 0) { return; }
     const auto batch_before = run.cursor.batch;
@@ -529,7 +529,7 @@ struct windowed_merger::impl {
     return std::make_unique<cudf::table>(std::move(columns));
   }
 
-  std::unique_ptr<cudf::table> run(rmm::cuda_stream_view stream,
+  std::unique_ptr<cudf::table> run(::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr,
                                    merge_round_stats* stats)
   {
@@ -779,7 +779,7 @@ windowed_merger::windowed_merger(windowed_merger&&) noexcept            = defaul
 windowed_merger& windowed_merger::operator=(windowed_merger&&) noexcept = default;
 windowed_merger::~windowed_merger()                                     = default;
 
-std::unique_ptr<cudf::table> windowed_merger::run(rmm::cuda_stream_view stream,
+std::unique_ptr<cudf::table> windowed_merger::run(::cuda::stream_ref stream,
                                                   rmm::device_async_resource_ref mr,
                                                   merge_round_stats* stats)
 {

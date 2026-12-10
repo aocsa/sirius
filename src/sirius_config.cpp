@@ -19,6 +19,7 @@
 #include "config/user_config.hpp"
 #include "config/yaml.hpp"
 #include "config/yaml_cpp.hpp"
+#include "distribution_defaults.hpp"
 #include "exec/config.hpp"
 #include "exec/thread_defaults.hpp"
 #include "exec/thread_util.hpp"
@@ -92,11 +93,8 @@ uint64_t derived_default_batch_size()
 
 }  // namespace config
 
-#ifdef SIRIUS_DISTRIBUTION_DEFAULTS
-bool const telemetry_config::default_enable_quent = false;
-#else
-bool const telemetry_config::default_enable_quent = true;
-#endif
+bool const telemetry_config::default_enable_quent       = !distribution_defaults;
+bool const distributed_config::default_register_options = !distribution_defaults;
 
 namespace {
 
@@ -111,7 +109,6 @@ constexpr batch_setting batch_settings[] = {
   {"hash_partition_bytes", &operator_params::hash_partition_bytes, 1},
   {"concat_batch_bytes", &operator_params::concat_batch_bytes, 1},
   {"cross_join_task_bytes", &operator_params::cross_join_task_bytes, 1},
-  {"sort_sample_bytes", &operator_params::sort_sample_bytes, 1},
   {"max_build_hash_table_bytes", &operator_params::max_build_hash_table_bytes, 8},
   {"max_build_probe_resident_bytes", &operator_params::max_build_probe_resident_bytes, 8}};
 
@@ -123,7 +120,6 @@ auto& batch_option(Options& op, const batch_setting& setting)
                            &op.hash_partition_bytes,
                            &op.concat_batch_bytes,
                            &op.cross_join_task_bytes,
-                           &op.sort_sample_bytes,
                            &op.max_build_hash_table_bytes,
                            &op.max_build_probe_resident_bytes};
   static_assert(std::tuple_size_v<decltype(options)> == std::size(batch_settings));
@@ -407,11 +403,12 @@ struct disk_mem_config {
   std::size_t capacity_bytes{1024UL << 30};  // 1TB
   std::string downgrade_root_dirs;
   std::optional<disk_io_config> io;
+  bool allow_gds{true};
 
   void setup_configurator(cucascade::memory::reservation_manager_configurator& builder) const
   {
     if (downgrade_root_dirs.empty() || capacity_bytes == 0) { return; }
-    builder.set_disk_mounting_point(id, capacity_bytes, downgrade_root_dirs);
+    builder.set_disk_mounting_point(id, capacity_bytes, downgrade_root_dirs, nullptr, allow_gds);
   }
 };
 
@@ -636,6 +633,7 @@ try {
   impl->disk_cfg.id                  = disk.disk_id.get();
   impl->disk_cfg.capacity_bytes      = disk.capacity_bytes.get().count();
   impl->disk_cfg.downgrade_root_dirs = disk.downgrade_root_dirs.get();
+  impl->disk_cfg.allow_gds           = disk.allow_gds.get();
   if (disk.io.has_user_values()) {
     impl->disk_cfg.io                            = disk.io.to_config();
     settings._disk_io_configs[impl->disk_cfg.id] = *impl->disk_cfg.io;
@@ -674,6 +672,7 @@ try {
   assign_if_set(sm.rest_n_reactors, sm_cfg.rest_n_reactors);
   sm_cfg.reserve_rest_reactor_cpus  = sm.reserve_rest_reactor_cpus.get();
   sm_cfg.httpfs_external_file_cache = sm.httpfs_external_file_cache.get();
+  sm_cfg.cufile_bulk_read           = sm.cufile_bulk_read.get();
   if (auto const* scans = sm.max_readahead_scans.get_if()) { sm_cfg.max_readahead_scans = *scans; }
   if (auto const* strategy = sm.readahead_strategy.get_if()) {
     sm_cfg.readahead_strategy = *strategy;
@@ -691,16 +690,26 @@ try {
   uring.slices_per_pass    = sm.uring.slices_per_pass.get();
   uring.range_batch_slices = sm.uring.range_batch_slices.get();
 
-  auto& gds                = sm_cfg.gds;
-  gds.num_threads          = sm.gds.num_threads.get();
-  gds.task_size            = sm.gds.task_size.get().count();
-  gds.require              = sm.gds.require.get();
-  gds.read_timeout         = sm.gds.read_timeout.get();
-  gds.slow_read_ms_per_mib = sm.gds.slow_read_ms_per_mib.get();
-  gds.max_gb_per_s         = sm.gds.max_gb_per_s.get();
+  auto& gds                   = sm_cfg.gds;
+  gds.num_threads             = sm.gds.num_threads.get();
+  gds.task_size               = sm.gds.task_size.get().count();
+  gds.require                 = sm.gds.require.get();
+  gds.read_timeout            = sm.gds.read_timeout.get();
+  gds.slow_read_ms_per_mib    = sm.gds.slow_read_ms_per_mib.get();
+  gds.max_gb_per_s            = sm.gds.max_gb_per_s.get();
+  auto const& f               = sm.cufile;
+  auto& cufile                = sm_cfg.cufile;
+  cufile.lanes                = f.lanes.get();
+  cufile.lane_bytes           = f.lane_bytes.get().count();
+  cufile.coalesce_gap_bytes   = f.coalesce_gap_bytes.get().count();
+  cufile.coalesce_gap_ratio   = f.coalesce_gap_ratio.get();
+  cufile.read_slots_per_lane  = f.read_slots_per_lane.get();
+  cufile.register_per_slot    = f.register_per_slot.get();
+  cufile.high_priority_copies = f.high_priority_copies.get();
+  cufile.async_copies         = f.async_copies.get();
+  cufile.copy_poll_us         = static_cast<std::size_t>(f.copy_poll.get().count());
+  cufile.devices              = f.devices.get();
 
-  sm_cfg.cufile_n_reactors = sm.cufile_n_reactors.get();
-  sm.cufile.apply(sm_cfg.cufile);
 
   auto const& r = sm.rest;
   auto& rest    = sm_cfg.rest;
@@ -820,11 +829,13 @@ try {
   ops.fused_scan.max_membership_sources        = op.fused_scan_max_membership_sources.get();
   ops.max_sort_partition_bytes                 = op.max_sort_partition_bytes.get().count();
   ops.max_sort_partition_memory_fraction       = op.max_sort_partition_memory_fraction.get();
+  ops.sort_sample_bytes                        = op.sort_sample_bytes.get().count();
   ops.max_broadcast_join_size                  = op.max_broadcast_join_size.get().count();
   ops.mark_join_build_switch_ratio             = op.mark_join_build_switch_ratio.get();
   ops.enable_dynamic_filter                    = op.enable_dynamic_filter.get();
   ops.enable_dynamic_filter_multi_partition    = op.enable_dynamic_filter_multi_partition.get();
   ops.enable_dynamic_zone_map_filter           = op.enable_dynamic_zone_map_filter.get();
+  ops.enable_dynamic_filter_row_group_pruning  = op.enable_dynamic_filter_row_group_pruning.get();
   ops.dynamic_filter_domain_coverage_threshold = op.dynamic_filter_domain_coverage_threshold.get();
   ops.dynamic_filter_inlist_max_l2_fraction    = op.dynamic_filter_inlist_max_l2_fraction.get();
   ops.dynamic_filter_keep_threshold            = op.dynamic_filter_keep_threshold.get();
@@ -834,16 +845,23 @@ try {
   ops.enable_dictionary_carrier                = op.enable_dictionary_carrier.get();
   ops.enable_dense_count_join                  = op.enable_dense_count_join.get();
   ops.enable_delim_aggregate_reuse             = op.enable_delim_aggregate_reuse.get();
+  ops.enable_equal_join_sharing                = op.enable_equal_join_sharing.get();
+  ops.enable_subquery_aggregate_reuse          = op.enable_subquery_aggregate_reuse.get();
   ops.prove_unique_keys                        = op.pin_table_prove_unique_keys.get();
   ops.unique_exact_max_bytes                   = op.pin_table_unique_exact_max_bytes.get().count();
-  ops.enable_exists_minmax_rewrite             = op.enable_exists_minmax_rewrite.get();
-  ops.enable_partial_aggregate_below_join      = op.enable_partial_aggregate_below_join.get();
-  ops.enable_subquery_key_carry                = op.enable_subquery_key_carry.get();
-  ops.enable_exists_from_aggregate             = op.enable_exists_from_aggregate.get();
-  ops.enable_complete_group_having             = op.enable_complete_group_having.get();
-  ops.enable_late_dimension_join               = op.enable_late_dimension_join.get();
-  ops.enable_narrowing_expression_pushdown     = op.enable_narrowing_expression_pushdown.get();
-  ops.stream_right_joins                       = op.stream_right_joins.get();
+  ops.iceberg_equality_key_bounds_max_bytes =
+    op.iceberg_equality_key_bounds_max_bytes.get().count();
+  ops.iceberg_equality_key_bounds_max_comparisons =
+    op.iceberg_equality_key_bounds_max_comparisons.get();
+  ops.iceberg_equality_key_bound_max_length = op.iceberg_equality_key_bound_max_length.get();
+  ops.enable_exists_minmax_rewrite          = op.enable_exists_minmax_rewrite.get();
+  ops.enable_partial_aggregate_below_join   = op.enable_partial_aggregate_below_join.get();
+  ops.enable_subquery_key_carry             = op.enable_subquery_key_carry.get();
+  ops.enable_exists_from_aggregate          = op.enable_exists_from_aggregate.get();
+  ops.enable_complete_group_having          = op.enable_complete_group_having.get();
+  ops.enable_late_dimension_join            = op.enable_late_dimension_join.get();
+  ops.enable_narrowing_expression_pushdown  = op.enable_narrowing_expression_pushdown.get();
+  ops.stream_right_joins                    = op.stream_right_joins.get();
   ops.parquet_footer_statistics_max_remote_reads =
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =
@@ -932,6 +950,7 @@ try {
     cfg.disk_id         = space.disk_id.get();
     cfg.mount_paths     = space.mount_path.get();
     cfg.memory_capacity = space.memory_capacity.get().count();
+    cfg.allow_gds       = space.allow_gds.get();
     if (space.io.has_user_values()) {
       settings._disk_io_configs[cfg.disk_id] = space.io.to_config();
     }
@@ -1350,7 +1369,6 @@ void sirius_config::finalize_derived_config()
     static_cast<std::size_t>(std::max(1, _gpu_pipeline_executor_config.num_threads));
   derive_rest_scan_budget();
   derive_uring_scan_budget();
-  enforce_native_backend_for_multi_gpu();
   reserve_rest_reactor_cpus();
   _scan_manager_config.worker_startup_cpus = get_worker_startup_cpus();
 }
@@ -1428,13 +1446,14 @@ void sirius_config::reserve_rest_reactor_cpus()
   if (_scan_manager_config.startup_cpus.empty())
     _scan_manager_config.startup_cpus = cucascade::memory::discover_cpu_constraints().allowed_cpus;
   auto const& allowed = _scan_manager_config.startup_cpus;
-  // Explicit pool affinity may narrow the rank boundary, never expand it.
+  // Explicit pool affinity may narrow the process boundary, never expand it.
   for (auto* pool : pools) {
     auto cpus = pool->cpu_affinity_list.empty()
                   ? allowed
                   : cucascade::memory::intersect_cpu_affinity(pool->cpu_affinity_list, allowed);
     if (cpus.empty())
-      throw configuration_input_error("thread pool affinity has no CPUs within the rank boundary");
+      throw configuration_input_error(
+        "thread pool affinity has no CPUs within the process boundary");
     pool->cpu_affinity_list = std::move(cpus);
   }
   if (!_scan_manager_config.reserve_rest_reactor_cpus) {
@@ -1505,19 +1524,6 @@ void sirius_config::derive_uring_scan_budget()
   _scan_manager_config.uring.n_max_concurrent_scans = derived;
 }
 
-void sirius_config::enforce_native_backend_for_multi_gpu()
-{
-  size_t num_gpus = std::ranges::count_if(_memory_space_configs, [](auto const& space) {
-    return std::holds_alternative<cucascade::memory::gpu_memory_space_config>(space);
-  });
-  if (num_gpus > 1 && _scan_manager_config.backend == scan_manager::io_backend::gds) {
-    throw std::runtime_error(
-      "sirius_config: scan_manager.backend 'gds' supports one GPU per "
-      "process, but " +
-      std::to_string(num_gpus) + " GPUs are configured");
-  }
-}
-
 void validate_spill_directory(const std::string& directory)
 {
   if (directory.empty()) { return; }
@@ -1566,6 +1572,11 @@ std::uint64_t sirius_config::smallest_gpu_downgrade_threshold() const
   return smallest;
 }
 
+bool sirius_config::has_disk_io_config(int disk_id) const
+{
+  return _disk_io_configs.contains(disk_id);
+}
+
 disk_io_config sirius_config::get_disk_io_config(int disk_id) const
 {
   auto const it = _disk_io_configs.find(disk_id);
@@ -1592,12 +1603,7 @@ std::string_view to_string(disk_io_backend backend) noexcept
 
 disk_io_backend effective_disk_io_backend(const disk_io_config& config) noexcept
 {
-  if (config.backend) { return *config.backend; }
-#ifdef CUCASCADE_HAS_CUFILE
-  return disk_io_backend::CUFILE;
-#else
-  return disk_io_backend::AUTOMATIC;
-#endif
+  return config.backend.value_or(disk_io_backend::AUTOMATIC);
 }
 
 cucascade::disk_io_context_options to_disk_io_context_options(const disk_io_config& config)
@@ -1608,16 +1614,10 @@ cucascade::disk_io_context_options to_disk_io_context_options(const disk_io_conf
     case disk_io_backend::URING: options.backend = cucascade::disk_io_backend::uring; break;
     case disk_io_backend::CUFILE: options.backend = cucascade::disk_io_backend::cufile; break;
   }
-  // AUTOMATIC may resolve to either stack, so both get the settings. 0 reactors keeps
-  // cuCascade's own counts.
+  // These two reach io_uring only: cuFile has no buffered mode and runs one reactor per GPU.
+  // 0 reactors keeps cuCascade's own count.
   options.io.uring.use_odirect = config.direct_io;
   if (config.reactors > 0) { options.io.uring_n_reactors = config.reactors; }
-#ifdef CUCASCADE_HAS_CUFILE
-  options.io.cufile.use_odirect = config.direct_io;
-  if (config.reactors > 0) { options.io.cufile_n_reactors = config.reactors; }
-  // Buffered transfers never reach cuFile, so they need no registered device staging slots.
-  if (!config.direct_io) { options.io.cufile.staging_mode = cucascade::io::cufile::staging::never; }
-#endif
   return options;
 }
 

@@ -41,7 +41,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <api/chunk_decode.hpp>
@@ -1366,6 +1366,8 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute_one_shot(
                                                      *space,
                                                      batch_telemetry());
 
+  // Publish the whole range as one batch. A framed WINDOW evaluates one batch per task and relies
+  // on a range never being divided between batches, which would split a partition.
   std::vector<std::shared_ptr<cucascade::data_batch>> outputs;
   if (merged_batch) {
     if (_final_projections.empty()) {
@@ -1413,7 +1415,7 @@ std::unique_ptr<operator_data> sirius_physical_merge_sort::execute_windowed(
 
   auto& space = input.gpu_memory_space();
   auto mr     = space.get_default_allocator();
-  rmm::cuda_stream_view stream_view{stream.get()};
+  ::cuda::stream_ref stream_view{stream.get()};
 
   // The partition's merger continues only from the cursors it left, for the same runs, sizes and
   // device; any other task builds a new one from the cursors of its input.

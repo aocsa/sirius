@@ -27,7 +27,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
@@ -128,7 +128,7 @@ struct drawn_column {
 drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr);
 
 /// Formats `keys` into a STRING column of `keys.size()` rows (see "VARCHAR" in
@@ -141,7 +141,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
                                              std::uint64_t seed,
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
-                                             rmm::cuda_stream_view stream,
+                                             ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::scan::generator::detail

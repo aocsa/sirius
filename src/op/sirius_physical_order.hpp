@@ -108,8 +108,8 @@ struct order_by_counters {
  * Two modes:
  *
  * - **Per batch** (default, and the only mode of an operator built outside the planner). The
- *   operator is the sink of its producer's pipeline and sorts every input batch of a task on its
- *   own, so every input batch becomes one sorted run.
+ *   operator runs in its producer's pipeline, which it or the SORT_KEY_SAMPLE above it ends, and
+ *   sorts every input batch of a task on its own, so every input batch becomes one sorted run.
  * - **Coalescing** (`enable_run_coalescing()`, set by the planner when `sort_coalesce_runs` is on
  *   and the schema and the sort keys allow it, see `order_by_run_limits()` in the plan generator). The planner puts a PASSTHROUGH_SINK below the operator, so the
  *   operator starts its own pipeline and reads the producer's batches from an input port. A task
@@ -146,8 +146,9 @@ class sirius_physical_order : public sirius_physical_operator {
   duckdb::vector<std::size_t> projections;
   bool is_index_sort;
 
-  bool is_source() const override { return true; }
-  bool is_sink() const override { return true; }
+  //! Under a SORT_KEY_SAMPLE it runs inside that operator's pipeline; otherwise it ends its own.
+  bool is_source() const override { return !feeds_sort_key_sample(); }
+  bool is_sink() const override { return !feeds_sort_key_sample(); }
 
   std::unique_ptr<operator_data> execute(const operator_data& input_data,
                                          ::cuda::stream_ref stream) override;
@@ -273,6 +274,12 @@ class sirius_physical_order : public sirius_physical_operator {
   void on_finalize_operator() override;
 
  private:
+  [[nodiscard]] bool feeds_sort_key_sample() const noexcept
+  {
+    auto const* parent = get_parent_op();
+    return parent != nullptr && parent->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE;
+  }
+
   //! Snapshot of the input port's parked batches. The caller holds `lock`.
   [[nodiscard]] std::vector<parked_batch> snapshot_parked(
     ::cucascade::shared_data_repository& repo);

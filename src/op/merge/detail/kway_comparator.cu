@@ -198,7 +198,7 @@ void reset_kway_tuning_for_test()
 kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view> key_windows,
                                                 std::span<const cudf::order> column_order,
                                                 std::span<const cudf::null_order> null_precedence,
-                                                rmm::cuda_stream_view stream,
+                                                ::cuda::stream_ref stream,
                                                 rmm::device_async_resource_ref mr)
 {
   if (key_windows.empty()) {
@@ -340,7 +340,7 @@ void compare_pairs_for_test(const kway_key_comparator& cmp,
                             cudf::device_span<const int32_t> ib,
                             cudf::device_span<const cudf::size_type> rb,
                             cudf::device_span<uint8_t> out,
-                            rmm::cuda_stream_view stream)
+                            ::cuda::stream_ref stream)
 {
   if (ia.size() != out.size() || ra.size() != out.size() || ib.size() != out.size() ||
       rb.size() != out.size()) {

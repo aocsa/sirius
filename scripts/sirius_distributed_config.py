@@ -18,7 +18,7 @@ KEYS = {
     ("gateway", "port"): "SIRIUS_GATEWAY_PORT",
     ("gateway", "host"): "SIRIUS_GATEWAY_HOST",
     ("gateway", "networks"): "SIRIUS_GATEWAY_PRIORITY_NETWORKS",
-    ("gateway", "min_ranks"): "SIRIUS_GATEWAY_MIN_RANKS",
+    ("gateway", "min_workers"): "SIRIUS_GATEWAY_MIN_WORKERS",
     ("gateway", "join_wait"): "SIRIUS_GATEWAY_JOIN_WAIT",
     ("gateway", "statement_timeout"): "SIRIUS_GATEWAY_STATEMENT_TIMEOUT",
     ("node", "gpus"): "SIRIUS_NODE_GPUS",
@@ -58,12 +58,14 @@ def config_path():
 
 def flatten(node, prefix=()):
     for key, value in node.items():
-        if isinstance(value, dict):
-            yield from flatten(value, prefix + (key,))
-        elif value is None and prefix + (key,) in GROUPS:
+        path = prefix + (key,)
+        if path in GROUPS and value is None:
             continue
+        # Only a known group is opened: an empty mapping anywhere else is a wrong value.
+        if path in GROUPS and isinstance(value, dict):
+            yield from flatten(value, path)
         else:
-            yield prefix + (key,), value
+            yield path, value
 
 
 def scalar(value):
@@ -77,7 +79,7 @@ def scalar(value):
 def shell_value(value):
     if isinstance(value, list):  # gpus: [0, 1]
         items = [scalar(v) for v in value]
-        return None if None in items else ",".join(items)
+        return None if None in items or not items else ",".join(items)
     return scalar(value)
 
 
@@ -90,11 +92,13 @@ def main():
     except ImportError:
         sys.exit(f"reading {path} needs PyYAML: run the script through pixi run")
     try:
-        doc = yaml.safe_load(path.read_text()) or {}
+        doc = yaml.safe_load(path.read_text())
     except yaml.YAMLError as error:
         sys.exit(f"{path}: {error}")
     sirius = doc.get("sirius") if isinstance(doc, dict) else None
-    section = (sirius.get("distributed") if isinstance(sirius, dict) else None) or {}
+    section = sirius.get("distributed") if isinstance(sirius, dict) else None
+    if section is None:
+        return 0
     if not isinstance(section, dict):
         sys.exit(f"{path}: sirius.distributed must be a mapping")
     # Check every key before printing any line.

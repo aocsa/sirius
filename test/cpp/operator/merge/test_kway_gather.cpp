@@ -52,7 +52,7 @@ namespace {
 
 using sirius::op::merge::detail::gather_kway;
 
-rmm::cuda_stream_view test_stream() { return cudf::get_default_stream(); }
+::cuda::stream_ref test_stream() { return cudf::get_default_stream(); }
 
 rmm::device_async_resource_ref test_mr() { return cudf::get_current_device_resource_ref(); }
 

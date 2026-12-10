@@ -15,15 +15,20 @@
  */
 
 #include "catch.hpp"
+#include "cudf/parquet_metadata_compat.hpp"
 
 #ifdef CUCASCADE_HAS_CUFILE
 
+#include "cuda/device_health.hpp"
+#include "io/bulk_read.hpp"
 #include "memory/topology_index.hpp"
 #include "op/scan/parquet_materialize.hpp"
 #include "scan/test_utils.hpp"
 #include "scan_manager/config.hpp"
 #include "scan_manager/sirius_scan_manager.hpp"
+#include "sirius_context.hpp"
 #include "utils/parquet_fixture_utils.hpp"
+#include "utils/sirius_test_env.hpp"
 
 #include <cudf/io/parquet_io_utils.hpp>
 
@@ -34,10 +39,9 @@
 #include <cuda_runtime.h>
 
 #include <cucascade/cudf/datasource.hpp>
+#include <cucascade/io/cufile/cufile_api.hpp>
 #include <cucascade/io/cufile/cufile_ioctx.hpp>
-#include <cucascade/io/cufile/placement.hpp>
-#include <cucascade/io/cufile/platform.hpp>
-#include <cucascade/io/cufile/staging.hpp>
+#include <cucascade/io/cufile/detail.hpp>
 #include <cucascade/io/datasource_factory.hpp>
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/types.hpp>
@@ -49,9 +53,11 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <future>
-#include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <span>
 #include <string>
@@ -86,10 +92,9 @@ scan_manager_config reader_config(io_backend backend)
   config.backend                 = backend;
   config.thread_pool.num_threads = 3;
   config.uring_n_reactors        = 1;
-  config.cufile_n_reactors       = 4;
-  // Exercise the forced POSIX/compatibility path, not real-GDS acceptance.
-  config.cufile.compat_mode = cucascade::io::cufile::compat::on;
-  config.cufile.use_odirect = false;
+  // A small arena: (2 read + 1 write) slots x 4 lanes of 1 MiB.
+  config.cufile.lanes      = 4;
+  config.cufile.lane_bytes = 1UL << 20;
   // Request a cache deliberately: native must get one, cuFile must still bypass it.
   config.cache.mode          = cucascade::io::cache::cache_mode::cucs;
   config.max_readahead_scans = 2;
@@ -97,17 +102,142 @@ scan_manager_config reader_config(io_backend backend)
   return config;
 }
 
-void write_parquet(sirius::test::scratch_dir const& directory)
+/// Whether a cuFile context can start here at all (compatibility mode is enough).
+bool cufile_usable()
+{
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) { return false; }
+  namespace cufile = cucascade::io::cufile;
+  return cufile::cufile_api::get() != nullptr && cufile::cufile_api::open_driver();
+}
+
+/// Whether cuFile registered the file behind @p source: its device reads go through host memory
+/// otherwise.
+bool registered(cucascade::io::datasource const& source)
+{
+  auto const* file =
+    dynamic_cast<cucascade::io::cufile::cufile_io_object const*>(&source.get_io_object());
+  return file != nullptr && file->cufile_registered();
+}
+
+/// No cuFile arena is kept for any GPU during the scope, nor after it (see
+/// cucascade::io::cufile::reserve_arena): the case's reservations allocate their own.
+struct fresh_arenas {
+  fresh_arenas() { cucascade::io::cufile::detail::release_arenas_for_testing(); }
+  ~fresh_arenas() { cucascade::io::cufile::detail::release_arenas_for_testing(); }
+  fresh_arenas(fresh_arenas const&)            = delete;
+  fresh_arenas& operator=(fresh_arenas const&) = delete;
+};
+
+std::atomic<int> buffer_registrations{0};
+/// cuFileRead of this file handle fails with EIO (null: none).
+std::atomic<void const*> failing_handle{nullptr};
+std::mutex files_in_flight_mutex;
+std::map<void const*, int> files_in_flight;  // cuFile handle -> its cuFileRead calls in flight
+std::size_t most_files_in_flight{0};
+
+/// libcufile's table, counting cuFileBufRegister calls and the files whose cuFileRead calls are
+/// in flight at once.  A read lingers (up to 300 ms) until another file's read has joined it, so
+/// reads issued together are seen together.  Installed for a scope: declare it before the
+/// contexts and files it serves.
+class counting_cufile_api {
+ public:
+  counting_cufile_api()
+  {
+    namespace cufile   = cucascade::io::cufile;
+    table              = *cufile::cufile_api::loaded();
+    table.buf_register = [](void const* base, std::size_t size, int flags) -> CUfileError_t {
+      ++buffer_registrations;
+      return cufile::cufile_api::loaded()->buf_register(base, size, flags);
+    };
+    table.read = [](CUfileHandle_t handle,
+                    void* base,
+                    std::size_t size,
+                    off_t file_offset,
+                    off_t base_offset) -> ssize_t {
+      if (handle == failing_handle.load()) {
+        errno = EIO;
+        return -1;
+      }
+      auto const files = [] {
+        std::lock_guard const lock(files_in_flight_mutex);
+        return files_in_flight.size();
+      };
+      {
+        std::lock_guard const lock(files_in_flight_mutex);
+        ++files_in_flight[handle];
+        most_files_in_flight = std::max(most_files_in_flight, files_in_flight.size());
+      }
+      auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{300};
+      while (files() < 2 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+      }
+      auto const n =
+        cufile::cufile_api::loaded()->read(handle, base, size, file_offset, base_offset);
+      {
+        std::lock_guard const lock(files_in_flight_mutex);
+        if (--files_in_flight[handle] == 0) { files_in_flight.erase(handle); }
+      }
+      return n;
+    };
+    buffer_registrations = 0;
+    failing_handle       = nullptr;
+    {
+      std::lock_guard const lock(files_in_flight_mutex);
+      files_in_flight.clear();
+      most_files_in_flight = 0;
+    }
+    cufile::detail::set_cufile_api_for_testing(&table);
+  }
+  ~counting_cufile_api() { cucascade::io::cufile::detail::set_cufile_api_for_testing(nullptr); }
+  counting_cufile_api(counting_cufile_api const&)            = delete;
+  counting_cufile_api& operator=(counting_cufile_api const&) = delete;
+
+  cucascade::io::cufile::cufile_api table;
+};
+
+/// Holds every byte of the current GPU's memory it can get, in 16 MiB pieces, for its scope.
+struct gpu_memory_hog {
+  gpu_memory_hog()
+  {
+    for (void* chunk = nullptr; cudaMalloc(&chunk, 16UL << 20) == cudaSuccess; chunk = nullptr) {
+      chunks.push_back(chunk);
+    }
+    std::ignore = cudaGetLastError();
+  }
+  ~gpu_memory_hog()
+  {
+    for (auto* chunk : chunks) {
+      std::ignore = cudaFree(chunk);
+    }
+  }
+  gpu_memory_hog(gpu_memory_hog const&)            = delete;
+  gpu_memory_hog& operator=(gpu_memory_hog const&) = delete;
+
+  std::vector<void*> chunks;
+};
+
+std::size_t free_device_bytes(int device)
+{
+  rmm::cuda_set_device_raii const guard{rmm::cuda_device_id{device}};
+  std::size_t free  = 0;
+  std::size_t total = 0;
+  REQUIRE(cudaMemGetInfo(&free, &total) == cudaSuccess);
+  return free;
+}
+
+void write_parquet(sirius::test::scratch_dir const& directory,
+                   std::string const& name = "input.parquet")
 {
   sirius::test::scoped_sirius_disable disable;
   duckdb::DuckDB db(nullptr);
   duckdb::Connection connection(db);
   // Four groups with distinct, non-repeating values and an unselected column.
-  // Uncompressed BIGINT chunks are large enough to exercise staged asynchronous H2D.
+  // Uncompressed BIGINT chunks (512 KiB each) are large enough to span several small lanes.
   auto result = connection.Query(
     "COPY (SELECT i::BIGINT id, (17*i*i + 31*i + 7)::BIGINT value, -i AS ignored "
     "FROM range(262144) t(i) ORDER BY i) TO " +
-    directory.file_literal("input.parquet") +
+    directory.file_literal(name) +
     " (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 65536)");
   REQUIRE(result);
   if (result->HasError()) { UNSCOPED_INFO(result->GetError()); }
@@ -194,7 +324,7 @@ device_chunks read_chunks(cucascade::io::datasource& source,
   REQUIRE(bytes == total);
 
   // No caller-stream sync or event dependency here. A successful future must mean all
-  // destinations are host-complete, including H2D on the reactor's private copy streams.
+  // destinations are host-complete, including the copies on the lanes' private streams.
   chunks.observed_bytes.resize(chunks.buffers.size());
   for (std::size_t i = 0; i < chunks.buffers.size(); ++i) {
     auto const& buffer = chunks.buffers[i];
@@ -246,13 +376,33 @@ std::vector<std::vector<std::int64_t>> decode_chunks(
   return host_columns(decoded.tbl->view(), stream);
 }
 
+/// The id and value columns write_parquet() stores in @p groups.
+std::vector<std::vector<std::int64_t>> expected_rows(
+  cudf::io::parquet::FileMetaData const& metadata, std::vector<cudf::size_type> const& groups)
+{
+  std::vector<std::vector<std::int64_t>> expected(2);
+  std::int64_t first_row = 0;
+  for (std::size_t group = 0; group < metadata.row_groups.size(); ++group) {
+    auto const rows = metadata.row_groups[group].num_rows;
+    if (std::find(groups.begin(), groups.end(), static_cast<cudf::size_type>(group)) !=
+        groups.end()) {
+      for (auto id = first_row; id < first_row + rows; ++id) {
+        expected[0].push_back(id);
+        expected[1].push_back(17 * id * id + 31 * id + 7);
+      }
+    }
+    first_row += rows;
+  }
+  return expected;
+}
+
 }  // namespace
 
 TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "[cufile][scan]")
 {
-  int device_count = 0;
-  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
-  if (device_count == 0) { SKIP("cuFile scan integration requires a CUDA device"); }
+  if (!cufile_usable()) {
+    SKIP("cuFile scan integration requires a CUDA device and a cuFile driver");
+  }
   rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
   sirius::test::scratch_dir directory("cufile_scan");
   write_parquet(directory);
@@ -274,14 +424,7 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
   REQUIRE(source);
   REQUIRE(baseline);
   REQUIRE(source->io_ctx().get() == cufile.io_ctx());
-  auto cufile_context =
-    std::dynamic_pointer_cast<cucascade::io::cufile::cufile_ioctx>(source->io_ctx());
-  REQUIRE(cufile_context);
-  auto const capability = cufile_context->path_capability(source->get_io_object());
-  CHECK(capability.capability == cucascade::io::cufile::path_capability::compatibility_only);
-  CHECK(capability.compat_mode == cucascade::io::cufile::compat::on);
-  CHECK_FALSE(capability.registered);
-  CHECK_FALSE(capability.reason.empty());
+  CHECK(std::dynamic_pointer_cast<cucascade::io::cufile::cufile_ioctx>(source->io_ctx()));
   CHECK(source->io_ctx()->type() == io_context_type::cufile);
   CHECK(baseline->io_ctx()->type() == io_context_type::uring);
   CHECK(cufile.create_datasource("file://" + path)->io_ctx() == source->io_ctx());
@@ -293,12 +436,15 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
   REQUIRE(baseline->io_ctx()->cache() != nullptr);  // the cache request is not vacuous
   CHECK(baseline->uses_fs_cache());
 
+  // Host reads go through the context's host-only io_uring reactor: the footer matches.
   auto options = cudf::io::parquet_reader_options::builder().column_names({"id", "value"}).build();
   auto footer  = cudf::io::parquet::fetch_footer_to_host(*baseline);
+  auto const cufile_footer = cudf::io::parquet::fetch_footer_to_host(*source);
+  REQUIRE(cufile_footer->size() == footer->size());
+  CHECK(std::equal(footer->data(), footer->data() + footer->size(), cufile_footer->data()));
   cudf::io::parquet::experimental::hybrid_scan_reader reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
-  auto metadata =
-    std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata());
+  auto metadata = sirius::cudf_compat::share_parquet_metadata(reader.parquet_metadata());
   REQUIRE(metadata->row_groups.size() >= 4);
   std::vector<cudf::size_type> const groups{
     1, static_cast<cudf::size_type>(metadata->row_groups.size() - 1)};
@@ -309,6 +455,7 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
   source->fadvise(ranges, 0);
   CHECK(source->cache_chunk_count() == 0);
   CHECK(source->prepare_prefetch(false) == cucascade::io::prepare_result::nothing_to_prepare);
+  if (!registered(*source)) { SKIP("cuFile did not register the file here"); }
 
   rmm::cuda_stream caller(rmm::cuda_stream::flags::non_blocking);
   rmm::cuda_stream observer(rmm::cuda_stream::flags::non_blocking);
@@ -322,20 +469,7 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
     CHECK(std::equal(got.begin(), got.end(), expected.begin(), expected.end()));
   }
 
-  std::vector<std::vector<std::int64_t>> expected(2);
-  std::int64_t first_row = 0;
-  for (std::size_t group = 0; group < metadata->row_groups.size(); ++group) {
-    auto const rows = metadata->row_groups[group].num_rows;
-    auto const selected =
-      std::find(groups.begin(), groups.end(), static_cast<cudf::size_type>(group));
-    if (selected != groups.end()) {
-      for (auto id = first_row; id < first_row + rows; ++id) {
-        expected[0].push_back(id);
-        expected[1].push_back(17 * id * id + 31 * id + 7);
-      }
-    }
-    first_row += rows;
-  }
+  auto const expected = expected_rows(*metadata, groups);
   REQUIRE_FALSE(expected[0].empty());
   auto const decoded_native = decode_chunks(native_chunks, *metadata, options, groups, decoder);
   CHECK(std::equal(decoded_native.begin(), decoded_native.end(), expected.begin(), expected.end()));
@@ -343,11 +477,11 @@ TEST_CASE("cuFile scan reads and decodes selected Parquet chunks like native", "
   CHECK(std::equal(
     decoded_cufile.begin(), decoded_cufile.end(), decoded_native.begin(), decoded_native.end()));
 
-  // Also exercise Sirius's normal local materializer: cuFile does not advertise bulk IO,
-  // so it must retain the general datasource decode route rather than pretending to be REST.
+  // Sirius's materializer: native keeps cuDF's general reader, cuFile takes the bulk route
+  // (cufile_bulk_read: on), one vectored request per file.
   for (auto const& datasource : {baseline, source}) {
     std::array<parquet_source, 1> const sources{{{datasource, metadata, groups}}};
-    CHECK_FALSE(sirius::op::scan::prefers_bulk_materialize(sources, options));
+    CHECK(sirius::op::scan::prefers_bulk_materialize(sources, options) == (datasource == source));
     auto table = sirius::op::scan::materialize_parquet(
       sources, options, {}, decoder, cudf::get_current_device_resource_ref());
     REQUIRE(table);
@@ -360,12 +494,12 @@ TEST_CASE("mandatory cuFile construction preserves the actual exception cause",
           "[cufile][scan][scan_manager]")
 {
   auto config = reader_config(io_backend::cufile);
-  // Guaranteed to exceed vector::max_size(), without attempting an enormous
-  // allocation. Validation accepts positive counts; the backend owns this limit.
-  config.cufile_n_reactors = std::numeric_limits<std::size_t>::max();
+  // Validation accepts any device list; building the context for a GPU Sirius does not
+  // read into is what fails.
+  config.cufile.devices = {7};
   std::string cause;
   try {
-    std::ignore = cucascade::io::cufile::make_cufile_ioctx(config.cufile_n_reactors, config.cufile);
+    std::ignore = config.resolved_cufile(std::vector<int>{0});
   } catch (std::exception const& e) {
     cause = e.what();
   }
@@ -377,30 +511,20 @@ TEST_CASE("mandatory cuFile construction preserves the actual exception cause",
     Catch::Matchers::ContainsSubstring("failed to create cufile io_context: " + cause));
 }
 
-TEST_CASE("the default cuFile pool is planned for Sirius's GPU and reads correct bytes",
-          "[cufile][scan]")
+TEST_CASE("cuFile lanes read every column chunk of one vectored request", "[cufile][scan]")
 {
-  namespace cufile = cucascade::io::cufile;
-  int device_count = 0;
-  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
-  if (device_count == 0) { SKIP("cuFile scan integration requires a CUDA device"); }
+  if (!cufile_usable()) {
+    SKIP("cuFile scan integration requires a CUDA device and a cuFile driver");
+  }
   rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
-  sirius::test::scratch_dir directory("cufile_planned_scan");
+  sirius::test::scratch_dir directory("cufile_lanes_scan");
   write_parquet(directory);
 
-  auto config              = reader_config(io_backend::cufile);
-  config.cufile_n_reactors = 0;  // the default: a pinned group of reactors per GPU
-  // Let cuFile register the file, so device reads go through cuFileRead.
-  config.cufile.compat_mode.reset();
-  config.cufile.use_odirect = true;
-  bool forced               = false;
-  SECTION("automatic staging") {}
-  SECTION("forced staging")
-  {
-    // No GDS on most CI hosts: automatic staging stays off there, so force it.
-    config.cufile.staging_mode = cufile::staging::always;
-    forced                     = true;
-  }
+  auto config = reader_config(io_backend::cufile);
+  // A chunk is cut into several segments, served by more segments than there are lanes.
+  SECTION("lanes smaller than a column chunk") { config.cufile.lane_bytes = 64UL << 10; }
+  // Each row group's adjacent id and value chunks share one segment.
+  SECTION("lanes larger than a row group") { config.cufile.lane_bytes = 8UL << 20; }
 
   auto memory   = initialize_memory_manager(1);
   auto topology = single_gpu_index();
@@ -408,35 +532,25 @@ TEST_CASE("the default cuFile pool is planned for Sirius's GPU and reads correct
   sirius_scan_manager reader{lifecycle, config, *memory, topology};
   sirius_scan_manager native{lifecycle, reader_config(io_backend::native), *memory, topology};
 
-  auto const* ioctx = dynamic_cast<cufile::cufile_ioctx const*>(reader.io_ctx());
-  REQUIRE(ioctx != nullptr);
-  // cufile.devices is empty: the plan covers the GPU Sirius reads into, not every
-  // visible GPU, and sizes it for unknown storage (no storage_hint_path).
-  auto const& plan = ioctx->plan();
-  REQUIRE(plan.groups.size() == 1);
-  CHECK(plan.groups.front().device == 0);
-  CHECK(plan.groups.front().n_reactors == cufile::default_reactors_per_device);
-  CHECK(plan.total_reactors() == plan.groups.front().n_reactors);
-
   auto const path = directory.file("input.parquet");
   auto source     = reader.create_datasource(path);
   auto baseline   = native.create_datasource(path);
   REQUIRE(source);
   REQUIRE(baseline);
   REQUIRE(source->io_ctx().get() == reader.io_ctx());
+  if (!registered(*source)) { SKIP("cuFile did not register the file here"); }
 
   auto options = cudf::io::parquet_reader_options::builder().column_names({"id", "value"}).build();
   auto footer  = cudf::io::parquet::fetch_footer_to_host(*baseline);
   cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
     cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
-  auto const metadata = footer_reader.parquet_metadata();
+  auto const metadata =
+    sirius::cudf_compat::parquet_metadata_value(footer_reader.parquet_metadata());
   std::vector<cudf::size_type> groups(metadata.row_groups.size());
   std::iota(groups.begin(), groups.end(), 0);
   auto const ranges = sirius::op::scan::column_chunk_ranges(metadata, options, groups);
-  // Above gds_threshold, so they are cuFile reads rather than POSIX ones.
-  REQUIRE(std::any_of(
-    ranges.begin(), ranges.end(), [](auto const& range) { return range.size() > (256 << 10); }));
 
+  // One vectored read of every selected chunk, behind work queued on the caller's stream.
   rmm::cuda_stream caller(rmm::cuda_stream::flags::non_blocking);
   rmm::cuda_stream observer(rmm::cuda_stream::flags::non_blocking);
   auto const expected = read_chunks(*baseline, ranges, caller, observer, false);
@@ -447,66 +561,428 @@ TEST_CASE("the default cuFile pool is planned for Sirius's GPU and reads correct
     auto const& want = expected.observed_bytes[i];
     CHECK(std::equal(got.begin(), got.end(), want.begin(), want.end()));
   }
+}
 
-  auto const stats = ioctx->stats();
-  CHECK(stats.cufile_failures == 0);
-  if (!ioctx->path_capability(source->get_io_object()).registered) {
-    SKIP("cuFile did not register the file here; its device reads used POSIX");
+// [whole_gpu]: it measures the GPUs' free memory, which tests running beside it would move.
+TEST_CASE("the cuFile arena is reserved ahead of the pool, on Sirius's GPU only",
+          "[cufile][scan][scan_manager][whole_gpu]")
+{
+  if (!cufile_usable()) { SKIP("the cuFile arena requires a CUDA device and a cuFile driver"); }
+  int device_count = 0;
+  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  auto memory = initialize_memory_manager(1);
+  std::vector<int> const gpu_0{0};
+
+  // An idle arena is kept per GPU for the process, and serves any later context whose
+  // segments fit its slots: start without one, so an arena an earlier case left behind cannot
+  // satisfy the checks below.
+  fresh_arenas const fresh;
+
+  auto config              = reader_config(io_backend::cufile);
+  config.cufile.lanes      = 3;
+  config.cufile.lane_bytes = 16UL << 20;
+  auto const arena         = config.cufile.arena_bytes();
+  REQUIRE(arena == (144UL << 20));  // (2 read slots + 1 write slot) x 3 lanes x 16 MiB
+  auto const used_since = [](int gpu, std::size_t free_before) {
+    auto const free_now = free_device_bytes(gpu);
+    return free_before > free_now ? free_before - free_now : std::size_t{0};
+  };
+  auto const before = free_device_bytes(0);
+  auto const other  = device_count > 1 ? free_device_bytes(1) : std::size_t{0};
+
+  // Nothing for another backend.
+  auto native              = reader_config(io_backend::native);
+  native.cufile.lanes      = config.cufile.lanes;
+  native.cufile.lane_bytes = config.cufile.lane_bytes;
+  sirius::scan_manager::reserve_cufile_arenas(native, gpu_0);
+  CHECK(used_since(0, before) < arena / 2);
+
+  sirius::scan_manager::reserve_cufile_arenas(config, gpu_0);
+  CHECK(used_since(0, before) >= arena / 2);
+  if (device_count > 1) { CHECK(used_since(1, other) < arena / 2); }
+
+  // The context built afterwards takes the reserved arena instead of allocating another.
+  auto const reserved = free_device_bytes(0);
+  sirius::exec::query_lifecycle_registry lifecycle;
+  sirius_scan_manager reader{lifecycle, config, *memory, single_gpu_index()};
+  CHECK(used_since(0, reserved) < arena / 2);
+}
+
+TEST_CASE("spills through cuFile get their arena reserved ahead of the pool",
+          "[cufile][scan][scan_manager]")
+{
+  if (!cufile_usable()) { SKIP("the cuFile arena requires a CUDA device and a cuFile driver"); }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  std::vector<int> const gpu_0{0};
+  fresh_arenas const fresh;
+  counting_cufile_api const api;
+  // The shape of the DISK tier's shared cuFile context: cuCascade's defaults.
+  auto disk    = cucascade::io::io_config{}.cufile;
+  disk.devices = gpu_0;
+  auto const registrations =
+    static_cast<int>((disk.read_slots_per_lane + 1) * disk.lanes);  // one per slot
+
+  // Native scans: only the spills want an arena.
+  auto const native = reader_config(io_backend::native);
+  sirius::scan_manager::reserve_cufile_arenas(native, gpu_0, /*spills_through_cufile=*/false);
+  CHECK(buffer_registrations == 0);
+  sirius::scan_manager::reserve_cufile_arenas(native, gpu_0, /*spills_through_cufile=*/true);
+  CHECK(buffer_registrations == registrations);
+
+  // The shared context, as cuCascade builds it at the first spill, takes that arena.
+  cucascade::io::cufile::cufile_ioctx spill_context{disk};
+  spill_context.start();
+  CHECK(buffer_registrations == registrations);
+  spill_context.shutdown();
+}
+
+// [whole_gpu]: it takes all of GPU 0's free memory, which tests running beside it would miss.
+TEST_CASE("a spill arena that cannot be reserved leaves startup and the scan arena alone",
+          "[cufile][scan][scan_manager][whole_gpu]")
+{
+  if (!cufile_usable()) { SKIP("the cuFile arena requires a CUDA device and a cuFile driver"); }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  std::vector<int> const gpu_0{0};
+  fresh_arenas const fresh;
+  counting_cufile_api const api;
+  // A scan arena too small for the DISK context: covering both takes another allocation.
+  auto const config = reader_config(io_backend::cufile);
+  sirius::scan_manager::reserve_cufile_arenas(config, gpu_0);
+  auto const reserved = buffer_registrations.load();
+  REQUIRE(reserved > 0);
+  {
+    gpu_memory_hog const hog;
+    CHECK_NOTHROW(
+      sirius::scan_manager::reserve_cufile_arenas(config, gpu_0, /*spills_through_cufile=*/true));
   }
-  if (forced) {
-    CHECK(stats.staged_bytes > 0);
-    // Every read went to GPU 0's group.
-    CHECK(ioctx->stats(0).staged_bytes == stats.staged_bytes);
-  } else if (!cufile::gds_available()) {
-    CHECK(stats.staged_bytes == 0);
+
+  // The scan arena is still the GPU's: a scan context of its shape registers nothing new.
+  cucascade::io::cufile::cufile_ioctx scans{config.resolved_cufile(gpu_0)};
+  scans.start();
+  CHECK(buffer_registrations == reserved);
+  scans.shutdown();
+}
+
+TEST_CASE("a spill arena registered differently from the scan arena is not reserved",
+          "[cufile][scan][scan_manager]")
+{
+  if (!cufile_usable()) { SKIP("the cuFile arena requires a CUDA device and a cuFile driver"); }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  std::vector<int> const gpu_0{0};
+  fresh_arenas const fresh;
+  counting_cufile_api const api;
+  auto config                     = reader_config(io_backend::cufile);
+  config.cufile.register_per_slot = false;  // the DISK context registers per slot
+  sirius::scan_manager::reserve_cufile_arenas(config, gpu_0, /*spills_through_cufile=*/true);
+  CHECK(buffer_registrations == 1);  // the scan arena, registered as a whole, and nothing else
+
+  // The scan context takes the reserved arena instead of allocating after the pools.
+  cucascade::io::cufile::cufile_ioctx scans{config.resolved_cufile(gpu_0)};
+  scans.start();
+  CHECK(buffer_registrations == 1);
+  scans.shutdown();
+}
+
+// [whole_gpu]: it sizes the pool from the GPU's free memory, which tests running beside it move.
+TEST_CASE("native scans reserve no spill arena the GPU's pool would then not fit beside",
+          "[cufile][scan][scan_manager][whole_gpu]")
+{
+  if (!cufile_usable()) { SKIP("the cuFile arena requires a CUDA device and a cuFile driver"); }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  std::vector<int> const gpu_0{0};
+  fresh_arenas const fresh;
+  counting_cufile_api const api;
+  auto const native = reader_config(io_backend::native);
+  auto const spill  = cucascade::io::io_config{}.cufile.arena_bytes();
+  REQUIRE(free_device_bytes(0) > 4 * spill);
+
+  // The pool is primed with its whole capacity right after: with the arena taken first, it
+  // would not fit.  The spills do without the arena rather than fail startup.
+  std::vector<std::size_t> const crowded{free_device_bytes(0) - spill / 2};
+  sirius::scan_manager::reserve_cufile_arenas(
+    native, gpu_0, /*spills_through_cufile=*/true, crowded);
+  CHECK(buffer_registrations == 0);
+
+  std::vector<std::size_t> const roomy{free_device_bytes(0) - 2 * spill};
+  sirius::scan_manager::reserve_cufile_arenas(native, gpu_0, /*spills_through_cufile=*/true, roomy);
+  CHECK(buffer_registrations > 0);
+}
+
+// [whole_gpu]: it sizes the pool from the GPU's free memory, which tests running beside it move.
+TEST_CASE("cuFile scans grow their arena for spills only while the GPU's pool still fits beside it",
+          "[cufile][scan][scan_manager][whole_gpu]")
+{
+  if (!cufile_usable()) { SKIP("the cuFile arena requires a CUDA device and a cuFile driver"); }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  std::vector<int> const gpu_0{0};
+  fresh_arenas const fresh;
+  counting_cufile_api const api;
+  // A scan arena too small for the DISK context: covering both takes an arena of the spills'
+  // shape, allocated while the scan's is still held.
+  auto const config = reader_config(io_backend::cufile);
+  auto const scan_slots =
+    static_cast<int>((config.cufile.read_slots_per_lane + 1) * config.cufile.lanes);
+  auto const grown = cucascade::io::io_config{}.cufile.arena_bytes();
+  REQUIRE(free_device_bytes(0) > 4 * grown);
+
+  // The pool is primed with its whole capacity right after: beside the grown arena it would not
+  // fit.  The GPU keeps the scan arena, and the spills do without one of their own.
+  std::vector<std::size_t> const crowded{free_device_bytes(0) - grown / 2};
+  sirius::scan_manager::reserve_cufile_arenas(
+    config, gpu_0, /*spills_through_cufile=*/true, crowded);
+  CHECK(buffer_registrations == scan_slots);
+
+  std::vector<std::size_t> const roomy{free_device_bytes(0) - 2 * grown};
+  sirius::scan_manager::reserve_cufile_arenas(config, gpu_0, /*spills_through_cufile=*/true, roomy);
+  CHECK(buffer_registrations > scan_slots);
+}
+
+TEST_CASE("cufile_bulk_read picks the Parquet read route of cuFile scans",
+          "[cufile][scan][scan_manager][bulk_read]")
+{
+  using mode = sirius::scan_manager::cufile_bulk_read_mode;
+  if (!cufile_usable()) {
+    SKIP("cuFile scan integration requires a CUDA device and a cuFile driver");
+  }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  sirius::test::scratch_dir directory("cufile_bulk_route");
+  write_parquet(directory);
+  auto const path = directory.file("input.parquet");
+  auto memory     = initialize_memory_manager(1);
+  auto topology   = single_gpu_index();
+  sirius::exec::query_lifecycle_registry lifecycle;
+
+  // off keeps cuDF's general reader.
+  auto const [bulk_mode, expected] = GENERATE(table<mode, bool>({
+    {mode::on, true},
+    {mode::off, false},
+  }));
+  CAPTURE(static_cast<int>(bulk_mode));
+  auto config             = reader_config(io_backend::cufile);
+  config.cufile_bulk_read = bulk_mode;
+  CHECK(config.reads_cufile_in_bulk() == expected);
+
+  {
+    sirius_scan_manager reader{lifecycle, config, *memory, topology};
+    auto source = reader.create_datasource(path);
+    REQUIRE(source);
+    CHECK_FALSE(source->prefers_bulk_io());  // cuCascade's own answer for cuFile
+    CHECK(sirius::io::prefers_bulk_read(*source) == expected);
+    CHECK(sirius::io::prefers_bulk_read(*reader.io_ctx()) == expected);
+
+    auto options =
+      cudf::io::parquet_reader_options::builder().column_names({"id", "value"}).build();
+    auto footer = cudf::io::parquet::fetch_footer_to_host(*source);
+    cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
+      cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
+    auto const metadata =
+      sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
+    std::vector<cudf::size_type> groups(metadata->row_groups.size());
+    std::iota(groups.begin(), groups.end(), 0);
+    std::array<parquet_source, 1> const sources{{{source, metadata, groups}}};
+    CHECK(sirius::op::scan::prefers_bulk_materialize(sources, options) == expected);
+
+    // Both routes return the same rows.
+    rmm::cuda_stream decoder(rmm::cuda_stream::flags::non_blocking);
+    auto table = sirius::op::scan::materialize_parquet(
+      sources, options, {}, decoder, cudf::get_current_device_resource_ref());
+    REQUIRE(table);
+    auto const actual = host_columns(table->view(), decoder);
+    auto const rows   = expected_rows(*metadata, groups);
+    CHECK(std::equal(actual.begin(), actual.end(), rows.begin(), rows.end()));
+  }
+  // The registration ends with the scan manager that made it.
+  CHECK(sirius::io::detail::bulk_read_registry().count.load() == 0);
+
+  // The native backend is never affected (REST keeps its own compile-time preference).
+  sirius_scan_manager native{lifecycle, reader_config(io_backend::native), *memory, topology};
+  auto local = native.create_datasource(path);
+  REQUIRE(local);
+  CHECK_FALSE(sirius::io::prefers_bulk_read(*local));
+}
+
+TEST_CASE("a multi-file split on the cuFile bulk route reads every file at once",
+          "[cufile][scan][scan_manager][bulk_read]")
+{
+  if (!cufile_usable()) {
+    SKIP("cuFile scan integration requires a CUDA device and a cuFile driver");
+  }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  sirius::test::scratch_dir directory("cufile_bulk_files");
+  std::array<std::string, 3> const names{"first.parquet", "second.parquet", "third.parquet"};
+  for (auto const& name : names) {
+    write_parquet(directory, name);
+  }
+  auto memory   = initialize_memory_manager(1);
+  auto topology = single_gpu_index();
+  sirius::exec::query_lifecycle_registry lifecycle;
+  counting_cufile_api const api;
+  sirius_scan_manager reader{lifecycle, reader_config(io_backend::cufile), *memory, topology};
+
+  auto options = cudf::io::parquet_reader_options::builder().column_names({"id", "value"}).build();
+  std::vector<parquet_source> sources;
+  std::vector<std::vector<std::int64_t>> rows(2);
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    auto source = reader.create_datasource(directory.file(names[i]));
+    REQUIRE(source);
+    if (!registered(*source)) { SKIP("cuFile did not register the file here"); }
+    auto footer = cudf::io::parquet::fetch_footer_to_host(*source);
+    cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
+      cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
+    auto const metadata =
+      sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
+    // A different row group of each file.
+    std::vector<cudf::size_type> const groups{static_cast<cudf::size_type>(i)};
+    auto const expected = expected_rows(*metadata, groups);
+    for (std::size_t column = 0; column < rows.size(); ++column) {
+      rows[column].insert(rows[column].end(), expected[column].begin(), expected[column].end());
+    }
+    sources.push_back(parquet_source{std::move(source), metadata, groups});
+  }
+  REQUIRE(sirius::op::scan::prefers_bulk_materialize(sources, options));
+
+  rmm::cuda_stream decoder(rmm::cuda_stream::flags::non_blocking);
+  auto table = sirius::op::scan::materialize_parquet(
+    sources, options, {}, decoder, cudf::get_current_device_resource_ref());
+  REQUIRE(table);
+  CHECK(host_columns(table->view(), decoder) == rows);
+  // The files' reads were in flight together, not one file after another.
+  std::lock_guard const lock(files_in_flight_mutex);
+  CHECK(most_files_in_flight >= 2);
+}
+
+TEST_CASE("a multi-file split reports a fatal device failure over an ordinary one",
+          "[cufile][scan][scan_manager][bulk_read]")
+{
+  if (!cufile_usable()) {
+    SKIP("cuFile scan integration requires a CUDA device and a cuFile driver");
+  }
+  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
+  sirius::test::scratch_dir directory("cufile_bulk_fatal");
+  std::array<std::string, 2> const names{"ordinary.parquet", "fatal.parquet"};
+  for (auto const& name : names) {
+    write_parquet(directory, name);
+  }
+  auto memory   = initialize_memory_manager(1);
+  auto topology = single_gpu_index();
+  sirius::exec::query_lifecycle_registry lifecycle;
+  fresh_arenas const fresh;  // the fatal read retires a slot
+  counting_cufile_api const api;
+  sirius_scan_manager reader{lifecycle, reader_config(io_backend::cufile), *memory, topology};
+
+  auto options = cudf::io::parquet_reader_options::builder().column_names({"id", "value"}).build();
+  std::vector<parquet_source> sources;
+  for (auto const& name : names) {
+    auto source = reader.create_datasource(directory.file(name));
+    REQUIRE(source);
+    if (!registered(*source)) { SKIP("cuFile did not register the file here"); }
+    auto footer = cudf::io::parquet::fetch_footer_to_host(*source);
+    cudf::io::parquet::experimental::hybrid_scan_reader footer_reader(
+      cudf::host_span<std::uint8_t const>(footer->data(), footer->size()), options);
+    auto const metadata =
+      sirius::cudf_compat::share_parquet_metadata(footer_reader.parquet_metadata());
+    sources.push_back(parquet_source{std::move(source), metadata, {0}});
+  }
+  // The first file's cuFileRead fails (an ordinary I/O error); the second file's copies end in a
+  // status CUDA documents as terminal.
+  failing_handle = dynamic_cast<cucascade::io::cufile::cufile_io_object const&>(
+                     sources[0].datasource->get_io_object())
+                     .cufile_handle();
+  struct lift_injection {
+    ~lift_injection() { cucascade::io::cufile::detail::fail_copy_queries_for_testing(0, 0); }
+  } const lifted;
+  cucascade::io::cufile::detail::fail_copy_queries_for_testing(cudaErrorLaunchFailure,
+                                                               cudaErrorIllegalAddress);
+
+  rmm::cuda_stream decoder(rmm::cuda_stream::flags::non_blocking);
+  try {
+    std::ignore = sirius::op::scan::materialize_parquet(
+      sources, options, {}, decoder, cudf::get_current_device_resource_ref());
+    FAIL("the split was read despite its failures");
+  } catch (...) {
+    CHECK(sirius::fatal_device_status(std::current_exception()) == cudaErrorIllegalAddress);
   }
 }
 
-TEST_CASE("cuFile staging is reserved ahead of the pool, on Sirius's GPU only",
-          "[cufile][scan][scan_manager]")
+TEST_CASE("a SQL scan through the cuFile backend reads on its lanes",
+          "[cufile][scan][isolated_context]")
 {
-  namespace cufile = cucascade::io::cufile;
-  int device_count = 0;
-  REQUIRE(cudaGetDeviceCount(&device_count) == cudaSuccess);
-  if (device_count == 0) { SKIP("cuFile staging requires a CUDA device"); }
-  rmm::cuda_set_device_raii device{rmm::cuda_device_id{0}};
-  cucascade::memory::topology_discovery discovery;
-  REQUIRE(discovery.discover());
-  auto const& topology = discovery.get_topology();
+  if (!cufile_usable()) {
+    SKIP("cuFile scan integration requires a CUDA device and a cuFile driver");
+  }
+  // auto = the bulk route, off = cuDF's general reader.
+  auto const bulk_read = GENERATE(as<std::string>{}, "auto", "off");
+  CAPTURE(bulk_read);
+  sirius::test::scratch_dir directory("cufile_lanes_sql");
+  write_parquet(directory);
+  auto const config_path = directory.file("sirius_cufile_lanes.yaml");
+  {
+    std::ofstream yaml(config_path);
+    yaml << "sirius:\n"
+            "  topology:\n"
+            "    num_gpus: 1\n"
+            "  memory:\n"
+            "    gpu:\n"
+            "      usage_limit_bytes: 2GiB\n"
+            "    host:\n"
+            "      capacity_bytes: 1GiB\n"
+            "  executor:\n"
+            "    pipeline:\n"
+            "      num_threads: 2\n"
+            "    scan_manager:\n"
+            "      backend: cufile\n"
+            "      uring_n_reactors: 1\n"
+            "      cufile_bulk_read: "
+         << bulk_read
+         << "\n"
+            "      cufile:\n"
+            "        lanes: 4\n"
+            "        lane_bytes: 1MiB\n";
+    REQUIRE(yaml);
+  }
 
-  auto config                = reader_config(io_backend::cufile);
-  config.cufile_n_reactors   = 0;
-  config.cufile.staging_mode = cufile::staging::always;
-  std::vector<int> const gpu_0{0};
-  // Staging is process-wide: start from none, so slots earlier tests left behind
-  // cannot satisfy the checks below.
-  std::ignore = cufile::release_staging(0);
-  REQUIRE(cufile::staging_usage_of(0).leased_slots == 0);
-  REQUIRE(cufile::staging_usage_of(0).allocated_bytes == 0);
-  auto const other_before =
-    device_count > 1 ? cufile::staging_usage_of(1).allocated_bytes : std::size_t{0};
+  auto db = sirius::test::open_sirius_db(nullptr, config_path);
+  {
+    duckdb::Connection con(*db);
+    auto context = con.context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    REQUIRE(context);
+    auto& scans = context->get_scan_manager();
+    REQUIRE(dynamic_cast<cucascade::io::cufile::cufile_ioctx const*>(scans.io_ctx()) != nullptr);
+    auto const source = scans.create_datasource(directory.file("input.parquet"));
+    REQUIRE(source);
+    if (!registered(*source)) { SKIP("cuFile did not register the file here"); }
 
-  // Nothing for a flat pool, which leases its slots lazily, nor for another backend.
-  auto flat              = config;
-  flat.cufile_n_reactors = 4;
-  sirius::scan_manager::reserve_cufile_staging(flat, gpu_0, topology);
-  sirius::scan_manager::reserve_cufile_staging(reader_config(io_backend::native), gpu_0, topology);
-  CHECK(cufile::staging_usage_of(0).allocated_bytes == 0);
-
-  sirius::scan_manager::reserve_cufile_staging(config, gpu_0, topology);
-  if (device_count > 1) { CHECK(cufile::staging_usage_of(1).allocated_bytes == other_before); }
-  auto const reserved = cufile::staging_usage_of(0);
-  if (reserved.registered_bytes == 0) { SKIP("cuFile cannot register device memory here"); }
-  auto const plan =
-    cufile::plan_cufile_pool(config.resolved_cufile(gpu_0), &topology, cufile::probe_platform());
-  REQUIRE(plan.groups.size() == 1);
-  CHECK(reserved.free_slots == plan.groups.front().staging_slots);
-
-  // The pool built afterwards starts on the reserved slots instead of allocating more.
-  auto ioctx = cufile::make_cufile_ioctx(0, config.resolved_cufile(gpu_0));
-  ioctx->start();
-  CHECK(cufile::staging_usage_of(0).allocated_bytes == reserved.allocated_bytes);
-  ioctx->shutdown();
+    auto const run = [&](std::string const& sql) {
+      auto result = con.Query(sql);
+      REQUIRE(result);
+      INFO((result->HasError() ? result->GetError() : std::string{}));
+      REQUIRE_FALSE(result->HasError());
+      return result;
+    };
+    // A GPU failure must surface rather than fall back to DuckDB's own reader.
+    std::ignore = run("SET enable_duckdb_fallback = false");
+    auto const query =
+      "SELECT count(*), min(id), max(id), min(value), max(value) FROM "
+      "read_parquet(" +
+      directory.file_literal("input.parquet") + ") WHERE id >= 100000";
+    auto gpu    = run(query);
+    std::ignore = run("SET gpu_execution = false");
+    auto cpu    = run(query);
+    REQUIRE(gpu->RowCount() == 1);
+    REQUIRE(cpu->RowCount() == 1);
+    REQUIRE(gpu->ColumnCount() == cpu->ColumnCount());
+    for (duckdb::idx_t c = 0; c < gpu->ColumnCount(); ++c) {
+      CAPTURE(c);
+      CHECK(gpu->Collection().GetValue(c, 0).ToString() ==
+            cpu->Collection().GetValue(c, 0).ToString());
+    }
+    constexpr std::int64_t last = 262143;
+    CHECK(gpu->Collection().GetValue(0, 0).GetValue<std::int64_t>() == last - 100000 + 1);
+    CHECK(gpu->Collection().GetValue(4, 0).GetValue<std::int64_t>() ==
+          17 * last * last + 31 * last + 7);
+  }
+  db.reset();
 }
 
 #endif  // CUCASCADE_HAS_CUFILE

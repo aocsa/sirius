@@ -20,7 +20,7 @@
 
 #include <cudf/types.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
@@ -108,7 +108,7 @@ class payload_source {
   virtual void read_to_device(std::uint64_t offset,
                               std::uint64_t size,
                               void* dst,
-                              rmm::cuda_stream_view stream) = 0;
+                              ::cuda::stream_ref stream) = 0;
 
   /// Base device pointer of the payload if it is already device resident (offsets added by the
   /// caller), else nullptr.
@@ -158,7 +158,7 @@ class compressed_column_cursor {
   compressed_column_cursor(std::shared_ptr<const hpln_description> description,
                            std::size_t column,
                            std::shared_ptr<payload_source> payload,
-                           rmm::cuda_stream_view stream,
+                           ::cuda::stream_ref stream,
                            rmm::device_async_resource_ref mr);
   ~compressed_column_cursor();
   compressed_column_cursor(compressed_column_cursor&&) noexcept;
@@ -180,7 +180,7 @@ class compressed_column_cursor {
                                                   cudf::size_type,
                                                   cudf::size_type,
                                                   column_write_target const&,
-                                                  rmm::cuda_stream_view);
+                                                  ::cuda::stream_ref);
 };
 
 /// Decodes chunks [chunk_begin, chunk_end) of the cursor's column, skipping skip_head rows of the
@@ -196,7 +196,7 @@ cudf::size_type decompress_column_chunks(compressed_column_cursor& cursor,
                                          cudf::size_type skip_head,
                                          cudf::size_type take,
                                          column_write_target const& dst,
-                                         rmm::cuda_stream_view stream);
+                                         ::cuda::stream_ref stream);
 
 // ─── Direct leaf reads (for the chunk decoders; not part of the public API) ─
 
@@ -214,7 +214,7 @@ const std::byte* unstaged_leaf_bytes(leaf_access& leaves,
                                      std::size_t buffer,
                                      std::uint64_t offset,
                                      std::uint64_t size,
-                                     rmm::cuda_stream_view stream);
+                                     ::cuda::stream_ref stream);
 
 /// Stream-ordered copy of bytes [offset, offset + size) of buffer `buffer` of leaf `leaf` into
 /// device memory at dst. The cursor's access reads them from its payload source straight into
@@ -226,7 +226,7 @@ void read_leaf_bytes(leaf_access& leaves,
                      std::uint64_t offset,
                      std::uint64_t size,
                      void* dst,
-                     rmm::cuda_stream_view stream);
+                     ::cuda::stream_ref stream);
 
 }  // namespace chunk
 

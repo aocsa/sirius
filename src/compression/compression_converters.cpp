@@ -435,7 +435,7 @@ std::unique_ptr<cucascade::idata_representation> decompress_disk_to_gpu(
                                                std::size_t sz,
                                                void* dst,
                                                ::cuda::stream_ref s) {
-          resident->read_to_device(off, sz, dst, rmm::cuda_stream_view{s.get()});
+          resident->read_to_device(off, sz, dst, s);
         }}
       : simpatico::payload_fetch_fn{
           [ctx, object, header_bytes = rep.header_bytes()](

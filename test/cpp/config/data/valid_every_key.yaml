@@ -23,6 +23,7 @@ sirius:
       disk_id: 1
       capacity_bytes: 2TiB
       downgrade_root_dirs: /tmp
+      allow_gds: false
       io:
         backend: uring
         direct_io: true
@@ -37,10 +38,10 @@ sirius:
       cpu_affinity: [2, 3]
       backend: native
       uring_n_reactors: 3
-      cufile_n_reactors: 2
       rest_n_reactors: 6
       reserve_rest_reactor_cpus: false
       httpfs_external_file_cache: true
+      cufile_bulk_read: off
       max_readahead_scans: 5
       readahead_strategy: opportunistic
       uring:
@@ -55,20 +56,15 @@ sirius:
         slow_read_ms_per_mib: 2.5
         max_gb_per_s: 12.5
       cufile:
-        max_inflight: 16
-        poll_interval_us: 100
-        low_service_interval: 2
-        max_op_bytes: 32MiB
-        gds_threshold: 128KiB
-        use_odirect: false
-        compat_mode: on
-        staging_mode: never
-        staging_piece_bytes: 4MiB
-        staging_slots_per_reactor: 3
-        fuse_gap_bytes: 64KiB
-        max_staging_bytes_per_device: 512MiB
-        reactors_per_device: 4
-        pin_to_device_cpus: false
+        lanes: 16
+        lane_bytes: 4MiB
+        coalesce_gap_bytes: 256KiB
+        coalesce_gap_ratio: 0.25
+        read_slots_per_lane: 3
+        register_per_slot: false
+        high_priority_copies: false
+        async_copies: false
+        copy_poll_us: 20
         devices: [0]
       rest:
         n_max_concurrent_scans: 12
@@ -204,6 +200,7 @@ sirius:
     enable_dynamic_filter: false
     enable_dynamic_filter_multi_partition: false
     enable_dynamic_zone_map_filter: true
+    enable_dynamic_filter_row_group_pruning: false
     dynamic_filter_domain_coverage_threshold: 0.8
     dynamic_filter_inlist_max_l2_fraction: 0.25
     dynamic_filter_keep_threshold: 0.8
@@ -213,6 +210,8 @@ sirius:
     enable_dictionary_carrier: true
     enable_dense_count_join: false
     enable_delim_aggregate_reuse: false
+    enable_equal_join_sharing: false
+    enable_subquery_aggregate_reuse: false
     pin_table_prove_unique_keys: false
     pin_table_unique_exact_max_bytes: 256MiB
     enable_exists_minmax_rewrite: false

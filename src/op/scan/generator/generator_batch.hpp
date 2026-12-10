@@ -23,7 +23,7 @@
 
 #include <cudf/table/table.hpp>
 
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/resource_ref.hpp>
 
 #include <cstddef>
@@ -41,7 +41,7 @@ namespace sirius::op::scan::generator {
 /// validation_error.
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             std::uint64_t batch_index,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr);
 
 /// Generates only `output_columns` of batch `batch_index`, in the order given. Each entry is an
@@ -54,7 +54,7 @@ std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             const std::vector<std::size_t>& output_columns,
                                             std::uint64_t batch_index,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr);
 
 }  // namespace sirius::op::scan::generator

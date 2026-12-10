@@ -602,6 +602,64 @@ TEST_CASE("configuration resolver applies YAML GPU limits", "[context_config][co
   }
 }
 
+TEST_CASE("configuration resolver applies memory.disk.allow_gds", "[context_config][config]")
+{
+  cucascade::memory::topology_discovery discovery;
+  REQUIRE(discovery.discover(cucascade::memory::NetworkDeviceVerification::EXISTS_ACTIVE_IP,
+                             /*with_runtime_attributes=*/true));
+  const auto& topology = discovery.get_topology();
+
+  auto disk_allow_gds = [&](std::string const& extra) {
+    auto config = sirius::parsed_sirius_config::from_node(
+                    YAML::Load("sirius: {topology: {num_gpus: 1}, memory: {disk: "
+                               "{downgrade_root_dirs: /tmp/sirius_disk_memory" +
+                               extra + "}}}"))
+                    .resolve(topology);
+    const auto& spaces = config.get_memory_space_configs();
+    auto disk          = std::find_if(spaces.begin(), spaces.end(), [](const auto& space) {
+      return std::holds_alternative<cucascade::memory::disk_memory_space_config>(space);
+    });
+    REQUIRE(disk != spaces.end());
+    return std::get<cucascade::memory::disk_memory_space_config>(*disk).allow_gds;
+  };
+
+  CHECK(disk_allow_gds(""));
+  CHECK(disk_allow_gds(", allow_gds: true"));
+  CHECK_FALSE(disk_allow_gds(", allow_gds: false"));
+  REQUIRE_THROWS_WITH(disk_allow_gds(", allow_gds: maybe"),
+                      Catch::Matchers::ContainsSubstring("allow_gds"));
+}
+
+TEST_CASE("configuration resolver applies space.disk[].allow_gds", "[context_config][config]")
+{
+  cucascade::memory::topology_discovery discovery;
+  REQUIRE(discovery.discover(cucascade::memory::NetworkDeviceVerification::EXISTS_ACTIVE_IP,
+                             /*with_runtime_attributes=*/true));
+  const auto& topology = discovery.get_topology();
+
+  auto disk_allow_gds = [&](std::string const& extra) {
+    auto config = sirius::parsed_sirius_config::from_node(
+                    YAML::Load("sirius: {space: {gpu: [{device_id: 0}], host: [{numa_id: 0}], "
+                               "disk: [{disk_id: 1, mount_path: /tmp/sirius_disk_memory, "
+                               "memory_capacity: 1GiB" +
+                               extra + "}]}}"))
+                    .resolve(topology);
+    const auto& spaces = config.get_memory_space_configs();
+    auto disk          = std::find_if(spaces.begin(), spaces.end(), [](const auto& space) {
+      return std::holds_alternative<cucascade::memory::disk_memory_space_config>(space);
+    });
+    REQUIRE(disk != spaces.end());
+    return std::get<cucascade::memory::disk_memory_space_config>(*disk).allow_gds;
+  };
+
+  CHECK(disk_allow_gds(""));
+  CHECK(disk_allow_gds(", allow_gds: true"));
+  CHECK_FALSE(disk_allow_gds(", allow_gds: false"));
+  REQUIRE_THROWS_WITH(disk_allow_gds(", allow_gds: maybe"),
+                      Catch::Matchers::ContainsSubstring("space.disk") &&
+                        Catch::Matchers::ContainsSubstring("allow_gds"));
+}
+
 TEST_CASE("dynamic-filter Bloom budget always follows resolved scan size",
           "[context_config][config][dynamic_filter]")
 {
@@ -655,16 +713,9 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
     auto const options = sirius::to_disk_io_context_options(io);
     CHECK_FALSE(options.io.uring.use_odirect);
     CHECK(options.io.uring_n_reactors == 8);
-#ifdef CUCASCADE_HAS_CUFILE
-    CHECK(sirius::effective_disk_io_backend(io) == sirius::disk_io_backend::CUFILE);
-    CHECK(options.backend == cucascade::disk_io_backend::cufile);
-    CHECK_FALSE(options.io.cufile.use_odirect);
-    CHECK(options.io.cufile_n_reactors == 8);
-    CHECK(options.io.cufile.staging_mode == cucascade::io::cufile::staging::never);
-#else
     CHECK(sirius::effective_disk_io_backend(io) == sirius::disk_io_backend::AUTOMATIC);
     CHECK(options.backend == cucascade::disk_io_backend::automatic);
-#endif
+    CHECK_FALSE(config.has_disk_io_config(0));
   }
   SECTION("sirius.memory.disk.io overrides every setting")
   {
@@ -676,6 +727,7 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
       downgrade_root_dirs: /tmp/sirius_disk_io_test
       io: {backend: uring, direct_io: true, reactors: 3}
 )");
+    CHECK(config.has_disk_io_config(3));
     auto const io     = config.get_disk_io_config(3);
     CHECK(io.backend == sirius::disk_io_backend::URING);
     CHECK(io.direct_io);
@@ -721,11 +773,6 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
     CHECK(options.backend == upstream.backend);
     CHECK(options.io.uring.use_odirect == upstream.io.uring.use_odirect);
     CHECK(options.io.uring_n_reactors == upstream.io.uring_n_reactors);
-#ifdef CUCASCADE_HAS_CUFILE
-    CHECK(options.io.cufile.use_odirect == upstream.io.cufile.use_odirect);
-    CHECK(options.io.cufile_n_reactors == upstream.io.cufile_n_reactors);
-    CHECK(options.io.cufile.staging_mode == upstream.io.cufile.staging_mode);
-#endif
   }
   SECTION("invalid io blocks are rejected")
   {
@@ -741,7 +788,7 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
   }
 }
 
-TEST_CASE("resolved startup CPUs preserve the rank boundary across pinned callers",
+TEST_CASE("resolved startup CPUs preserve the process boundary across pinned callers",
           "[context_config][startup_affinity]")
 {
   auto baseline = cucascade::memory::discover_cpu_constraints().allowed_cpus;
@@ -801,5 +848,5 @@ TEST_CASE("explicit pool CPUs may narrow but never expand the startup boundary",
   root["sirius"]["executor"]["scan_manager"]["cpu_affinity"] = YAML::Node(YAML::NodeType::Sequence);
   root["sirius"]["executor"]["scan_manager"]["cpu_affinity"].push_back(outside);
   CHECK_THROWS_WITH(sirius::parsed_sirius_config::from_node(root).resolve({}, probe),
-                    Catch::Matchers::ContainsSubstring("rank boundary"));
+                    Catch::Matchers::ContainsSubstring("process boundary"));
 }

@@ -311,12 +311,12 @@ void launch_corank(View view,
                    cudf::device_span<const cudf::size_type> ranks,
                    cudf::device_span<cudf::size_type> out,
                    bool warp_kernel,
-                   rmm::cuda_stream_view stream)
+                   ::cuda::stream_ref stream)
 {
   const auto blocks = static_cast<unsigned>(ranks.size());
   if (warp_kernel) {
     corank_warp_kernel<View>
-      <<<blocks, kWarpSize, 0, stream.value()>>>(view, lengths.data(), ranks.data(), out.data());
+      <<<blocks, kWarpSize, 0, stream.get()>>>(view, lengths.data(), ranks.data(), out.data());
     CUDF_CUDA_TRY(cudaPeekAtLastError());
     return;
   }
@@ -324,7 +324,7 @@ void launch_corank(View view,
   rmm::device_uvector<cudf::size_type> scratch(
     2 * out.size(), stream, cudf::get_current_device_resource_ref());
   corank_kernel<View>
-    <<<blocks, kWarpSize, 0, stream.value()>>>(
+    <<<blocks, kWarpSize, 0, stream.get()>>>(
       view, lengths.data(), ranks.data(), out.data(), scratch.data(), scratch.data() + out.size());
   CUDF_CUDA_TRY(cudaPeekAtLastError());
 }
@@ -334,10 +334,10 @@ void launch_window_bounds(View view,
                           cudf::device_span<const cudf::size_type> lengths,
                           cudf::device_span<const std::uint8_t> truncated,
                           target_bounds* out,
-                          rmm::cuda_stream_view stream)
+                          ::cuda::stream_ref stream)
 {
   window_bounds_kernel<View>
-    <<<static_cast<unsigned>(lengths.size()), kWarpSize, 0, stream.value()>>>(
+    <<<static_cast<unsigned>(lengths.size()), kWarpSize, 0, stream.get()>>>(
       view, lengths.data(), truncated.data(), out);
   CUDF_CUDA_TRY(cudaPeekAtLastError());
 }
@@ -348,7 +348,7 @@ void corank_split(const kway_key_comparator& cmp,
                   cudf::device_span<const cudf::size_type> lengths,
                   cudf::device_span<const cudf::size_type> ranks,
                   cudf::device_span<cudf::size_type> out,
-                  rmm::cuda_stream_view stream)
+                  ::cuda::stream_ref stream)
 {
   check_lengths(cmp, lengths, "corank_split");
   if (out.size() != ranks.size() * lengths.size()) {
@@ -374,7 +374,7 @@ cudf::size_type safe_target(const kway_key_comparator& cmp,
                             cudf::device_span<const cudf::size_type> lengths,
                             cudf::device_span<const std::uint8_t> truncated,
                             cudf::size_type max_rows,
-                            rmm::cuda_stream_view stream)
+                            ::cuda::stream_ref stream)
 {
   check_lengths(cmp, lengths, "safe_target");
   if (truncated.size() != lengths.size()) {

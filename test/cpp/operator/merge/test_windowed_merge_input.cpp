@@ -472,7 +472,7 @@ TEST_CASE("the STRING slot estimate covers what a window buffer allocates",
   tiered_memory_fixture f;
   REQUIRE(f.setup());
   rmm::cuda_stream stream;
-  const rmm::cuda_stream_view stream_view{stream.value()};
+  const ::cuda::stream_ref stream_view{stream.value()};
   const auto mr = sirius::test::operator_utils::get_resource_ref(*f.gpu0);
   const cudf::data_type int64{cudf::type_id::INT64};
   const cudf::data_type int32{cudf::type_id::INT32};

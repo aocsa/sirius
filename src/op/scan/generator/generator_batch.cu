@@ -358,7 +358,7 @@ namespace detail {
 drawn_column draw_column(const generator_spec& spec,
                          std::size_t column_index,
                          std::uint64_t batch_index,
-                         rmm::cuda_stream_view stream,
+                         ::cuda::stream_ref stream,
                          rmm::device_async_resource_ref mr)
 {
   if (column_index >= spec.columns.size()) {
@@ -415,7 +415,7 @@ drawn_column draw_column(const generator_spec& spec,
 
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             std::uint64_t batch_index,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   return generate_batch(spec, all_columns(spec), batch_index, stream, mr);
@@ -424,7 +424,7 @@ std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
 std::unique_ptr<cudf::table> generate_batch(const generator_spec& spec,
                                             const std::vector<std::size_t>& output_columns,
                                             std::uint64_t batch_index,
-                                            rmm::cuda_stream_view stream,
+                                            ::cuda::stream_ref stream,
                                             rmm::device_async_resource_ref mr)
 {
   if (batch_index >= spec.num_batches) {

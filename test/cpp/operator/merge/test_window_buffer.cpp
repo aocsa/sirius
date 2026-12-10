@@ -297,9 +297,9 @@ struct window_buffer_fixture {
     }
   }
 
-  [[nodiscard]] rmm::cuda_stream_view stream_view() const
+  [[nodiscard]] ::cuda::stream_ref stream_view() const
   {
-    return rmm::cuda_stream_view{stream.value()};
+    return ::cuda::stream_ref{stream.value()};
   }
 
   [[nodiscard]] window_buffer make_window(std::size_t window_rows, std::size_t est_string_bytes)
@@ -781,7 +781,7 @@ TEST_CASE("window_buffer orders work across a change of stream", "[window_buffer
 {
   window_buffer_fixture fixture;
   rmm::cuda_stream other;
-  rmm::cuda_stream_view const other_view{other.value()};
+  ::cuda::stream_ref const other_view{other.value()};
   std::mt19937 rng(43);
   auto const rows  = make_rows(2000, 24, rng);
   auto const batch = make_host_batch(fixture.memory, rows, fixture.stream);

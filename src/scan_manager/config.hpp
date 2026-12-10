@@ -120,6 +120,17 @@ inline bool enum_to_string(prefetch_strategy s, std::string& out)
   return false;
 }
 
+/// Whether cuFile-backed Parquet scans read each file's column chunks of a split in one
+/// vectored device request (the bulk route of @c materialize_parquet) instead of cuDF's
+/// general reader, which issues one request per contiguous run of chunks.  cuCascade's cuFile
+/// lanes only coalesce the slices of one request, so the bulk route is what lets them coalesce.
+enum class cufile_bulk_read_mode {
+  /// Bulk for cuFile scans (the default).
+  on,
+  /// Never: cuFile scans keep cuDF's general reader.
+  off,
+};
+
 /// IO backend that serves managed reads.
 enum class io_backend {
   /// cuCascade's native IO stack: uring for local paths, REST for @c s3:// URLs.
@@ -127,7 +138,7 @@ enum class io_backend {
   /// GPUDirect Storage: local files read into GPU memory with cuFile
   /// (@c sirius::io::gds::gds_ioctx).
   gds,
-  /// cuFile for local files (with POSIX fallback), REST for @c s3:// URLs.
+  /// cuFile for local files, REST for @c s3:// URLs.
   cufile,
 };
 
@@ -256,8 +267,10 @@ struct scan_manager_config {
   /// IO backend that serves managed reads.
   io_backend backend{io_backend::native};
 
-  /// Number of uring reactors for the local-disk IO path (each one worker thread
-  /// and one ring; each allocates its pinned staging at @c ioctx::start()).
+  /// Number of uring read reactors for the local-disk IO path, spread over the GPUs Sirius
+  /// reads into: `max(1, uring_n_reactors / #GPUs)` per GPU (each one worker thread and one
+  /// ring; each allocates its pinned staging at @c ioctx::start()).  Every GPU also gets one
+  /// write reactor, started by its first write.
   std::size_t uring_n_reactors{default_uring_n_reactors};
 
   /// Number of REST reactors for the S3/object-store IO path (each one worker
@@ -281,18 +294,17 @@ struct scan_manager_config {
   /// Allow DuckDB byte caching through sirius_httpfs; a startup policy captured per handle.
   bool httpfs_external_file_cache{false};
 
-  /// Engine-owned rank CPU boundary, sampled from the main-thread affinity and cgroup
+  /// Engine-owned process CPU boundary, sampled from the main-thread affinity and cgroup
   /// allowance at configuration resolution. Used by metadata and lazy I/O/control startup.
   std::vector<int> startup_cpus;
   /// Default CPU mask for lazy control/native workers, excluding reserved reactor CPUs.
   /// Independent of the metadata pool's explicit cpu_affinity override.
   std::vector<int> worker_startup_cpus;
 
-  /// Local cuFile reactors.  0 (the default) plans a pinned
-  /// group of @c cufile.reactors_per_device reactors for each GPU in
-  /// @c cufile.devices (see @ref resolved_cufile); a positive count runs one
-  /// flat, unpinned pool of that many reactors instead.
-  std::size_t cufile_n_reactors{0};
+  /// Read route of cuFile-backed Parquet scans (see @ref cufile_bulk_read_mode and
+  /// @ref reads_cufile_in_bulk).  YAML @c cufile_bulk_read: @c on | @c off (@c auto is
+  /// accepted as @c on).
+  cufile_bulk_read_mode cufile_bulk_read{cufile_bulk_read_mode::on};
 
   /// Scans the readahead scan manager may keep in flight, and the switch that
   /// runs it at all.  Unset (the default) defers to the caching configuration:
@@ -347,6 +359,13 @@ struct scan_manager_config {
   /// splits. Disabled by default.
   memory_prefetcher_config memory_prefetcher{};
 
+  /// Whether cuFile-backed Parquet scans take the bulk route (see @ref cufile_bulk_read).
+  /// Only meaningful with @c backend: cufile.
+  [[nodiscard]] bool reads_cufile_in_bulk() const noexcept
+  {
+    return cufile_bulk_read != cufile_bulk_read_mode::off;
+  }
+
   /// Refresh the knobs derived from @ref cache.
   void apply_cache_mode() noexcept
   {
@@ -371,8 +390,7 @@ struct scan_manager_config {
     out.uring_n_reactors = uring_n_reactors;
     out.rest_n_reactors  = rest_n_reactors;
 #ifdef CUCASCADE_HAS_CUFILE
-    out.cufile_n_reactors = cufile_n_reactors;
-    out.cufile            = cufile;
+    out.cufile = cufile;
 #endif
     out.uring        = uring;
     out.rest         = rest;
@@ -382,13 +400,14 @@ struct scan_manager_config {
     return out;
   }
 
-  /// The cuFile configuration the default cufile pool is built with: @ref cufile,
+  /// The cuFile configuration the default cufile context is built with: @ref cufile,
   /// with an empty @c devices list narrowed to @p gpu_ids (the GPUs Sirius reads
-  /// into), so the plan spawns reactors and reserves staging only on those.
+  /// into), so a reactor and its arena exist only on those.
   ///
-  /// @throws std::invalid_argument when @c cufile.devices names a GPU outside
-  ///         @p gpu_ids: its reactors and staging would serve no read, while reads
-  ///         into Sirius's GPU would have none.
+  /// @throws std::invalid_argument when @c cufile.devices is not @p gpu_ids (in any
+  ///         order): a GPU outside them would hold a reactor and arena that serve no
+  ///         read, and scans are placed on every one of them, while a device read on a
+  ///         GPU the context does not serve fails.
   [[nodiscard]] cucascade::io::cufile::config resolved_cufile(std::span<int const> gpu_ids) const
   {
     auto out = cufile;
@@ -400,6 +419,12 @@ struct scan_manager_config {
       if (std::ranges::find(gpu_ids, device) == gpu_ids.end()) {
         throw std::invalid_argument("'cufile.devices': GPU " + std::to_string(device) +
                                     " is not one Sirius reads into");
+      }
+    }
+    for (int const device : gpu_ids) {
+      if (std::ranges::find(out.devices, device) == out.devices.end()) {
+        throw std::invalid_argument("'cufile.devices': must list GPU " + std::to_string(device) +
+                                    " too: Sirius places scans on every GPU it reads into");
       }
     }
     return out;
@@ -455,28 +480,33 @@ inline int resolve_scan_manager_num_threads(scan_manager_config const& config, s
   return std::max(workers, static_cast<int>(domains));
 }
 
+/// Whether the cuFile arena @p cfg asks for ((read_slots_per_lane + 1) x lanes x lane_bytes
+/// bytes) is representable.
+[[nodiscard]] inline bool cufile_arena_fits(cucascade::io::cufile::config const& cfg) noexcept
+{
+  std::size_t slots = 0;
+  std::size_t bytes = 0;
+  return !__builtin_add_overflow(cfg.read_slots_per_lane, std::size_t{1}, &slots) &&
+         !__builtin_mul_overflow(slots, cfg.lanes, &slots) &&
+         !__builtin_mul_overflow(slots, cfg.lane_bytes, &bytes);
+}
+
 // Validate before any pool/reactor starts. Both defaults and explicit C++ overrides use this path.
 inline scan_manager_config validate_scan_manager_config(scan_manager_config config)
 {
   (void)config.preparation.resolve(config.thread_pool.num_threads);
-  if (config.cufile.max_inflight == 0) {
-    throw std::invalid_argument("'cufile.max_inflight': must be positive");
+  if (config.cufile.lanes == 0) { throw std::invalid_argument("'cufile.lanes': must be positive"); }
+  if (config.cufile.read_slots_per_lane == 0) {
+    throw std::invalid_argument("'cufile.read_slots_per_lane': must be positive");
   }
-  if (config.cufile.max_op_bytes < cucascade::io::IO_BLOCK_SIZE) {
-    throw std::invalid_argument("'cufile.max_op_bytes': must be at least 4 KiB");
+  if (config.cufile.lane_bytes == 0 ||
+      config.cufile.lane_bytes % cucascade::io::IO_BLOCK_SIZE != 0) {
+    throw std::invalid_argument("'cufile.lane_bytes': must be a positive multiple of 4 KiB");
   }
-  if (config.cufile.staging_piece_bytes == 0 ||
-      config.cufile.staging_piece_bytes % cucascade::io::IO_BLOCK_SIZE != 0) {
+  if (!cufile_arena_fits(config.cufile)) {
     throw std::invalid_argument(
-      "'cufile.staging_piece_bytes': must be a positive multiple of 4 KiB");
-  }
-  if (config.cufile.staging_slots_per_reactor == 0) {
-    throw std::invalid_argument("'cufile.staging_slots_per_reactor': must be positive");
-  }
-  if (!config.cufile.use_odirect &&
-      config.cufile.compat_mode == cucascade::io::cufile::compat::off) {
-    throw std::invalid_argument(
-      "'cufile.use_odirect': false conflicts with cufile.compat_mode=off");
+      "'cufile.read_slots_per_lane': the arena ((read_slots_per_lane + 1) x lanes x lane_bytes) "
+      "is larger than the address space");
   }
   return config;
 }

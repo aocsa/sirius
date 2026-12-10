@@ -63,6 +63,18 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
   /// range whose strings are several times longer than its batch's average still fits one.
   static constexpr std::size_t kMaxRunBytes = std::size_t{512} << 20;
 
+  struct range_size {
+    std::size_t rows   = 0;
+    std::size_t bytes  = 0;
+    std::size_t slices = 0;
+  };
+
+  [[nodiscard]] std::vector<range_size> get_range_sizes() const
+  {
+    std::lock_guard lock(_range_sizes_mutex);
+    return _range_sizes;
+  }
+
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
   {
     return sirius::OrderPreservationType::NO_ORDER;
@@ -111,6 +123,8 @@ class sirius_physical_sort_partition : public sirius_physical_operator {
   std::atomic<uint64_t> _tasks{0};
   std::atomic<uint64_t> _input_batches{0};
   std::atomic<uint64_t> _output_batches{0};
+  mutable std::mutex _range_sizes_mutex;
+  std::vector<range_size> _range_sizes;
 };
 
 }  // namespace op

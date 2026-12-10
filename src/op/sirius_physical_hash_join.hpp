@@ -286,8 +286,8 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   //! row ranges, so batches do not grow from join to join. The target is never below the size of
   //! the task's probe batch. 0 keeps one output batch per task. Set from
   //! operator_params::concat_batch_bytes at planning time, so a CONCAT after the join leaves the
-  //! batches as they are. A SINGLE join, a streamed RIGHT join and a join with a dictionary
-  //! column still emit one batch.
+  //! batches as they are. With 0, in a SINGLE join, with a dictionary column, or when
+  //! hash_partition_bytes is the smaller of the two, the output is cut at hash_partition_bytes.
   uint64_t max_output_batch_bytes = 0;
 
   void restrict_dynamic_filter_replicas(std::vector<int> const& admitted_gpu_ids)
@@ -425,11 +425,12 @@ class sirius_physical_hash_join : public sirius_physical_partition_consumer_oper
   /// nonempty until every partition has emitted its unmatched rows.
   [[nodiscard]] bool all_ports_empty() override;
 
-  /// STANDARD / MIXED_JOIN only. Re-poll both input ports for newly-arrived batch IDs, extend
-  /// `_cross`, enforce the non-INNER whole-side invariant (the must-be-whole side stays a single
-  /// concat-folded batch), and free every fully-consumed batch from its repository. Must be called
-  /// with op_state_mutex held. Returns the (probe_finished, build_finished) producer state so the
-  /// caller can reuse it without re-querying.
+  /// STANDARD / MIXED_JOIN only. Re-poll both input ports for newly-arrived batch IDs and each
+  /// side's per-partition completion, extend `_cross`, enforce the non-INNER whole-side invariant
+  /// (the must-be-whole side stays a single concat-folded batch), and free every fully-consumed
+  /// batch from its repository. Must be called with op_state_mutex held. Returns the
+  /// (probe_finished, build_finished) producer state so the caller can reuse it without
+  /// re-querying.
   std::pair<bool, bool> refresh_cross_schedule();
 
   /// Snapshot each partition's build state and per-partition data availability for the BUILD_PROBE

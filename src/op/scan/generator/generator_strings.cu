@@ -92,7 +92,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
                                              std::uint64_t seed,
                                              std::uint64_t batch_index,
                                              std::uint32_t column_index,
-                                             rmm::cuda_stream_view stream,
+                                             ::cuda::stream_ref stream,
                                              rmm::device_async_resource_ref mr)
 {
   // generate_batch has validated the column already; this guards direct callers.

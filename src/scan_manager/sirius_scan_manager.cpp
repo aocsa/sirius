@@ -62,10 +62,9 @@
 #include <cucascade/io/cache/fs_cache.hpp>
 #ifdef CUCASCADE_HAS_CUFILE
 #include <cucascade/io/cufile/cufile_ioctx.hpp>
-#include <cucascade/io/cufile/placement.hpp>
-#include <cucascade/io/cufile/platform.hpp>
-#include <cucascade/io/cufile/staging.hpp>
 #endif
+#include <rmm/cuda_device.hpp>
+
 #include <cucascade/io/io_context.hpp>
 #include <cucascade/io/rest/rest_ioctx.hpp>
 #include <cucascade/io/uring/uring_ioctx.hpp>
@@ -1425,13 +1424,14 @@ sirius_scan_manager::sirius_scan_manager(
                           ? resolved.startup_cpus
                           : cucascade::memory::intersect_cpu_affinity(pool_cpus, resolved.startup_cpus);
       if (pool_cpus.empty())
-        throw std::invalid_argument("scan workers have no CPUs within the rank boundary");
+        throw std::invalid_argument("scan workers have no CPUs within the process boundary");
       resolved.worker_startup_cpus = resolved.worker_startup_cpus.empty()
                                        ? resolved.startup_cpus
                                        : cucascade::memory::intersect_cpu_affinity(
                                            resolved.worker_startup_cpus, resolved.startup_cpus);
       if (resolved.worker_startup_cpus.empty())
-        throw std::invalid_argument("scan control workers have no CPUs within the rank boundary");
+        throw std::invalid_argument(
+          "scan control workers have no CPUs within the process boundary");
       return resolved;
     }()),
     _reservation_manager(reservation_manager),
@@ -1470,6 +1470,7 @@ sirius_scan_manager::sirius_scan_manager(
   // The configured local context is mandatory: uring for native, cuFile for
   // cufile.  The registry routes s3:// paths independently to the REST backend;
   // there is no catch-all backend for other URL schemes.
+
   //
   // The default ioctx is mandatory, so its failure is thrown rather than logged:
   // the cause is explained once, in the exception.
@@ -1478,12 +1479,11 @@ sirius_scan_manager::sirius_scan_manager(
 #ifdef CUCASCADE_HAS_CUFILE
     if (type == cucascade::io::io_context_type::cufile) {
       // The registry's noexcept factory discards construction exceptions. This
-      // configured local context is mandatory: build it with the factory's throwing
-      // twin so its actual failure reaches the caller.  It logs the pool plan (INFO)
-      // and the GDS setup problems it found (WARN) through the cuCascade log bridge.
+      // configured local context is mandatory: build it directly so its actual
+      // failure reaches the caller.
       try {
-        return cucascade::io::cufile::make_cufile_ioctx(
-          _config.cufile_n_reactors, _config.resolved_cufile(_topology_index->gpu_ids()));
+        return std::make_shared<cucascade::io::cufile::cufile_ioctx>(
+          _config.resolved_cufile(_topology_index->gpu_ids()));
       } catch (std::exception const& e) {
         throw std::runtime_error(std::string{"[sirius_scan_manager] failed to create cufile "
                                              "io_context: "} +
@@ -1503,8 +1503,8 @@ sirius_scan_manager::sirius_scan_manager(
     case scan_manager::io_backend::native:
       _io_ctx = make_default_ioctx(cucascade::io::io_context_type::uring);
       SIRIUS_LOG_DEBUG(
-        "[sirius_scan_manager] default io context: uring n_reactors={} slices_per_pass={} "
-        "range_batch_slices={}",
+        "[sirius_scan_manager] default io context: uring read reactors={} (over all GPUs, plus "
+        "a write reactor per GPU) slices_per_pass={} range_batch_slices={}",
         _config.uring_n_reactors,
         _config.uring.slices_per_pass,
         _config.uring.range_batch_slices);
@@ -1521,11 +1521,19 @@ sirius_scan_manager::sirius_scan_manager(
       break;
     case scan_manager::io_backend::cufile:
       _io_ctx = make_default_ioctx(cucascade::io::io_context_type::cufile);
-#ifdef CUCASCADE_HAS_CUFILE
       SIRIUS_LOG_DEBUG(
-        "[sirius_scan_manager] default io context: cufile n_reactors={}",
-        static_cast<cucascade::io::cufile::cufile_ioctx const&>(*_io_ctx).plan().total_reactors());
-#endif
+        "[sirius_scan_manager] default io context: cufile lanes={} lane_bytes={} (per GPU)",
+        _config.cufile.lanes,
+        _config.cufile.lane_bytes);
+      // cuCascade's cuFile backend does not ask for the bulk route (prefers_bulk_io is a
+      // compile-time false), but its lanes only coalesce the slices of one request: read
+      // each file's column chunks of a split in one vectored request unless configured off.
+      if (_config.reads_cufile_in_bulk()) {
+        _cufile_bulk_read = sirius::io::bulk_read_registration{*_io_ctx};
+        SIRIUS_LOG_INFO(
+          "[sirius_scan_manager] cuFile Parquet scans take the bulk route: one vectored read per "
+          "file per split");
+      }
       break;
   }
 
@@ -1565,35 +1573,6 @@ sirius_scan_manager::~sirius_scan_manager()
   // metadata-scan / sequencer task can still be reaching into the
   // cache via _io_ctx when we tear it down below.
   stop();
-#ifdef CUCASCADE_HAS_CUFILE
-  // Which path the cuFile reads took, once the readers have drained.  On a GDS
-  // host, device reads should land in the staged (or direct) counters; growing
-  // POSIX device bytes or cuFile failures mean GPUDirect Storage is not serving them.
-  if (auto const* cufile =
-        dynamic_cast<cucascade::io::cufile::cufile_ioctx const*>(_io_ctx.get())) {
-    try {
-      auto const s = cufile->stats();
-      SIRIUS_LOG_INFO(
-        "[sirius_scan_manager] cufile reads: staged {} ({} MiB, {} early, {} fused slices), "
-        "direct {} ({} MiB), "
-        "posix device {} ({} MiB), host {} ({} MiB), cufile failures {}, parked slices {}",
-        s.staged_reads,
-        s.staged_bytes >> 20,
-        s.early_staged_reads,
-        s.fused_slices,
-        s.direct_reads,
-        s.direct_bytes >> 20,
-        s.posix_device_reads,
-        s.posix_device_bytes >> 20,
-        s.host_reads,
-        s.host_bytes >> 20,
-        s.cufile_failures,
-        s.parked_slices);
-    } catch (...) {
-      // Diagnostics must not prevent shutdown during exception unwinding.
-    }
-  }
-#endif
   // Tear down the cache (which owns its buffer_pool).  shutdown_cache drains
   // in-flight IO before the pool is destroyed, so callbacks release their
   // chunks safely.
@@ -2783,11 +2762,9 @@ sirius_scan_manager::ioctx_failure sirius_scan_manager::explain_ioctx_failure(
     case cucascade::io::io_context_type::cufile:
       return {.cause =
                 "cuFile reader could not be constructed (requires cuCascade built with "
-                "CUCASCADE_HAS_CUFILE; check cufile_n_reactors, cufile.reactors_per_device, "
-                "cufile.devices, cufile.max_inflight, cufile.max_op_bytes, "
-                "cufile.staging_piece_bytes, cufile.use_odirect and cufile.compat_mode). "
-                "Direct reads require libcufile and a compatible GDS path; compat_mode=on "
-                "uses POSIX fallback without requiring GDS availability",
+                "CUCASCADE_HAS_CUFILE; check cufile.devices, cufile.lanes and "
+                "cufile.lane_bytes). It requires libcufile with an openable driver and a "
+                "usable io_uring",
               .by_configuration = false};
     case cucascade::io::io_context_type::s3rdma: break;
   }
@@ -3304,7 +3281,7 @@ std::vector<std::size_t> cache_entry_info::can_serve_with_columns(
     // Cached parquet batches have no per-row file provenance.
     if (p->has_requested_user_virtual_columns()) { return {}; }
     if (!matches_parquet_files(p->resolved_file_paths)) { return {}; }
-    return column_projection_for(p->column_ids);
+    return column_projection_for(p->column_ids, p->names);
   }
   if (auto const* d = dynamic_cast<op::scan::duckdb_native_ingestible_table_info const*>(&other)) {
     if (!matches_duckdb_table(d->catalog_name, d->schema_name, d->table_name, d->table_identity)) {
@@ -3377,6 +3354,23 @@ std::vector<std::size_t> cache_entry_info::column_projection_for(
     }
   }
   return column_superset_projection(column_ids, requested_ids);
+}
+
+std::vector<std::size_t> cache_entry_info::column_projection_for(
+  duckdb::vector<duckdb::ColumnIndex> const& requested_ids,
+  duckdb::vector<std::string> const& scan_names) const
+{
+  auto projection = column_projection_for(requested_ids);
+  // An empty projection is already a miss, and may hold an id that has no position to name.
+  if (projection.empty() || !table_name.empty()) { return projection; }
+  // A column without a recorded name, on either side, has the empty name.
+  auto const requested_names = aligned_column_names(scan_names, requested_ids);
+  for (std::size_t i = 0; i < projection.size(); ++i) {
+    auto const pinned =
+      projection[i] < names.size() ? std::string_view{names[projection[i]]} : std::string_view{};
+    if (pinned != requested_names[i]) { return {}; }
+  }
+  return projection;
 }
 
 namespace {
@@ -4543,9 +4537,10 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
       }
       // Serve-time defense: a malformed entry would end the cached batch stream
       // early (nullptr mid-stream reads as end-of-stream) and silently truncate
-      // the scan; validate up front so it throws here and the catch below falls
-      // back to the disk read instead.
+      // the scan; validate up front so it throws here and the catch below moves
+      // on to the next entry instead.
       validate_pinned_entry_for_serving(entry, cols);
+      if (_serve_probe) { _serve_probe(pinned_name); }
       // Zone-map survivor plan
       auto const filter_view =
         state.pruning_enabled ? extract_scan_filters(table_info) : scan_filter_view{};
@@ -4685,62 +4680,103 @@ std::optional<sirius_scan_manager::cached_assignment> sirius_scan_manager::try_m
                                    "' matched operator '" + std::to_string(op->get_operator_id()) +
                                    "' but cannot serve from the cache: ");
       }
+      // Another pinned entry may still serve the scan. The planner counted on one doing so when
+      // it used a fact proven at pin time, so the scan reads disk only when none can.
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}': {}",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next: {}",
+        pinned_name,
         op->get_operator_id(),
         e.what());
-      return std::nullopt;
     } catch (...) {
       if (mvcc_strict) { throw; }
       SIRIUS_LOG_ERROR(
-        "[sirius_scan_manager] error while trying to assign cached entries to "
-        "operator '{}'",
+        "[sirius_scan_manager] pinned entry '{}' cannot serve operator '{}', trying the next",
+        pinned_name,
         op->get_operator_id());
-      return std::nullopt;
     }
   }
   return std::nullopt;
 }
 
-void reserve_cufile_staging(scan_manager_config const& config,
-                            std::span<int const> gpu_ids,
-                            cucascade::memory::system_topology_info const& topology)
+void reserve_cufile_arenas(scan_manager_config const& config,
+                           std::span<int const> gpu_ids,
+                           bool spills_through_cufile,
+                           std::span<std::size_t const> pool_bytes)
 {
 #ifdef CUCASCADE_HAS_CUFILE
   namespace cufile = cucascade::io::cufile;
-  // Only a planned pool reserves its staging at start; a flat pool (a positive
-  // count) leases slots as its reactors first stage a read.
-  if (config.backend != io_backend::cufile || config.cufile_n_reactors != 0) { return; }
-  auto cfg        = config.resolved_cufile(gpu_ids);
-  auto const plan = cufile::plan_cufile_pool(cfg, &topology, cufile::probe_platform());
-  // The slot size the pool's reactors lease (make_cufile_ioctx applies the same
-  // piece size), so the pool's start() finds these slots instead of allocating more.
-  if (plan.staging_piece_bytes != 0) { cfg.staging_piece_bytes = plan.staging_piece_bytes; }
-  for (auto const& group : plan.groups) {
-    if (group.staging_slots == 0) { continue; }
-    cfg.max_staging_bytes_per_device = group.staging_cap_bytes;
-    auto const reserved = cufile::reserve_staging(group.device, group.staging_slots, cfg);
-    if (reserved < group.staging_slots) {
-      SIRIUS_LOG_WARN(
-        "[sirius_scan_manager] reserved only {} of {} cuFile staging slots on GPU {} ahead of its "
-        "memory pool; reactors without a slot read directly through cuFile's bounce buffers",
-        reserved,
-        group.staging_slots,
-        group.device);
-    } else {
+  if (config.backend == io_backend::cufile) {
+    // Mandatory: the scan context needs it.  Its shape is the scan's alone.
+    auto const cfg = config.resolved_cufile(gpu_ids);
+    for (int const gpu : cfg.devices) {
+      cufile::reserve_arena(gpu, cfg);
       SIRIUS_LOG_INFO(
-        "[sirius_scan_manager] reserved {} cuFile staging slots ({} MiB) on GPU {} ahead of its "
-        "memory pool",
-        reserved,
-        (reserved * cfg.staging_slot_bytes()) >> 20,
-        group.device);
+        "[sirius_scan_manager] reserved the cuFile arena on GPU {} ahead of its memory pool, for "
+        "scans: {} MiB outside RMM",
+        gpu,
+        cfg.arena_bytes() >> 20);
+    }
+  }
+  if (!spills_through_cufile) { return; }
+  // Optional: the DISK tier's shared cuFile context runs with cuCascade's defaults and takes the
+  // GPU's arena when it covers that shape (the scan's does with the default block).  Otherwise
+  // the GPU gets one arena covering both; when that cannot be allocated now, the first spill
+  // tries again and spills through io_uring if it fails too.
+  auto const spill = cucascade::io::io_config{}.cufile;
+  if (config.backend == io_backend::cufile &&
+      config.cufile.register_per_slot != spill.register_per_slot) {
+    // An arena covering both would be registered the spills' way, which the scan arena does not
+    // cover: its replacement would leave the scan context to allocate again after the pools.
+    SIRIUS_LOG_WARN(
+      "[sirius_scan_manager] cufile.register_per_slot differs from the DISK tier's cuFile context; "
+      "no arena is reserved for spills ahead of the memory pools (the first spill through cuFile "
+      "takes one, or spills through io_uring)");
+    return;
+  }
+  for (std::size_t i = 0; i < gpu_ids.size(); ++i) {
+    int const gpu = gpu_ids[i];
+    try {
+      // The spills' arena is only worth taking while the GPU's pool, primed with its whole
+      // capacity once the arenas are taken, still fits beside what taking it allocates: nothing
+      // when the GPU's arena (the scan's) covers the spills, else an arena covering both, which
+      // is allocated while the GPU still holds the scan's.
+      auto const needed = i < pool_bytes.size() ? cufile::arena_bytes_to_reserve(gpu, spill) : 0;
+      if (needed != 0) {
+        rmm::cuda_set_device_raii const device{rmm::cuda_device_id{gpu}};
+        auto const free = rmm::available_device_memory().first;
+        if (free < pool_bytes[i] || free - pool_bytes[i] < needed) {
+          SIRIUS_LOG_WARN(
+            "[sirius_scan_manager] no cuFile arena is reserved for spills on GPU {}: the {} MiB "
+            "it takes would leave {} MiB free, less than its memory pool's {} MiB (the GPU keeps "
+            "the arena it has; the first spill through cuFile tries again, and spills through "
+            "io_uring if that fails)",
+            gpu,
+            needed >> 20,
+            (free > needed ? free - needed : 0) >> 20,
+            pool_bytes[i] >> 20);
+          continue;
+        }
+      }
+      cufile::reserve_arena(gpu, spill);
+      SIRIUS_LOG_INFO(
+        "[sirius_scan_manager] the cuFile arena on GPU {} serves spills too (at least {} MiB "
+        "outside RMM)",
+        gpu,
+        spill.arena_bytes() >> 20);
+    } catch (std::exception const& e) {
+      SIRIUS_LOG_WARN(
+        "[sirius_scan_manager] cannot reserve a cuFile arena for spills on GPU {} ahead of its "
+        "memory pool ({}); the first spill through cuFile tries again, and spills through io_uring "
+        "if that fails",
+        gpu,
+        e.what());
     }
   }
 #else
   (void)config;
   (void)gpu_ids;
-  (void)topology;
+  (void)spills_through_cufile;
+  (void)pool_bytes;
 #endif
 }
 

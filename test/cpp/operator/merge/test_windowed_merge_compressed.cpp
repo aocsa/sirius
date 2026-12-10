@@ -51,7 +51,7 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -692,7 +692,7 @@ TEST_CASE("windowed_merger converts a compressed run once when its plan cannot b
       "input -> bitcomp\n";
     auto blob   = std::make_shared<sirius::compressed_device_blob>();
     blob->table = simpatico::compress_with_plan(sorted->view(), plan, fx.stream_ref(), fx.mr(), {});
-    fx.stream.synchronize();
+    fx.stream.sync();
     auto batch =
       cucascade::data_batch::make(sirius::get_next_batch_id(),
                                   std::make_unique<sirius::compressed_device_representation>(
@@ -859,7 +859,7 @@ TEST_CASE("windowed_merger reads compressed runs through 1024-row windows",
                                    const merge::merge_key_spec& key_spec,
                                    std::span<const std::uint8_t> truncated,
                                    cudf::size_type max_rows,
-                                   rmm::cuda_stream_view stream,
+                                   ::cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr) {
     ++rounds;
     for (auto const& window : windows) {
@@ -929,7 +929,7 @@ TEST_CASE("windowed_merger keeps the compressed readers' memory in the task's GP
   CHECK(runs.plans.ops.contains("dictionary"));
   auto const keys     = ascending_key();
   auto const expected = expected_full_sort(runs.runs, keys);
-  fx.stream.synchronize();
+  fx.stream.sync();
 
   // What the merge leaves allocated in the current device resource, the one a reader without a
   // scratch reservation uses.
@@ -966,6 +966,6 @@ TEST_CASE("windowed_merger keeps the compressed readers' memory in the task's GP
     chunks.clear();
   }
   // The merger is gone, and with it every window and reader state.
-  fx.stream.synchronize();
+  fx.stream.sync();
   CHECK(fx.gpu->get_available_memory() == available_before);
 }

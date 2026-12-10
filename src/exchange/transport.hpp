@@ -46,10 +46,10 @@ class memory_space;
 
 namespace sirius::exchange {
 
-/// A distributed query's number, the same on every rank, from 1; not a sirius::query_id_t window.
+/// A distributed query's number, the same on every worker, from 1; not a sirius::query_id_t window.
 using distributed_query_id = std::uint64_t;
 
-/// A stream id's bits above these number its query, the same on every rank.
+/// A stream id's bits above these number its query, the same on every worker.
 constexpr unsigned query_stream_bits = 20;
 
 [[nodiscard]] constexpr distributed_query_id query_of(stream_id stream) noexcept
@@ -79,9 +79,9 @@ constexpr distributed_query_id distributed_query_limit = distributed_query_id{1}
 }
 
 /**
- * @brief Moves batches between the ranks of an exchange, through a fabric.
+ * @brief Moves batches between the workers of an exchange, through a fabric.
  *
- * Senders call send() and close() from any thread. A batch for this rank is handed straight to
+ * Senders call send() and close() from any thread. A batch for this worker is handed straight to
  * on_batch(); one for a peer is staged frame by frame into the send ring and written into the
  * peer's receive ring.
  *
@@ -105,7 +105,7 @@ constexpr distributed_query_id distributed_query_limit = distributed_query_id{1}
  * stream's query here and on every peer.
  *
  * One engine thread drives the fabric and calls on_batch(), on_end() and on_error() for remote
- * senders; for this rank's own batches they run on the caller's thread.
+ * senders; for this worker's own batches they run on the caller's thread.
  */
 class transport {
  public:
@@ -115,12 +115,12 @@ class transport {
     /// @p batch is the batch's number among those of one stream from one sender: from 0 in send()
     /// order, or the number its send() gave.
     std::function<void(
-      stream_id, rank_t from, std::uint64_t batch, std::shared_ptr<cucascade::data_batch>)>
+      stream_id, worker_t from, std::uint64_t batch, std::shared_ptr<cucascade::data_batch>)>
       on_batch;
-    std::function<void(stream_id, rank_t from)> on_end;
+    std::function<void(stream_id, worker_t from)> on_end;
     std::function<void(std::exception_ptr)> on_error;
-    /// Rank @p from's run of query @p query failed with @p what.
-    std::function<void(distributed_query_id query, rank_t from, std::string what)> on_abort;
+    /// Worker @p from's run of query @p query failed with @p what.
+    std::function<void(distributed_query_id query, worker_t from, std::string what)> on_abort;
   };
 
   struct options {
@@ -136,10 +136,14 @@ class transport {
     /// Called on the engine thread, once per batch, when a batch of this many bytes finds no room
     /// on either tier. Must not block. Unset: the batch waits for room to appear.
     std::function<void(std::size_t bytes)> request_room;
+    /// Called on the engine thread about every tick_interval, whatever the traffic, with the
+    /// current time. Must not block; a throw fails the transport. Unset: no ticks.
+    std::function<void(std::chrono::steady_clock::time_point now)> on_tick;
+    std::chrono::milliseconds tick_interval{100};
   };
 
   /**
-   * @param fabric Its rank and world size are the transport's; its writes go between @p send and
+   * @param fabric Its worker and world size are the transport's; its writes go between @p send and
    *        @p recv, which it registered. All referenced objects must outlive the transport.
    *        Construct on the device of @p gpu: the engine thread it starts runs on the current one.
    * @param gpu Where received batches land first, and @p host (may be null) where they land when
@@ -177,33 +181,35 @@ class transport {
   transport(transport const&)            = delete;
   transport& operator=(transport const&) = delete;
 
-  [[nodiscard]] rank_t rank() const noexcept;
-  [[nodiscard]] rank_t world_size() const noexcept;
+  [[nodiscard]] worker_t worker() const noexcept;
+  [[nodiscard]] worker_t world_size() const noexcept;
 
-  /// Sends @p batch, on the GPU, to rank @p to on @p stream. Batches of one stream to one rank
+  /// Sends @p batch, on the GPU, to worker @p to on @p stream. Batches of one stream to one worker
   /// may be delivered in any order. A batch with no rows is dropped for a peer and not counted.
   /// With @p wait_for_room false the batch is queued at once, behind what is already queued, and
   /// counts toward options::max_queued_bytes: a sender that waits queues nothing more while the
   /// queue, with its batch, is over that. For a collective's table, which is worth less the
   /// later it arrives (a join's filter is for a scan that runs meanwhile); one unsliced batch
-  /// queued for every rank is pinned once.
+  /// queued for every worker is pinned once.
   /// @param number What on_batch() reports as the batch's number, for a sender whose batches have
   ///        an order other than its send() order; none: its place in send() order. A stream's
-  ///        sends to one rank give a number either all or never, and never the same one twice.
+  ///        sends to one worker give a number either all or never, and never the same one twice.
+  /// @throws sirius::internal_exception on mixed numbering or a repeated number, before delivery
+  ///         to this worker or publication to a peer.
   /// @throws the transport's error once it has failed.
   void send(stream_id stream,
-            rank_t to,
+            worker_t to,
             std::shared_ptr<cucascade::data_batch> batch,
             bool wait_for_room                  = true,
             std::optional<std::uint64_t> number = std::nullopt);
 
-  /// No more batches of @p stream to rank @p to. Call once per stream and rank, after its last
+  /// No more batches of @p stream to worker @p to. Call once per stream and worker, after its last
   /// send(): a second close, or a send after it, fails the transport on the peer. The stream's
   /// count of batches sent to @p to goes with it.
   /// @throws the transport's error once it has failed.
-  void close(stream_id stream, rank_t to);
+  void close(stream_id stream, worker_t to);
 
-  /// Tells every peer that this rank's run of @p query failed with @p what. Does nothing once the
+  /// Tells every peer that this worker's run of @p query failed with @p what. Does nothing once the
   /// transport has failed: its peers have heard of that.
   void abort(distributed_query_id query, std::string what);
 
@@ -212,10 +218,10 @@ class transport {
   /// callback may call it.
   void cancel(distributed_query_id query);
 
-  /// This rank retired every query from @p first to @p last: drops their cancellations.
+  /// Drops cancellations and sender numbering for retired queries from @p first through @p last.
   void forget(distributed_query_id first, distributed_query_id last);
 
-  /// Waits until this rank holds no batch it sent on a stream of @p query: the transport keeps a
+  /// Waits until this worker holds no batch it sent on a stream of @p query: the transport keeps a
   /// sent batch until its last frame is staged, or until it fails, and its memory may belong to
   /// the query.
   /// @return false after @p timeout.

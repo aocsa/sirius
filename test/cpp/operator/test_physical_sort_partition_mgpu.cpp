@@ -294,7 +294,7 @@ TEST_CASE("SORT_PARTITION cuts batches on every GPU at the boundaries SORT_SAMPL
   // (partition index, keys) of every slice, from both GPUs.
   std::vector<std::vector<std::int64_t>> rows_of_partition(partitions);
   auto partition_batch = [&](const std::shared_ptr<cucascade::data_batch>& batch,
-                             rmm::cuda_stream_view stream,
+                             ::cuda::stream_ref stream,
                              const std::vector<std::int64_t>& expected_keys) {
     auto output = partition_op.execute(sirius::op::pipelineable_operator_data({batch}), stream);
     auto const& slices = dynamic_cast<const sirius::op::sort_partition_output&>(*output);

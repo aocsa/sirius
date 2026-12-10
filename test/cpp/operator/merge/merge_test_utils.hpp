@@ -42,7 +42,7 @@
 #include <cudf/utilities/default_stream.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/cuda_stream_view.hpp>
+#include <cuda/stream>
 #include <rmm/resource_ref.hpp>
 
 #include <cuda_runtime.h>
@@ -85,7 +85,7 @@ namespace sirius::test::merge_utils {
 /// @p table with the exact null count of every column: the windows of a windowed merge report an
 /// upper bound, which libcudf algorithms do not accept.
 inline cudf::table_view with_exact_null_counts(const cudf::table_view& table,
-                                               rmm::cuda_stream_view stream)
+                                               ::cuda::stream_ref stream)
 {
   std::vector<cudf::column_view> columns;
   columns.reserve(static_cast<std::size_t>(table.num_columns()));
@@ -118,7 +118,7 @@ inline op::merge::bounded_merge_result reference_bounded_merge(
   const op::merge::merge_key_spec& keys,
   std::span<const std::uint8_t> truncated,
   cudf::size_type max_rows,
-  rmm::cuda_stream_view stream,
+  ::cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   const auto k = windows.size();
@@ -451,7 +451,7 @@ struct collected_sort {
  */
 inline collected_sort collect_full_sort(op::merge::windowed_merger& merger,
                                         std::span<const op::merge::merge_input_cursor> cursors,
-                                        rmm::cuda_stream_view stream,
+                                        ::cuda::stream_ref stream,
                                         rmm::device_async_resource_ref mr,
                                         op::merge::merge_round_stats* stats = nullptr,
                                         std::size_t max_calls               = 100000)
@@ -527,9 +527,9 @@ struct tiers_fixture {
   tiers_fixture& operator=(const tiers_fixture&) = delete;
 
   [[nodiscard]] ::cuda::stream_ref stream_ref() const { return ::cuda::stream_ref{stream.value()}; }
-  [[nodiscard]] rmm::cuda_stream_view stream_view() const
+  [[nodiscard]] ::cuda::stream_ref stream_view() const
   {
-    return rmm::cuda_stream_view{stream.value()};
+    return ::cuda::stream_ref{stream.value()};
   }
   [[nodiscard]] rmm::device_async_resource_ref mr() const
   {

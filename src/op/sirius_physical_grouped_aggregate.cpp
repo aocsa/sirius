@@ -278,7 +278,7 @@ sirius_physical_grouped_aggregate::drop_failed_complete_groups(
                                          expression_policy(),
                                          expression_evaluator::default_min_ast_size,
                                          like_swar_fastpath_enabled(),
-                                         like_cache());
+                                         expression_caches());
   auto const passes = std::move(evaluator.evaluate(view)->release()[0]);
   auto const bound  = cudf::contains(filter.row_group_bounds->view(), keys, stream, mr);
   auto keep         = cudf::binary_operation(passes->view(),

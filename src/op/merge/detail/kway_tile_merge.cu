@@ -372,11 +372,11 @@ void launch_tile_merge(View view,
                        cudf::size_type tile_rows,
                        std::int32_t* out_input,
                        cudf::size_type* out_row,
-                       rmm::cuda_stream_view stream)
+                       ::cuda::stream_ref stream)
 {
   tile_merge_kernel<View>
     <<<shape.blocks, static_cast<unsigned int>(shape.block_threads), shape.shared_bytes,
-       stream.value()>>>(view,
+       stream.get()>>>(view,
                          tile_coranks,
                          k,
                          padded_inputs,
@@ -399,7 +399,7 @@ void tile_merge_impl(const kway_key_comparator& cmp,
                      cudf::device_span<std::int32_t> out_input,
                      cudf::device_span<cudf::size_type> out_row,
                      std::int32_t requested_sub_tiles,
-                     rmm::cuda_stream_view stream)
+                     ::cuda::stream_ref stream)
 {
   const std::int32_t k = cmp.num_inputs();
   if (static_cast<std::size_t>(k) > kMaxKwayMergeInputs) {
@@ -465,7 +465,7 @@ void tile_merge(const kway_key_comparator& cmp,
                 cudf::size_type tile_rows,
                 cudf::device_span<std::int32_t> out_input,
                 cudf::device_span<cudf::size_type> out_row,
-                rmm::cuda_stream_view stream)
+                ::cuda::stream_ref stream)
 {
   tile_merge_impl(cmp, lengths, tile_coranks, target, tile_rows, out_input, out_row, 0, stream);
 }
@@ -478,7 +478,7 @@ void tile_merge_with_sub_tiles_for_test(const kway_key_comparator& cmp,
                                         cudf::device_span<std::int32_t> out_input,
                                         cudf::device_span<cudf::size_type> out_row,
                                         std::int32_t sub_tiles,
-                                        rmm::cuda_stream_view stream)
+                                        ::cuda::stream_ref stream)
 {
   tile_merge_impl(
     cmp, lengths, tile_coranks, target, tile_rows, out_input, out_row, sub_tiles, stream);
