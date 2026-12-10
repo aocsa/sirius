@@ -68,7 +68,7 @@ pattern of a `like` and the start and length of a `substring` are literals. A `s
 gives the characters of a String expression from a start, where the first character is 1, for a
 length: the first two of a phone number are its country code.
 
-An aggregate with keys and no measure gives the distinct keys. A measure is a count of rows, a
+An aggregate with keys and no measure gives the distinct keys, in any phase. A measure is a count of rows, a
 sum, an average, or with `AggregateFunction::min` and `AggregateFunction::max` the least and the
 greatest value of an Int64 or Float64 column. `AggregateFunction::count` counts the values of
 such a column that are not NULL: over a `case_()` whose other choice is
