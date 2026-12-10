@@ -473,8 +473,9 @@ typedef struct sirius_aggregate_state {
  * count under `<name>.count`.
  *
  * A node has states when it is a PARTIAL aggregate, which has one sirius_aggregate_state per
- * measure, or an exchange source whose port states them. Its key columns are the columns before
- * its state columns. No other node has states: a filter or a project node over one has none.
+ * measure, an exchange source whose port states them, or a top-N over a node that has states,
+ * whose rows are rows of its input. Its key columns are the columns before its state columns.
+ * No other node has states: a filter or a project node over one has none.
  *
  * SIRIUS_AGGREGATE_FINAL merges states into final values. Its input has states equal, in order,
  * to its measures: `measures[i].function` is the function of state i and `measures[i].column`

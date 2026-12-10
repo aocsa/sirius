@@ -29,7 +29,7 @@
 // - a source reads the partition that its process has in the target set;
 // - the ranks of an edge (plan::execution_bindings::edge_ranks) are the ranks of its target set;
 // - the states that cross an edge are those of the partial aggregate that the sending stage
-//   ends in, read from a stage file of the sender set;
+//   ends in, alone or under top-N nodes, read from a stage file of the sender set;
 // - a final measure that the files state "count_star" over the states of a count of values is
 //   that count.
 //
@@ -358,7 +358,8 @@ inline std::vector<sirius::AggregateState> states_of(yyjson_val* n, const sirius
 }
 
 /// The states that cross @p exchange, which the stage of @p sender_set sends on: those of the
-/// partial aggregate that the stage ends in, and none for a stage that ends in another node.
+/// partial aggregate that the stage ends in, alone or under top-N nodes, and none for a stage
+/// that ends in another node.
 inline const std::vector<sirius::AggregateState>& states_on(std::uint32_t exchange,
                                                             const std::string& sender_set,
                                                             query_stages& stages)
@@ -374,6 +375,10 @@ inline const std::vector<sirius::AggregateState>& states_on(std::uint32_t exchan
       continue;
     }
     auto* root = member(sender.root(), "root");
+    // A top-N keeps the states of the aggregate under it.
+    while (text(root, "op") == "top_n") {
+      root = member(root, "input");
+    }
     std::vector<sirius::AggregateState> states;
     if (text(root, "op") == "aggregate" && text(root, "phase") == "partial") {
       states = states_of(root, node(member(root, "input"), {file->second, sender_set, 0}, stages));

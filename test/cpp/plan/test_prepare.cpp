@@ -916,6 +916,54 @@ TEST_CASE("a final aggregate reduces a batch that holds a group more than once",
                                      .value()))) == rows{{"7"}});
 }
 
+TEST_CASE("a top-N over a partial aggregate sends its states to the final aggregate",
+          "[plan][lower_plan]")
+{
+  using namespace sirius;
+  engine one;
+  parquet_file const sales(one, "sales", "SELECT i % 7 AS k, i::DOUBLE AS v FROM range(70) t(i)");
+  auto const expected = rows_of(*one.answer("SELECT k, sum(v) FROM read_parquet('" + sales.path +
+                                            "') GROUP BY k ORDER BY k DESC LIMIT 3"));
+  REQUIRE(expected.size() == 3);
+
+  Field fields[]    = {{"k", DataType::int64, true}, {"v", DataType::float64, true}};
+  std::size_t key[] = {0};
+  Measure total[]   = {{AggregateFunction::sum, 1, "total"}};
+  SortKey largest[] = {{0, true}};
+  // Both ends state the states that cross the edge: a sink states no other than its input's.
+  Port sent{3};
+  sent.states      = {{AggregateFunction::sum, DataType::float64}};
+  auto const first = PlanNode::scan_parquet(sales.path, schema_of(fields))
+                       .value()
+                       .aggregate(AggregatePhase::partial, key, total)
+                       .value()
+                       .top_n(3, largest)
+                       .value();
+  auto const reader = plan_of(PlanNode::exchange_source(first.schema(), sent, 0)
+                                .value()
+                                .aggregate(AggregatePhase::final, key, total)
+                                .value()
+                                .top_n(3, largest)
+                                .value());
+
+  loopback_workers ranks(2, one.gpu());
+  one.in_transaction([&] {
+    auto read_spec   = spec_of(reader, bindings_of(ranks, 1, "first states", {}));
+    auto const query = read_spec.edges->query;
+    streaming_fragment merging(*one.con.context, std::move(read_spec));
+    merging.build();
+    streaming_fragment sending(*one.con.context,
+                               spec_of(plan_of(first.exchange_sink(sent).value()),
+                                       bindings_of(ranks, 0, "first states", {{3, {1}}})));
+    sending.build();
+    sending.run();
+    run_within_a_minute(merging, *ranks.all[1].service, query);
+    auto result = merging.take_result();
+    REQUIRE_FALSE(result->HasError());
+    CHECK(rows_of(*result) == expected);
+  });
+}
+
 TEST_CASE("a prepared plan sends through its port to the prepared plan that reads the edge",
           "[plan][lower_plan]")
 {

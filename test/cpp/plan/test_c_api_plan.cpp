@@ -2380,6 +2380,13 @@ TEST_CASE("C exchange ports carry the states of a partial aggregate to a final o
     described(owned(sirius_plan_exchange_sink(kept.get(), &unstated, &out, nullptr)))
       .starts_with("e0 = true\n"
                    "ExchangeSink edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4\n"));
+  // A top-N over a partial aggregate keeps its states: its rows are rows of the aggregate.
+  const sirius_sort_key by_key = {0, 0, 0};
+  auto first = owned(sirius_plan_top_n(partial.get(), 100, &by_key, 1, &out, nullptr));
+  CHECK(described(owned(sirius_plan_exchange_sink(first.get(), &stated, &out, nullptr)))
+          .starts_with("ExchangeSink edge=1 hash=murmur3 keys=[RainToday] partitions=2 senders=4 "
+                       "states=[count(*), sum(Int64), avg(Float64)]\n"
+                       "└─ TopN 100 [RainToday asc]\n"));
 
   // The states of a source fit its schema: its last columns have the types of the state
   // columns, in order.
