@@ -32,6 +32,7 @@
 
 #include <cucascade/memory/memory_space.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -327,17 +328,15 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
    * kernels on @p space 's device from any stream. The view stays valid until
    * clear_partition_boundaries().
    *
-   * Where equal keys are not split (split_equal_keys::no), SORT_PARTITION cuts a batch before the
-   * first row not less than each boundary, so rows that are equal on the boundary keys always land
-   * in the same range. A repeated boundary could then only yield an empty range, so repeats are
-   * removed and P counts distinct boundaries (unless removing them hits an error the task would
-   * retry on: then the repeats stay). The first range can still be empty, when the first boundary
-   * is the smallest key in the input.
+   * Without equal-key splitting, SORT_PARTITION cuts a batch before the first row not less than
+   * each boundary, so rows that are equal on the boundary keys always land in the same range. A
+   * repeated boundary could then only yield an empty range, so repeats are removed and P counts
+   * distinct boundaries (unless removing them hits an error the task would retry on: then the
+   * repeats stay). The first range can still be empty, when the first boundary is the smallest
+   * key in the input.
    *
-   * Where they are split, repeated boundaries stay. This operator's own boundaries come with
-   * get_equal_key_fractions(), the fraction of matching rows preceding each boundary, and
-   * repeats are then different cuts. A hook's boundaries have no fractions: SORT_PARTITION
-   * spreads the rows equal to a repeated boundary evenly over the ranges the repeats name.
+   * When splitting equal keys, get_equal_key_fractions() gives the fraction of matching rows
+   * preceding each boundary. Repeated boundaries are then different cuts and all of them stay.
    *
    * Must be called with @p space 's device current, after boundaries_computed() returned true and
    * only when get_num_partitions() > 1.
@@ -375,7 +374,8 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! @throws std::logic_error once the boundary task has been claimed.
   void set_cross_worker_boundaries(std::shared_ptr<cross_worker_sort_boundaries> hook,
                                    uint64_t sample_bytes = 0);
-  //! Whether rows equal to a boundary may be split across ranges. Fixed at construction.
+  //! Whether rows equal to a boundary may be split across ranges. Fixed at construction. A
+  //! cross-worker hook is asked for the same split inside this process's range.
   [[nodiscard]] op::split_equal_keys split_equal_keys() const noexcept { return _split_equal_keys; }
   //! The hook set by set_cross_worker_boundaries(), or null when this operator's sample stands
   //! alone.
@@ -425,6 +425,16 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
 
+  //! The row boundary @p i of @p parts is picked from, among @p rows rows that start at
+  //! @p first: first + i * rows / parts.
+  [[nodiscard]] static constexpr std::size_t evenly_spaced_row(std::size_t first,
+                                                               std::size_t rows,
+                                                               std::size_t i,
+                                                               std::size_t parts) noexcept
+  {
+    return first + std::min(rows * i / parts, rows - 1);
+  }
+
   //! Rows i * rows / parts of @p sorted for i in [1, parts), offset by @p first: parts - 1
   //! evenly spaced boundaries.
   static std::unique_ptr<cudf::table> evenly_spaced(cudf::table_view sorted,
@@ -433,6 +443,35 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
                                                     std::size_t parts,
                                                     ::cuda::stream_ref stream,
                                                     rmm::device_async_resource_ref mr);
+
+  //! The rows of a sorted table equal to one key: [first, past).
+  struct equal_key_run {
+    cudf::size_type first = 0;
+    cudf::size_type past  = 0;
+  };
+
+  //! For each row of @p keys, the rows of @p sorted equal to it.
+  static std::vector<equal_key_run> equal_key_runs(
+    cudf::table_view sorted,
+    cudf::table_view keys,
+    std::vector<cudf::order> const& column_order,
+    std::vector<cudf::null_order> const& null_precedence,
+    ::cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
+
+  //! For each of the @p boundaries evenly_spaced() picks with the same @p first, @p rows and
+  //! @p parts: how far through the rows equal to it the picked row sits, 0 for the first of them.
+  //! Only the rows of @p sorted in [first, first + rows) count.
+  static std::vector<double> equal_key_fractions(
+    cudf::table_view sorted,
+    cudf::size_type first,
+    cudf::size_type rows,
+    std::size_t parts,
+    cudf::table_view boundaries,
+    std::vector<cudf::order> const& column_order,
+    std::vector<cudf::null_order> const& null_precedence,
+    ::cuda::stream_ref stream,
+    rmm::device_async_resource_ref mr);
 
  private:
   //! Evenly spaced boundaries for @p num_parts partitions from this operator's own sorted
@@ -513,10 +552,11 @@ class sirius_physical_sort_sample : public sirius_physical_operator {
   //! process's sample.
   void set_shared_boundaries(cucascade::memory::memory_space& space, ::cuda::stream_ref stream);
 
-  //! Whether this operator's boundaries may carry equal-key fractions. A hook's never do.
+  //! Whether this operator's boundaries may carry equal-key fractions, its own or a cross-worker
+  //! hook's.
   [[nodiscard]] bool equal_key_fractions_enabled() const noexcept
   {
-    return _split_equal_keys == op::split_equal_keys::yes && _cross_worker_boundaries == nullptr;
+    return _split_equal_keys == op::split_equal_keys::yes;
   }
 
   [[nodiscard]] BoundaryState boundary_state() const noexcept

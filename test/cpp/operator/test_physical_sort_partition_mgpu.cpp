@@ -21,6 +21,7 @@
 #include "helper/type_conversions.hpp"
 #include "mgpu_test_utils.hpp"
 #include "operator_test_utils.hpp"
+#include "sort_range_test_utils.hpp"
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
@@ -285,6 +286,7 @@ TEST_CASE("SORT_PARTITION cuts batches on every GPU at the boundaries SORT_SAMPL
   sirius::op::sirius_physical_sort_sample sample_op(types,
                                                     make_orders(),
                                                     static_cast<std::size_t>(kSampleRows),
+                                                    sirius::op::split_equal_keys::no,
                                                     sample_bytes,
                                                     (sample_bytes + partitions - 1) / partitions);
   sirius::op::sirius_physical_sort_partition partition_op(
@@ -314,25 +316,28 @@ TEST_CASE("SORT_PARTITION cuts batches on every GPU at the boundaries SORT_SAMPL
 
   {
     rmm::cuda_set_device_raii on_gpu0{rmm::cuda_device_id{0}};
-    // Queue work on the boundary task's stream, as the merge of the sample batches and the
-    // other tasks of a busy GPU do in a query: what execute() queues runs after it.
-    rmm::device_buffer scratch(std::size_t{256} << 20, sample_stream->view());
+    ::cuda::stream_ref const sample_stream_ref{*sample_stream};
+    // As the pipeline before the sample does: the sorted batch gives its key rows.
+    sirius::test::sort_range::keep_key_rows(sample_op, {sample_batch}, sample_stream_ref);
+    // Queue work on the boundary task's stream, as the merge of the key rows and the other
+    // tasks of a busy GPU do in a query: what execute() queues runs after it.
+    rmm::device_buffer scratch(std::size_t{256} << 20, sample_stream_ref);
     for (int i = 0; i < 40; ++i) {
       REQUIRE(cudaMemsetAsync(scratch.data(), i, scratch.size(), sample_stream->value()) ==
               cudaSuccess);
     }
     (void)sample_op.execute(sirius::op::pipelineable_operator_data({sample_batch}),
-                            sample_stream->view());
+                            sample_stream_ref);
     REQUIRE(sample_op.boundaries_computed());
     REQUIRE(sample_op.get_num_partitions() == partitions);
 
     // At once, on GPU 1 ...
     {
       rmm::cuda_set_device_raii on_gpu1{rmm::cuda_device_id{1}};
-      partition_batch(batch1, stream1->view(), keys1);
+      partition_batch(batch1, ::cuda::stream_ref{*stream1}, keys1);
     }
     // ... and on GPU 0 on another stream.
-    partition_batch(batch0, other_stream0->view(), keys0);
+    partition_batch(batch0, ::cuda::stream_ref{*other_stream0}, keys0);
     REQUIRE(cudaStreamSynchronize(sample_stream->value()) == cudaSuccess);
   }
 
@@ -367,7 +372,8 @@ TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over tho
   auto* space = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
   REQUIRE(space != nullptr);
   rmm::cuda_set_device_raii on_gpu{rmm::cuda_device_id{0}};
-  rmm::cuda_stream stream;
+  rmm::cuda_stream owned_stream;
+  ::cuda::stream_ref const stream{owned_stream};
 
   auto make_orders = [] {
     duckdb::vector<duckdb::BoundOrderByNode> orders;
@@ -413,16 +419,17 @@ TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over tho
   sirius::op::sirius_physical_sort_sample sample_op(types,
                                                     make_orders(),
                                                     static_cast<std::size_t>(kSampleRows),
+                                                    sirius::op::split_equal_keys::yes,
                                                     sample_bytes,
                                                     (sample_bytes + kPartitions - 1) / kPartitions);
   sirius::op::sirius_physical_sort_partition partition_op(
     types, make_orders(), duckdb::vector<std::size_t>{0}, static_cast<std::size_t>(kSampleRows));
   partition_op.set_sample_op(&sample_op);
-  (void)sample_op.execute(sirius::op::pipelineable_operator_data({sample_batch}), stream.view());
+  sirius::test::sort_range::keep_key_rows(sample_op, {sample_batch}, stream);
+  (void)sample_op.execute(sirius::op::pipelineable_operator_data({sample_batch}), stream);
   REQUIRE(sample_op.get_num_partitions() == kPartitions);
 
-  auto output =
-    partition_op.execute(sirius::op::pipelineable_operator_data(batches), stream.view());
+  auto output      = partition_op.execute(sirius::op::pipelineable_operator_data(batches), stream);
   auto const& runs = dynamic_cast<const sirius::op::sort_partition_output&>(*output);
   REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
 
@@ -438,9 +445,10 @@ TEST_CASE("SORT_PARTITION spreads a key value that fills several ranges over tho
     seen.insert(seen.end(), keys.begin(), keys.end());
   }
   REQUIRE(seen == all_keys);
-  // Half of the rows share one key, which four boundaries repeat. Cut at its first row alone,
-  // one range would hold that half; spread, it fills three ranges of a sixth each.
-  CHECK(frequent_ranges == 3);
+  // Half of the rows share one key, which four boundaries repeat: at its first row, and a
+  // quarter, a half and three quarters of the way through it. Cut at its first row alone, one
+  // range would hold that half; split, it fills four ranges of an eighth each.
+  CHECK(frequent_ranges == 4);
   CHECK(largest <= all_keys.size() / 4);
 
   partition_op.on_finalize_operator();
@@ -462,7 +470,8 @@ TEST_CASE("SORT_PARTITION sorts the slices of several batches into one run per r
   auto* space = manager->get_memory_space(cucascade::memory::Tier::GPU, 0);
   REQUIRE(space != nullptr);
   rmm::cuda_set_device_raii on_gpu{rmm::cuda_device_id{0}};
-  rmm::cuda_stream stream;
+  rmm::cuda_stream owned_stream;
+  ::cuda::stream_ref const stream{owned_stream};
 
   auto make_orders = [] {
     duckdb::vector<duckdb::BoundOrderByNode> orders;
@@ -498,16 +507,17 @@ TEST_CASE("SORT_PARTITION sorts the slices of several batches into one run per r
   sirius::op::sirius_physical_sort_sample sample_op(types,
                                                     make_orders(),
                                                     static_cast<std::size_t>(kSampleRows),
+                                                    sirius::op::split_equal_keys::no,
                                                     sample_bytes,
                                                     (sample_bytes + partitions - 1) / partitions);
   sirius::op::sirius_physical_sort_partition partition_op(
     types, make_orders(), duckdb::vector<std::size_t>{0}, static_cast<std::size_t>(kSampleRows));
   partition_op.set_sample_op(&sample_op);
-  (void)sample_op.execute(sirius::op::pipelineable_operator_data({sample_batch}), stream.view());
+  sirius::test::sort_range::keep_key_rows(sample_op, {sample_batch}, stream);
+  (void)sample_op.execute(sirius::op::pipelineable_operator_data({sample_batch}), stream);
   REQUIRE(sample_op.get_num_partitions() == partitions);
 
-  auto output =
-    partition_op.execute(sirius::op::pipelineable_operator_data(batches), stream.view());
+  auto output      = partition_op.execute(sirius::op::pipelineable_operator_data(batches), stream);
   auto const& runs = dynamic_cast<const sirius::op::sort_partition_output&>(*output);
   REQUIRE(runs.get_data_batches().size() == runs.partitions.size());
   // One run per range, in range order: their concatenation is every input row, sorted.
