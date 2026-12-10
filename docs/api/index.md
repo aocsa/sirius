@@ -79,36 +79,34 @@ such a column that are not NULL: over a `case_()` whose other choice is
 `PlanNode::top_n()` keeps the first rows of that order, up to a limit. Both keep the node's
 columns.
 
-`PlanNode::hash_join()` joins a node, the probe side, with the node whose rows make the hash
-table. It is an inner join, or with `JoinType::left_semi` a left semi join: each probe row that
-has a match, one time, with the probe's columns only. With `JoinType::left` it is a left
-outer join: each probe row with each of its matches, or one time with NULL build columns if it
-has none. The build's columns are nullable in its output, and `Expression::is_null()` tells
-the rows without a match. With `JoinType::right_semi` it is a right semi join: each build row that
-has a match in the probe side, one time, with the build's columns only; the node still probes.
-With `JoinType::null_aware_left_anti` it is SQL's NOT IN: each probe row that has no match, with
-the probe's columns only, but no row at all if a build key is NULL, and no probe row whose key
-is NULL unless the build side has no row. It has one key, and each worker of its stage reads
-the whole build side, as a broadcast gives it. With `JoinType::right_anti` it is a right anti
-join: each build row that has no match in the probe side, with the build's columns only; the
-node still probes. With `JoinType::right` it is a right outer join: each build row with
-each of its matches, or one time with NULL probe columns if it has none; the probe's columns are
-nullable in its output, and the node still probes.
+`PlanNode::hash_join()` joins a node, the left input, with another, the right input, on equal
+keys. It is an inner join, or with `JoinType::left_semi` a left semi join: each left row that
+has a match, one time, with left's columns only. With `JoinType::left` it is a left outer
+join: each left row with each of its matches, or one time with NULL right columns if it has
+none. Right's columns are nullable in its output, and `Expression::is_null()` tells the rows
+without a match. With `JoinType::right_semi` it is a right semi join: each right row that has a
+match in left, one time, with right's columns only. With `JoinType::null_aware_left_anti` it is
+SQL's NOT IN: each left row that has no match, with left's columns only, but no row at all if a
+right key is NULL, and no left row whose key is NULL unless right has no row. It has one key,
+and it must read every row of right, not a part of them. With
+`JoinType::right_anti` it is a right anti join: each right row that has no match in left, with
+right's columns only. With `JoinType::right` it is a right outer join: each right row with each
+of its matches, or one time with NULL left columns if it has none; left's columns are nullable
+in its output.
 
-`PlanNode::nested_loop_join()` is an inner nested-loop join: each row of a node, the probe
-side, with each row of the build side, with the probe's columns, then the build's. It states no
-condition. One on the pairs is a `filter()` of the join, whose predicate reads the columns of
-both sides: a HAVING against a scalar subquery is the groups, each paired with the subquery's
-one row, under a filter. Each worker of its stage reads the whole build side, as a broadcast
-gives it, and the join builds no runtime filter.
+A `JoinBuildSide` names the input whose rows a join holds, a hash join in its hash table, while
+it reads the other: `JoinBuildSide::left`, `JoinBuildSide::right`, or `JoinBuildSide::auto_`,
+which leaves the choice to preparation. It changes neither the rows nor the columns of a join,
+and every join type takes each of the three. `PlanNode::input()` gives the left input of a
+join, `PlanNode::right_input()` its right input and `PlanNode::join_build_side()` the stated
+side.
 
-An inner or a left semi join can build runtime filters for the scans of its probe side;
-a left outer join, which keeps the probe rows without a match, builds none,
-and neither does a right semi, a right anti, a null-aware left anti or a right outer
-join. A
-`RuntimeFilter` is an id the host chooses and a column: in the `JoinOptions` of `hash_join()` a
-position in the key lists. The join's end
-states `FilterWait::never`. A filter can let extra rows through; the join still decides.
+`PlanNode::nested_loop_join()` is an inner nested-loop join: each row of a node, the left
+input, with each row of the right input, with left's columns, then right's. It states a build
+side and no condition. A condition on the pairs is a `filter()` of the join, whose predicate
+reads the columns of both inputs: a HAVING against a scalar subquery is the groups, each paired
+with the subquery's one row, under a filter. The join must read every row of the input it
+holds, not a part of them.
 
 ## More documentation
 
