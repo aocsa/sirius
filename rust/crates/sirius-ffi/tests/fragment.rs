@@ -182,7 +182,7 @@ fn result_fragment_matches_execute_substrait_result() {
     let _guard = gpu_lock();
     let dir = tempfile::tempdir().unwrap();
     let (plan, expected) = parquet_fixture(dir.path(), "t.parquet", 0..5);
-    let mut ctx = SiriusContext::new().expect("bring up sirius context");
+    let ctx = SiriusContext::new().expect("bring up sirius context");
 
     let direct = ctx
         .execute_substrait_result(&plan)

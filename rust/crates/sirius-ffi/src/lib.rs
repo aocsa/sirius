@@ -3,6 +3,13 @@
 //! This API remains supported while the public C API gains execution support.
 //! It requires a C++20 compiler and a matching Sirius C++ toolchain.
 //! Use `sirius` for the public C ABI configuration API.
+//!
+//! Two entry points:
+//!
+//! * [`SiriusContext`] — an initialized engine, constructed from defaults or a
+//!   YAML config file, able to execute a whole Substrait plan in one call.
+//! * [`Fragment`] — one plan fragment of a multi-fragment query, for driving a
+//!   distributed plan a piece at a time.
 
 // Retain this dependency so its native library link directives reach consumers.
 use sirius_sys as _;
@@ -10,7 +17,7 @@ use sirius_sys as _;
 /// Low-level C++ bridge, including object-store configuration.
 pub mod bridge;
 pub use bridge::{
-    Context, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
+    Context, ExchangeMode, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
     drop_object_store_prefix, make_context, make_context_from_config,
     make_context_from_config_with_object_store, make_object_store_config,
     object_store_config_for_uri,
@@ -38,20 +45,25 @@ struct FragmentPtr(UniquePtr<bridge::Fragment>);
 
 // SAFETY: the C++ `Fragment` has no thread affinity: `run()` and destruction may happen on a
 // thread other than `build()`'s. Every call into it, its destruction included, runs under the
-// lock of its `Engine`.
+// lock of its `Engine`, except `run()` and `wait()`: the C++ class lets a fragment run beside
+// the calls of its context and of the context's other fragments, and `&mut self` keeps the
+// fragment itself one thread's.
 unsafe impl Send for FragmentPtr {}
 
 /// One engine: the C++ context, and the lock that serializes every call into it and into the
 /// fragments made from it.
 ///
-/// The C++ API documents concurrent callers only for `build()`, `run()` and
-/// `execute_substrait`, so one thread at a time enters the C++ objects of an engine. That is
-/// what makes [`Fragment`] `Send` and [`SiriusContext`] `Send + Sync`.
+/// One thread at a time enters the C++ context, and the C++ fragments for every call but the
+/// two that block on a run. That is what makes [`Fragment`] `Send` and [`SiriusContext`]
+/// `Send + Sync`.
 ///
 /// Invariant: no safe item returns a reference to, a `Pin` of, or a raw pointer to the guarded
 /// `bridge::Context` or `bridge::Fragment`, and every C++ entry of a guarded object, its
-/// destruction included, goes through this lock. The raw items re-exported from [`bridge`]
-/// reach only contexts the caller creates, which are not `Send`.
+/// destruction included, goes through this lock. The exceptions are [`Fragment::run`] and
+/// [`Fragment::wait`], which block until a run is over: a fragment that reads an exchange waits
+/// there for a fragment that is built and started after it, so they cannot hold the lock. The
+/// raw items re-exported from [`bridge`] reach only contexts the caller creates, which are not
+/// `Send`.
 struct Engine {
     context: Mutex<ContextPtr>,
 }
@@ -92,7 +104,8 @@ impl Drop for Engine {
 ///
 /// A context can be shared between threads. Calls into one engine, from the context or
 /// from its fragments, currently run one at a time: a call waits while another is in progress.
-/// That is a limitation of this version of the binding, not a guarantee of its API.
+/// [`Fragment::run`] and [`Fragment::wait`] are the exceptions. That is a limitation of this
+/// version of the binding, not a guarantee of its API.
 pub struct SiriusContext {
     engine: Arc<Engine>,
 }
@@ -125,6 +138,30 @@ impl SiriusContext {
         })
     }
 
+    /// Bring up a host-planned context that is worker `worker` of a fixed world of engines.
+    /// `peers` is every worker's exchange listener as `host:port`, in worker order, the same on
+    /// every worker. With two or more peers this connects to all of them before it returns, so
+    /// start every worker's context together.
+    pub fn with_exchange(
+        path: Option<&Path>,
+        peers: &[String],
+        worker: u32,
+    ) -> Result<Self, Exception> {
+        let_cxx_string!(
+            config_path = path
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        let_cxx_string!(peer_list = peers.join(","));
+        Ok(Self {
+            engine: Engine::shared(bridge::make_context_with_exchange(
+                &config_path,
+                &peer_list,
+                worker,
+            )?),
+        })
+    }
+
     /// Execute a serialized Substrait plan on the GPU and return the result rows.
     ///
     /// `plan` is the protobuf-encoded `substrait::Plan`; its reads must be
@@ -136,15 +173,12 @@ impl SiriusContext {
     /// Arrow stream converts each batch using this context's client state, so the
     /// stream is drained while the context is alive; the returned batches own
     /// their buffers and are independent of the context's lifetime.
-    pub fn execute_substrait(&mut self, plan: &[u8]) -> Result<Vec<RecordBatch>, SiriusError> {
+    pub fn execute_substrait(&self, plan: &[u8]) -> Result<Vec<RecordBatch>, SiriusError> {
         Ok(self.execute_substrait_result(plan)?.batches)
     }
 
     /// Execute a serialized Substrait plan and retain its Arrow schema for empty results.
-    pub fn execute_substrait_result(
-        &mut self,
-        plan: &[u8],
-    ) -> Result<SubstraitResult, SiriusError> {
+    pub fn execute_substrait_result(&self, plan: &[u8]) -> Result<SubstraitResult, SiriusError> {
         // The engine writes a self-owning Arrow C Data Interface stream into
         // `stream`; the FFI takes its address as an integer (a `uintptr_t`).
         let mut stream = FFI_ArrowArrayStream::empty();
@@ -177,6 +211,50 @@ impl SiriusContext {
             engine: Arc::clone(&self.engine),
         })
     }
+
+    /// Stops query group `query` on this context (see [`Fragment::set_query_group`]) with
+    /// `reason`: each of its fragments ends, and its [`wait`](Fragment::wait) reports `reason`.
+    /// With `normal_end` the host has what it needed: a fragment this stops is cancelled, not
+    /// failed. Without it the exchange query of that number also fails on every worker. A query
+    /// with no fragment here yet is recorded as ended, and its fragments are refused.
+    pub fn cancel_query(
+        &self,
+        query: u64,
+        reason: &str,
+        normal_end: bool,
+    ) -> Result<(), SiriusError> {
+        let_cxx_string!(reason = reason);
+        let context = self.engine.lock();
+        context
+            .0
+            .cancel_query(query, &reason, normal_end)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// The host has finished with exchange query `query` on this worker, whether it succeeded or
+    /// was aborted: waits (up to a minute) for the batches this worker sent for it, then drops what
+    /// the exchange keeps for the query and whatever still arrives for it. Call it once every
+    /// fragment of the query on this worker has run; no fragment's own end does this.
+    pub fn end_exchange_query(&self, query: u64) -> Result<(), SiriusError> {
+        let mut context = self.engine.lock();
+        context
+            .0
+            .pin_mut()
+            .end_exchange_query(query)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Fail exchange query `query` on every worker with `reason`, so a fragment of it fails
+    /// instead of waiting for rows. A fragment whose `run` fails does this itself.
+    pub fn abort_exchange_query(&self, query: u64, reason: &str) -> Result<(), SiriusError> {
+        let_cxx_string!(reason = reason);
+        let mut context = self.engine.lock();
+        context
+            .0
+            .pin_mut()
+            .abort_exchange_query(query, &reason)
+            .map_err(SiriusError::Engine)
+    }
 }
 
 /// Collect a result stream. Call it under the engine's lock.
@@ -205,13 +283,16 @@ pub fn stream_view_name(stream_id: u64) -> String {
 /// fragments feed. Usage order: declare inputs and outputs, [`build`](Self::build),
 /// [`relay_from`](Self::relay_from) every sender, [`run`](Self::run), then drain through
 /// another fragment's `relay_from` or through [`result_to_arrow`](Self::result_to_arrow).
+/// A fragment on a context from [`SiriusContext::with_exchange`] can instead read its inputs
+/// from, and send its output to, the engine's exchange between workers.
 /// `sirius::ffi::Fragment` in `include/sirius/ffi.hpp` holds the contract of each call; a
 /// C++ exception is returned as an error.
 ///
 /// A fragment keeps its engine alive, so it may outlive its [`SiriusContext`], and it can be
-/// moved to another thread. Calls into one engine currently run one at a time: a call, or the
-/// drop of a fragment, waits while another fragment of that engine runs. That is a limitation of
-/// this version of the binding, not a guarantee of its API.
+/// moved to another thread. Calls into one engine currently run one at a time, except
+/// [`run`](Self::run) and [`wait`](Self::wait): any other call, or the drop of a fragment, waits
+/// while another such call of that engine is in progress. That is a limitation of this version
+/// of the binding, not a guarantee of its API.
 pub struct Fragment {
     inner: FragmentPtr,
     engine: Arc<Engine>,
@@ -298,6 +379,81 @@ impl Fragment {
             .map_err(SiriusError::Engine)
     }
 
+    /// The number of the query this fragment is part of, for its exchange edges: the same for
+    /// every fragment of the query on every worker, from 1 to 2^44 - 1. The context must come from
+    /// [`SiriusContext::with_exchange`].
+    pub fn set_exchange_query(&mut self, query: u64) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .set_exchange_query(query)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// The fragment's run is a member of its query's group on this context: the fragments of
+    /// one host query, which share one admission permit, one cancel, one deadline and one first
+    /// failure. The group's number is that of [`set_exchange_query`](Self::set_exchange_query).
+    /// `expected_members` fragments join it, and it stops `timeout_ms` after its first member
+    /// started (0: never). Every fragment of the query states the same two values.
+    pub fn set_query_group(
+        &mut self,
+        expected_members: u32,
+        timeout_ms: u64,
+    ) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .set_query_group(expected_members, timeout_ms)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Read input stream `stream_id` (its columns declared with
+    /// [`declare_input_column`](Self::declare_input_column)) from exchange `exchange_id` of the
+    /// fragment's query, which `sender_count` workers send on. `run` waits for all of them.
+    pub fn declare_exchange_input(
+        &mut self,
+        stream_id: u64,
+        exchange_id: u32,
+        sender_count: u32,
+    ) -> Result<(), SiriusError> {
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_exchange_input(stream_id, exchange_id, sender_count)
+            .map_err(SiriusError::Engine)
+    }
+
+    /// Send the fragment's output through exchange `exchange_id` of its query instead of to
+    /// output streams. `kHash` sends part `i` of a hash split on `key_columns` to
+    /// `target_workers[i]`, `kBroadcast` every row to every worker of `target_workers` (empty means
+    /// every worker, for both), and `kGather` every row to the one worker in `target_workers`.
+    pub fn declare_exchange_output(
+        &mut self,
+        exchange_id: u32,
+        mode: ExchangeMode,
+        key_columns: &[u32],
+        target_workers: &[u32],
+    ) -> Result<(), SiriusError> {
+        let to_cxx = |values: &[u32]| {
+            let mut out = cxx::CxxVector::<u32>::new();
+            for value in values {
+                out.pin_mut().push(*value);
+            }
+            out
+        };
+        let key_columns = to_cxx(key_columns);
+        let target_workers = to_cxx(target_workers);
+        let _engine = self.engine.lock();
+        self.inner
+            .0
+            .pin_mut()
+            .declare_exchange_output(exchange_id, mode, &key_columns, &target_workers)
+            .map_err(SiriusError::Engine)
+    }
+
     /// Lower and plan the protobuf-encoded `substrait::Plan` against the declared streams. A
     /// failed build leaves the fragment unbuilt, so it may be called again.
     pub fn build(&mut self, substrait_plan: &[u8]) -> Result<(), SiriusError> {
@@ -360,10 +516,26 @@ impl Fragment {
             .map_err(SiriusError::Engine)
     }
 
-    /// Execute the fragment and block until its pipelines finish. Every input must be closed
-    /// first. Runs once; after a failure, build a new fragment.
-    pub fn run(&mut self) -> Result<(), SiriusError> {
+    /// Start the fragment's run on a thread of the engine and return: it waits neither for
+    /// admission nor for rows.
+    pub fn start(&mut self) -> Result<(), SiriusError> {
         let _engine = self.engine.lock();
+        self.inner.0.pin_mut().start().map_err(SiriusError::Engine)
+    }
+
+    /// Block until the run that [`start`](Self::start) began is over. `Ok(false)`: it was
+    /// cancelled because the host ended its query normally. An error is the run's failure, or
+    /// the cause that stopped its query group.
+    pub fn wait(&mut self) -> Result<bool, SiriusError> {
+        // Not under the engine's lock: see `Engine`.
+        self.inner.0.pin_mut().wait().map_err(SiriusError::Engine)
+    }
+
+    /// Execute the fragment and block until its pipelines finish. Every input must be closed
+    /// first, except one read from the exchange. Runs once; after a failure, build a new
+    /// fragment.
+    pub fn run(&mut self) -> Result<(), SiriusError> {
+        // Not under the engine's lock: see `Engine`.
         self.inner.0.pin_mut().run().map_err(SiriusError::Engine)
     }
 
@@ -466,8 +638,9 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use parquet::arrow::ArrowWriter;
     use prost::Message;
+    use substrait::proto::{Plan, PlanRel, ReadRel, Rel, RelRoot, plan_rel, rel};
 
-    use super::{SiriusContext, SubstraitResult};
+    use super::{SiriusContext, SubstraitResult, stream_view_name};
 
     /// The engine keeps process-global GPU state, so at most one context may be
     /// live at a time; context-constructing tests hold this for their duration.
@@ -494,7 +667,6 @@ mod tests {
             FileFormat, ParquetReadOptions, PathType,
         };
         use substrait::proto::read_rel::{LocalFiles, ReadType};
-        use substrait::proto::{Plan, PlanRel, ReadRel, Rel, RelRoot, plan_rel, rel};
 
         let read = Rel {
             rel_type: Some(rel::RelType::Read(Box::new(ReadRel {
@@ -514,6 +686,52 @@ mod tests {
                 ..Default::default()
             }))),
         };
+        root_plan(read, names)
+    }
+
+    /// Encodes a plan that reads input stream `stream_id` as `(id BIGINT, name VARCHAR)`.
+    fn stream_read_plan(stream_id: u64) -> Vec<u8> {
+        use substrait::proto::read_rel::{NamedTable, ReadType};
+        use substrait::proto::r#type::{self, Kind, Nullability};
+        use substrait::proto::{NamedStruct, Type};
+
+        let nullability = Nullability::Nullable as i32;
+        let types = vec![
+            Type {
+                kind: Some(Kind::I64(r#type::I64 {
+                    type_variation_reference: 0,
+                    nullability,
+                })),
+            },
+            Type {
+                kind: Some(Kind::String(r#type::String {
+                    type_variation_reference: 0,
+                    nullability,
+                })),
+            },
+        ];
+        let names = vec!["id".to_string(), "name".to_string()];
+        let read = Rel {
+            rel_type: Some(rel::RelType::Read(Box::new(ReadRel {
+                base_schema: Some(NamedStruct {
+                    names: names.clone(),
+                    r#struct: Some(r#type::Struct {
+                        types,
+                        type_variation_reference: 0,
+                        nullability: Nullability::Required as i32,
+                    }),
+                }),
+                read_type: Some(ReadType::NamedTable(NamedTable {
+                    names: vec![stream_view_name(stream_id)],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }))),
+        };
+        root_plan(read, names)
+    }
+
+    fn root_plan(read: Rel, names: Vec<String>) -> Vec<u8> {
         Plan {
             relations: vec![PlanRel {
                 rel_type: Some(plan_rel::RelType::Root(RelRoot {
@@ -576,6 +794,21 @@ mod tests {
         rows
     }
 
+    /// Writes rows (1, "a"), (2, "b"), (3, "c") as `(id BIGINT, name VARCHAR)` parquet.
+    fn write_users_parquet(path: &Path) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let names: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![ids, names]).unwrap();
+        let file = std::fs::File::create(path).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
     /// End-to-end: execute a `local_files` parquet plan on the GPU and read the
     /// result rows back over the Arrow C Data Interface. Requires a GPU.
     #[test]
@@ -584,22 +817,9 @@ mod tests {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
 
-        // Write a tiny parquet fixture.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("users.parquet");
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("name", DataType::Utf8, false),
-        ]));
-        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
-        let names: ArrayRef = Arc::new(StringArray::from(vec!["a", "b", "c"]));
-        let batch = RecordBatch::try_new(schema.clone(), vec![ids, names]).unwrap();
-        {
-            let file = std::fs::File::create(&path).unwrap();
-            let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
-            writer.write(&batch).unwrap();
-            writer.close().unwrap();
-        }
+        write_users_parquet(&path);
 
         let plan = local_files_plan(
             path.to_str().unwrap(),
@@ -609,7 +829,7 @@ mod tests {
         // Execute twice on one context to verify standalone query state is reset,
         // then drop it before inspecting the returned owned results.
         let results = {
-            let mut ctx = SiriusContext::new().expect("bring up sirius context");
+            let ctx = SiriusContext::new().expect("bring up sirius context");
             vec![
                 ctx.execute_substrait_result(&plan)
                     .expect("execute first substrait plan"),
@@ -644,7 +864,7 @@ mod tests {
         let p = path.to_str().unwrap();
         let names = || vec!["id".to_string(), "name".to_string()];
 
-        let mut ctx = SiriusContext::new().expect("bring up sirius context");
+        let ctx = SiriusContext::new().expect("bring up sirius context");
         let whole = ctx
             .execute_substrait_result(&local_files_plan(p, names()))
             .expect("whole-file plan");
@@ -688,6 +908,75 @@ mod tests {
             .execute_substrait_result(&local_files_plan_ranged(&[(p, 10, 5)], names()))
             .expect("empty split plan");
         assert_eq!(rows(&empty).len(), 0);
+    }
+
+    /// A world of one: a receiver built here runs on another thread, where it waits for a
+    /// sender that is built and run after it. Requires a GPU.
+    #[test]
+    fn a_receiver_runs_on_another_thread_while_its_sender_is_built_and_run() {
+        let _guard = GPU_CONTEXT_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.parquet");
+        write_users_parquet(&path);
+        // Two permits: the receiver holds one while it waits for its sender. Small spaces, so
+        // the engine fits beside whatever else uses the GPU.
+        let config = dir.path().join("sirius.yaml");
+        let yaml = "sirius:
+  max_concurrent_queries: 2
+  topology:
+    num_gpus: 1
+  space:
+    gpu:
+      - device_id: 0
+        memory_capacity: 2147483648
+    host:
+      - numa_id: 0
+        memory_capacity: 4294967296
+";
+        std::fs::write(&config, yaml).unwrap();
+        let port = (28000..30000)
+            .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+            .expect("a free port");
+        let ctx = SiriusContext::with_exchange(Some(&config), &[format!("127.0.0.1:{port}")], 0)
+            .expect("bring up a world of one");
+
+        let mut receiver = ctx.fragment().unwrap();
+        receiver.set_exchange_query(1).unwrap();
+        receiver.declare_input_column(0, "id", "BIGINT").unwrap();
+        receiver.declare_input_column(0, "name", "VARCHAR").unwrap();
+        receiver.declare_exchange_input(0, 1, 1).unwrap();
+        receiver.build(&stream_read_plan(0)).unwrap();
+
+        let send = || -> Result<(), super::SiriusError> {
+            let mut sender = ctx.fragment()?;
+            sender.set_exchange_query(1)?;
+            sender.declare_exchange_output(1, super::ExchangeMode::kGather, &[], &[0])?;
+            sender.build(&local_files_plan(
+                path.to_str().unwrap(),
+                vec!["id".to_string(), "name".to_string()],
+            ))?;
+            sender.run()
+        };
+        let received = std::thread::scope(|scope| {
+            let received = scope.spawn(move || {
+                receiver.run().map_err(|err| err.to_string())?;
+                receiver.result_to_arrow().map_err(|err| err.to_string())
+            });
+            if let Err(err) = send() {
+                // So the receiver stops waiting and the test fails instead of hanging.
+                ctx.abort_exchange_query(1, "the sender failed").unwrap();
+                panic!("the sender failed: {err}");
+            }
+            received.join().unwrap()
+        })
+        .expect("run the receiver");
+        assert_eq!(
+            rows(&received),
+            [(1, "a"), (2, "b"), (3, "c")].map(|(id, name)| (id, name.to_string()))
+        );
+        ctx.end_exchange_query(1).unwrap();
     }
 
     /// A missing config file is rejected before any GPU work (`load_from_file`

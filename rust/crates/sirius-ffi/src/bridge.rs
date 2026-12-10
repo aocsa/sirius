@@ -23,6 +23,15 @@ mod ffi {
         kPresigned,
         kHeader,
     }
+    /// How a fragment's exchange output routes rows to workers (mirrors
+    /// `sirius::ffi::ExchangeMode`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    enum ExchangeMode {
+        kHash,
+        kGather,
+        kBroadcast,
+    }
 
     /// Named fields for building an [`ObjectStoreConfig`] snapshot; see the C++ struct for
     /// the meaning of each field. `Debug` redacts all seven text values; transport and
@@ -48,6 +57,7 @@ mod ffi {
         // declarations above against them instead of emitting a second definition.
         type Transport;
         type SigningMode;
+        type ExchangeMode;
 
         /// RAII handle to an initialized Sirius engine context.
         type Context;
@@ -60,6 +70,16 @@ mod ffi {
         /// `config_path`, owned by the returned `UniquePtr`. `config_path` binds
         /// to the C++ `const std::string&` parameter.
         fn make_context_from_config(config_path: &CxxString) -> Result<UniquePtr<Context>>;
+
+        /// Create a host-planned [`Context`] that is worker `worker` of a fixed world
+        /// of engines. `peers` is every worker's exchange listener as "host:port",
+        /// comma-separated in worker order. With two or more peers this connects
+        /// to all of them before it returns.
+        fn make_context_with_exchange(
+            config_path: &CxxString,
+            peers: &CxxString,
+            worker: u32,
+        ) -> Result<UniquePtr<Context>>;
 
         /// Execute a serialized Substrait plan on the GPU, writing the results
         /// into the Arrow C Data Interface stream at `out_stream_addr` — the
@@ -131,6 +151,26 @@ mod ffi {
             cfg: SharedPtr<ObjectStoreConfig>,
         ) -> Result<UniquePtr<Context>>;
 
+        /// Stop query group `query` on this context with `reason`.
+        fn cancel_query(
+            self: &Context,
+            query: u64,
+            reason: &CxxString,
+            normal_end: bool,
+        ) -> Result<()>;
+
+        /// The host has finished with exchange query `query` on this worker:
+        /// waits for its sends to drain, then drops what the exchange keeps
+        /// and what still arrives for it.
+        fn end_exchange_query(self: Pin<&mut Context>, query: u64) -> Result<()>;
+
+        /// Fail exchange query `query` on every worker with `reason`.
+        fn abort_exchange_query(
+            self: Pin<&mut Context>,
+            query: u64,
+            reason: &CxxString,
+        ) -> Result<()>;
+
         /// One plan fragment of a multi-fragment query, running on the [`Context`] it was made
         /// from. The contract of every member is documented on the C++ class.
         type Fragment;
@@ -177,6 +217,38 @@ mod ffi {
         /// Declare one hash-partition key column of a multi-output fragment.
         fn declare_output_hash_key(self: Pin<&mut Fragment>, column_index: u32) -> Result<()>;
 
+        /// The number of the query this fragment is part of, for its exchange
+        /// edges: the same for every fragment of the query on every worker.
+        fn set_exchange_query(self: Pin<&mut Fragment>, query: u64) -> Result<()>;
+
+        /// The fragment's run is a member of its query's group on this
+        /// context, which `expected_members` fragments join and which stops
+        /// `timeout_ms` after its first member started (0: never).
+        fn set_query_group(
+            self: Pin<&mut Fragment>,
+            expected_members: u32,
+            timeout_ms: u64,
+        ) -> Result<()>;
+
+        /// Read input stream `stream_id` from exchange `exchange_id` of the
+        /// fragment's query, which `sender_count` workers send on.
+        fn declare_exchange_input(
+            self: Pin<&mut Fragment>,
+            stream_id: u64,
+            exchange_id: u32,
+            sender_count: u32,
+        ) -> Result<()>;
+
+        /// Send the fragment's output through exchange `exchange_id` of its
+        /// query, routed by `mode` to `target_workers`.
+        fn declare_exchange_output(
+            self: Pin<&mut Fragment>,
+            exchange_id: u32,
+            mode: ExchangeMode,
+            key_columns: &CxxVector<u32>,
+            target_workers: &CxxVector<u32>,
+        ) -> Result<()>;
+
         /// Lower and plan the serialized Substrait plan against the declared streams. A failed
         /// build leaves the fragment unbuilt.
         fn build(self: Pin<&mut Fragment>, substrait_plan: &CxxString) -> Result<()>;
@@ -193,6 +265,13 @@ mod ffi {
         ) -> Result<usize>;
 
         fn close_input(self: Pin<&mut Fragment>, stream_id: u64, sender_id: u32) -> Result<()>;
+
+        /// Start the fragment's run on a thread of the engine, and return.
+        fn start(self: Pin<&mut Fragment>) -> Result<()>;
+
+        /// Block until the started run is over. False: it was cancelled at
+        /// a normal end of its query.
+        fn wait(self: Pin<&mut Fragment>) -> Result<bool>;
 
         /// Execute the fragment and block until its pipelines finish.
         fn run(self: Pin<&mut Fragment>) -> Result<()>;
@@ -233,10 +312,10 @@ impl std::fmt::Debug for ffi::ObjectStoreConfigArgs {
 }
 
 pub use ffi::{
-    Context, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
+    Context, ExchangeMode, ObjectStoreConfig, ObjectStoreConfigArgs, SigningMode, Transport,
     drop_object_store_prefix, make_context, make_context_from_config,
-    make_context_from_config_with_object_store, make_object_store_config,
-    object_store_config_for_uri, stream_view_name,
+    make_context_from_config_with_object_store, make_context_with_exchange,
+    make_object_store_config, object_store_config_for_uri, stream_view_name,
 };
 // A raw fragment keeps a reference to its context, so its constructor is not public: the safe
 // `crate::Fragment` is the only way to make one.

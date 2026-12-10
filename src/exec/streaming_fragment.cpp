@@ -534,9 +534,10 @@ std::size_t streaming_fragment::relay_from(streaming_fragment& source,
     throw sirius::invalid_input_exception(
       "streaming_fragment: relay_from() must run before this fragment's run()");
   }
-  if (&source._context != &_context) {
+  // Batches and their repositories belong to the engine, not to a connection.
+  if (&sirius_context_of(source._context) != &sirius_context_of(_context)) {
     throw sirius::invalid_input_exception(
-      "streaming_fragment: relay_from() requires both fragments to share a ClientContext");
+      "streaming_fragment: relay_from() requires both fragments to share a Sirius context");
   }
   if (source.is_result()) {
     throw sirius::invalid_input_exception(
