@@ -201,8 +201,9 @@ class streaming_fragment {
   void run();
 
   /// Move every parked batch on `source`'s output `source_stream_id` into this fragment's
-  /// input `input_stream_id`, then close `sender_id` on it. Checks schema, shared context,
-  /// sender, and phase (source ran, this fragment built but not run) before any data moves.
+  /// input `input_stream_id`, then close `sender_id` on it. Checks schema, shared engine (the
+  /// fragments may be on different connections of it), sender, and phase (source ran, this
+  /// fragment built but not run) before any data moves.
   /// @return number of batches moved.
   std::size_t relay_from(streaming_fragment& source,
                          stream_id_t source_stream_id,

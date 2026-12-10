@@ -630,8 +630,9 @@ duckdb::unique_ptr<duckdb::QueryResult> take_result();
 
 **Files:** `include/sirius/ffi.hpp`, `src/sirius_ffi.cpp`
 
-`Context` owns one engine (`duckdb::SiriusContext`), an embedded `duckdb::DuckDB` plus
-`Connection`, and a `stream_bind_catalog`, shared by every `Fragment` from `make_fragment()`.
+`Context` owns one engine (`duckdb::SiriusContext`) and an embedded `duckdb::DuckDB`, shared by
+every `Fragment` from `make_fragment()`, and one `Connection` for `execute_substrait`. Each
+`Fragment` owns a `Connection` of its own, with its own `stream_bind_catalog`. `Context::Impl::open_connection()` sets up both kinds alike.
 `Fragment` is a PIMPL around one `streaming_fragment` and keeps only its declarations; built, run,
 and result state, the relay checks, and output poisoning all live in `streaming_fragment`. No
 declared output means a result fragment, drained with `result_to_arrow()`.
@@ -644,8 +645,8 @@ build():  ┌─ in_transaction ────────────────
           │   declare inputs; plan source: create_stream_views(), lower_substrait()
           │   create_plan under the slot; erase the declared ids
           └───────────────────────────────────────────────────────────────────┘
-run():    ┌─ in_transaction ─ streaming_fragment::run() ───────────────────────┐
-          └───────────────────────────────────────────────────────────────────┘
+start():  BEGIN; streaming_fragment::start()
+wait():   streaming_fragment::wait(); COMMIT, or ROLLBACK after a failure
 ```
 
 - **One transaction each.** Type-name parsing, `CREATE VIEW`, lowering, and scans (which read
@@ -656,13 +657,48 @@ run():    ┌─ in_transaction ─ streaming_fragment::run() ──────
   rolls back and rethrows the original error, even if the rollback fails. Rolling back discards
   views a failed `build()` already created. The `streaming_fragment` is handed to `Fragment` only
   after the commit, so a failed FFI `build()` leaves the `Fragment` unbuilt and retryable.
-- **One transaction at a time per `Context`.** Fragments share the connection, and a second
-  `BEGIN` would fail and invalidate the open transaction. `in_transaction` holds the `Context`'s
-  `conn_mutex`, so concurrent `build()`, `run()`, and `execute_substrait` calls wait for each other.
+- **One transaction at a time per connection.** A second `BEGIN` on a connection would fail and
+  invalidate the open transaction, so `in_transaction` holds the connection's mutex. A `Fragment`
+  has its own connection and mutex: its `build()` and `run()` wait for each other only.
+  `execute_substrait` uses the `Context`'s connection and its `conn_mutex`.
 
-`run()` holds a query admission permit through execution and retirement. `build()` does not
-retain one. The FFI Context still serializes its connection; concurrent SQL admission does not
-establish a concurrent streaming producer/consumer contract.
+**Exchange edges.** `make_context_with_exchange()` creates a `Context` that is one worker of a
+world. On it, `Fragment::set_exchange_query()` gives the fragment its query number, and
+`declare_exchange_input()` and `declare_exchange_output()` declare its
+[exchange edges](#exchange-edges) on the exchange the `Context` is connected to.
+`Context::end_exchange_query()` ends a query on this worker, and `Context::abort_exchange_query()`
+fails one on every worker for a failure the host learns of elsewhere. Neither takes a connection's
+mutex, so neither waits for a run in progress. `Fragment::set_query_group()` makes a fragment a
+member of the [query group](#query-groups) of its exchange query; `Fragment::start()` and
+`wait()` are the engine's lifecycle, with the run's transaction opened by `start()` and ended by
+`wait()`; and
+`Context::cancel_query()` stops a group, as a failure or as a normal end. A host that uses groups
+needs neither `end_exchange_query()` nor a permit per fragment. A fragment's connection starts from the session
+options that `make_context_with_exchange()` set on the `Context`'s connection, so it plans as a
+host-planned worker of the same world. Each `build()` asks for the exchange through those options;
+a world of one connects at the first fragment that asks.
+
+### Concurrent fragments
+
+The fragments of one `Context` can be made, built and run at the same time on different threads,
+and beside `execute_substrait`. The case that needs it is a worker that runs both ends of an
+exchange: the receiver's `run()` waits for its senders, and a sender on the same `Context` is
+built and run meanwhile.
+
+- **`build()` takes no admission permit.** It plans with shared planning access, so it does not
+  wait for a fragment that runs.
+- **A run in a query group shares the group's permit.** The fragments of one query on the
+  worker run at once under one permit, whatever the limit, so the default limit of 1 runs one
+  query at a time however many fragments it has.
+- **A run outside a group holds a query admission permit of its own** through execution and
+  retirement, also while it waits for the senders of an exchange input.
+- **The limit is `sirius.max_concurrent_queries`**, 1 by default (see
+  [Concurrent SQL queries](concurrent-queries.md)). To run N queries, or N fragments outside a
+  group, at once, configure N or more, which requires `per_stream_reservation: false`.
+- **A run that finds no permit waits for one**, as a query does. Outside a group, with a limit
+  too small, a receiver holds its permit while the senders it waits for are never admitted.
+  Nothing detects this. `Context::abort_exchange_query()` fails the receiver, which gives its
+  permit back, and each sender then fails once it is admitted.
 
 ## Tests
 
@@ -678,7 +714,7 @@ establish a concurrent streaming producer/consumer contract.
 | `test/cpp/plan/test_stage_files.cpp` | `[.][stage_check]`, `[.][recorded_stages_nixl]` | Run by hand on a folder of stage files (`SIRIUS_STAGE_DIR`), which `test/cpp/plan/stages_from_description.py` writes from a plan stated by hand and `test/cpp/starrocks/stages_from_fragments.py` from the fragments of a StarRocks frontend. `stage_files.hpp` builds each stage as a plan: a worker set becomes the partition count, the sender count and the ranks of an edge, and the states that cross an edge are read from the stage that sends on it. `[stage_check]` builds every stage, compares the two ends of each exchange and prepares each worker's stages, without a run. `[recorded_stages_nixl]` is one worker of the query per process and GPU over NIXL: it adds its stages to a `plan::execution` in the order of the stage list, and the process with the output writes `result.tsv` |
 | `test/cpp/exec/test_query_group.cpp` | `[query_group]` | The group alone, over an admission monitor: one permit for all members, member permits that hold no slot, a member that joins an admitted group, the permit kept until the group is sealed, a group without a stated number of members that `seal()` ends, refused members, the first failure, a stop that wakes a waiting member, a normal end and what the registry remembers of it, a cancel before the first member, the deadline, groups admitted in turn |
 | `test/cpp/exec/test_streaming_fragment_group.cpp` | `[integration][streaming_fragment][query_group]` | `start()` and `wait()` of a fragment; two fragments of a group queued once behind another query; a cancel, a normal end and the deadline of a group; a fragment refused by an ended group |
-| `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait` |
+| `test/cpp/exec/test_sirius_ffi_embedder.cpp` | `[isolated_context][sirius_ffi]` | Public FFI with Substrait built in the test: leaf result, `relay_from` chain, builds before runs (one and two threads), `build()` and `run()` on different threads, drop after `build()`, a failed `build()`, a hash key on one output, concurrent `run()` and `execute_substrait`, exchange edges in a world of one with `end_exchange_query()` and `abort_exchange_query()`, the fragments of a query group under one permit, fragments of one `Context` at the same time (a receiver that runs while its sender is built and run, two builds of one stream id, two runs, a sender that waits for a permit), a result stream that outlives its `Fragment` |
 | `test/cpp/exec/test_sirius_ffi_fragment.cpp` | `[isolated_context][sirius_ffi]` | Rollback of a `build()` that fails while resolving input types |
 
 `[isolated_context]` tests bring up their own `SiriusContext` and GPU pools; the listener in
@@ -686,8 +722,8 @@ establish a concurrent streaming producer/consumer contract.
 
 ## Not yet ported
 
-`Fragment::run()` blocks until `sirius_engine::execute()` finishes, so fragments run
-store-and-forward and every input must be closed first. `relay_from()` only moves batches parked
-on a finished local source. Remote senders need `push_arrow`, `pull_arrow`, and `drained` on
-`sirius::ffi::Fragment`, plus non-blocking execution, tracked in
+`Fragment::start()` requires every in-process input closed, so fragments joined by in-process
+streams run store-and-forward. `relay_from()` only moves batches parked on a finished local
+source. An [exchange input](#exchange-edges) is the exception. Remote senders need `push_arrow`, `pull_arrow`, and `drained` on
+`sirius::ffi::Fragment`, tracked in
 [#1590](https://github.com/sirius-db/sirius/issues/1590).
