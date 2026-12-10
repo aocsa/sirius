@@ -1626,6 +1626,7 @@ TEST_CASE("sirius_physical_sort_sample sizes its share of the rows behind a rang
   REQUIRE(sample_op.get_next_task_hint()->hint == TaskCreationHint::READY);
   auto input = sample_op.get_next_task_input_data();
   REQUIRE(input != nullptr);
+  prepare(*input, *space);
   (void)sample_op.execute(*input, cudf::get_default_stream());
   REQUIRE(hook->num_parts.size() == 1);
   CHECK(hook->num_parts.front() == expected_parts);
