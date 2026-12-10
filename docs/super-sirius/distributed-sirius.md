@@ -240,19 +240,32 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 | `range` | by the key columns against world − 1 boundaries | Input batches sorted on the keys; each worker's rows are one sorted run, cut at `lower_bound` as `SORT_PARTITION` cuts |
 | `broadcast` | every row to every worker | |
 | `gather` | every row to one worker | With `ordered`, each batch travels under the position of the task output it came from |
-| `ghost` | to each other worker, the rows that its `RANGE BETWEEN p PRECEDING AND f FOLLOWING` frames reach; none to this worker | Input batches sorted on one ascending `BIGINT` key, inside this worker's range of a distributed sort; cut at `lower_bound` against that sort's boundaries, each moved by an offset |
+| `ghost` | to each other partition of a distributed sort, the rows of the input partition that its `RANGE BETWEEN p PRECEDING AND f FOLLOWING` frames reach, under a tag that names the partition and the side; none to the input's own partition | A task's input is one partition of the sort, as one batch at its `MERGE_SORT` position, sorted on one ascending `BIGINT` key; cut at `lower_bound` against the partitions' boundaries, each moved by an offset |
 
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
 
-`ghost` sends the rows a window needs from other workers when its partitions span them (#2953):
-after a distributed sort worker j owns the keys from boundary j − 1 to boundary j, so a lower
-worker sends it its rows with a key of at least boundary j − 1 less `preceding`, and a higher
-worker its rows with a key below boundary j plus `following`. No plan uses it yet
-(`distribute_plan()` has no `WINDOW` case), and it covers one ascending `BIGINT` key without NULLs
-with literal `RANGE` offsets. `ROWS` offsets need each worker's row count, which the boundaries do
-not give: the test "senders work out the ghost rows of a ROWS frame from all-gathered row counts"
-all-gathers the counts and sends with `exchange_service::send()`, without a sink mode.
+`ghost` sends the rows a window needs from other partitions of a distributed sort when its
+frames span them (#2953). `set_ghost_partitions()` gives the sink every partition in key order:
+partition g holds the keys from boundary g − 1 to boundary g, on worker `owners[g]`, as that
+worker's partition `positions[g]` (its `MERGE_SORT` position). So a partition below g sends it its
+rows with a key of at least boundary g − 1 less `preceding`, and a partition above g its rows with
+a key below boundary g plus `following`. The slice goes to `owners[g]`, which can be the sender's
+own worker: partitions of one worker exchange ghost rows on the same stream.
+
+Each slice travels under a `ghost_tag` (`src/exchange/ghost_tag.hpp`), which is the batch number
+that the transport already carries: the target partition's position (32 bits), the side (1 bit:
+the rows come before the target's keys, or after them), and the sender partition's position (31
+bits). One sender partition gives one target at most one slice on one side, so a sender never
+gives a worker the same number twice. The receiver reads from the number which of its tasks a
+segment is for, without a search on keys.
+
+No plan uses the mode yet (`distribute_plan()` has no `WINDOW` case), and no operator computes the
+partition table: the tests give it to the sink, where a plan would all-gather each worker's
+partition boundaries. It covers one ascending `BIGINT` key without NULLs with literal `RANGE`
+offsets. `ROWS` offsets need each partition's row count, which the boundaries do not give: the test
+"senders work out the ghost rows of a ROWS frame from all-gathered row counts" all-gathers the
+counts and sends with `exchange_service::send()`, without a sink mode.
 
 `EXCHANGE_SOURCE` starts a pipeline with what every expected sender sent:
 
@@ -263,6 +276,11 @@ all-gathers the counts and sends with `exchange_service::send()`, without a sink
 - **Ordered,** nothing is released until every sender has ended. Then everything goes out as one
   task, by worker and then batch number. Worker i holds the i-th range of the sort order, so this
   is the global order once each worker's batches are numbered in that worker's order (below).
+- **Ghost,** for a stream of `ghost` sinks, nothing is released until every sender has ended.
+  Then the segments of one target partition and side go out as one task, by sender worker and
+  then source partition, which is key order when worker i holds the i-th range. The task's
+  position is the tag of its segments without the source, so the task of the partition at that
+  position puts the rows before or after its own.
 - **Under `MERGE_AGGREGATE` or `MERGE_TOP_N`** the source ends its own pipeline, as a partial
   aggregate would, so the merge runs once over every worker's partials.
 - **A stream that brings nothing** still hands on one empty batch, shaped like the stream's
@@ -507,10 +525,10 @@ which every worker reads from the same shared storage, so 4 GPUs are no faster t
   above 1, other connections can run local queries alongside it (#2378).
 - **Unspillable buffers:** an unordered `EXCHANGE_SOURCE` queues arrivals in its port's
   repository, where they spill like any port's batches. Arrivals before the port is wired, an
-  ordered gather's batches, and batches held for a stream not yet attached stay outside any
-  repository and cannot spill. Exchange sinks' sends block once a worker's queued sends exceed
-  1 GiB (`transport::options::max_queued_bytes`; #2376); an all-gather's tables are queued over
-  it.
+  ordered gather's batches, a ghost source's segments, and batches held for a stream not yet
+  attached stay outside any repository and cannot spill. Exchange sinks' sends block once a
+  worker's queued sends exceed 1 GiB (`transport::options::max_queued_bytes`; #2376); an
+  all-gather's tables are queued over it.
 - **Blocking collectives:** `SORT_SAMPLE` and Bloom merges block a GPU worker thread until every
   worker's contribution arrives (#2375).
 - **Failures:** a query that fails on one worker (an error, an exhausted retry) is aborted on every
@@ -559,7 +577,7 @@ files on two GPU workers and compares each answer with DuckDB's: it needs no tes
 |---|---|
 | `[exchange][wire]`, `[exchange][batch_io]` | Headers and refusals; batches through 64 KiB to 1 MiB frames to the GPU and host |
 | `[exchange][transport]` | All-to-all on 3 and 4 workers over the loopback fabric; one credit per peer; writes of several frames; shuffled notifications; batch numbers given by the sender; no room; failed writes |
-| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0; ghost rows of `RANGE` and `ROWS` frames |
+| `[exchange][operators]` | Hash, range, broadcast, gather, ordered gather (by position when tasks finish out of order), early arrivals, hints, failure; NULL keys to every worker; `VALUES` on worker 0; ghost rows of `RANGE` and `ROWS` frames, tagged with the partition and side that need them |
 | `[exchange][byte_range]` | Byte spans tile every file exactly once across workers; one file split in two; balance by bytes |
 | `[exchange][collectives]` | All-gather; distributed `SORT_SAMPLE` on skewed and empty inputs; `SORT_SAMPLE` feeding a range exchange |
 | `[exchange][planner]` | The plan rewrite: where exchanges go, refusals, the plan-shape check, a worker whose planning fails |
