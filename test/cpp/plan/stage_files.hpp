@@ -29,7 +29,9 @@
 // - a source reads the partition that its process has in the target set;
 // - the ranks of an edge (plan::execution_bindings::edge_ranks) are the ranks of its target set;
 // - the states that cross an edge are those of the partial aggregate that the sending stage
-//   ends in, read from a stage file of the sender set.
+//   ends in, read from a stage file of the sender set;
+// - a final measure that the files state "count_star" over the states of a count of values is
+//   that count.
 //
 // A join's "runtime_filters" are runtime filter sinks on its build input, and a scan's are
 // runtime filter sources over it. A filter id is one of the stage file, or with
@@ -493,8 +495,20 @@ inline sirius::PlanNode node(yyjson_val* n, const stage_of& stage, query_stages&
                                                               {"final", AggregatePhase::final},
                                                               {"single", AggregatePhase::single}};
     auto const phase = phases.at(text(n, "phase"));
-    auto const keys  = positions(n, "keys");
-    auto const rows  = ok(input.aggregate(phase, keys, measures));
+    // The files state a count that merges as "count_star", whichever count its states are of.
+    // The plan API names the function of the state.
+    if (auto* source = member(n, "input");
+        phase == AggregatePhase::final && text(source, "op") == "exchange_source") {
+      auto const& states = stages.states.at(static_cast<std::uint32_t>(number(source, "exchange")));
+      for (std::size_t i = 0; i < measures.size() && i < states.size(); ++i) {
+        if (measures[i].function == AggregateFunction::count_star &&
+            states[i].function == AggregateFunction::count) {
+          measures[i].function = AggregateFunction::count;
+        }
+      }
+    }
+    auto const keys = positions(n, "keys");
+    auto const rows = ok(input.aggregate(phase, keys, measures));
     // A partial aggregate's "having" reads the aggregate's own columns.
     if (auto* having = yyjson_obj_get(n, "having")) {
       return ok(rows.having(expression(having, rows)));
