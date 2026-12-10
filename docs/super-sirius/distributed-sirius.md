@@ -244,6 +244,10 @@ check of every value. It writes `summary.md` with GB/s per phase next to raw NIX
 Finalizing the sink ends the stream to every worker that may receive it. A batch with no rows is
 neither routed nor sent, so a range exchange needs no boundaries when no worker has rows.
 
+With `targets`, a hash, range or broadcast sink sends to the listed workers only: part `i` of the
+split goes to `targets[i]`, and no other worker gets a row or an end. Without `targets` it sends to
+every worker.
+
 `EXCHANGE_SOURCE` starts a pipeline with what every expected sender sent:
 
 - **Hint chaining.** Its child sink's pipeline wires a port into it that carries no data. While
@@ -259,6 +263,9 @@ neither routed nor sent, so a range exchange needs no boundaries when no worker 
   that a gather does not target hands on none, since an aggregate there would make a row of
   nothing.
 - A failed exchange is the exception of the source's next task.
+- **A sender count.** `with_sender_count()` makes a source that knows how many workers send but
+  not which. It takes a batch from any worker and ends once that many workers have ended the
+  stream.
 
 `exchange_service` is one process's end of every exchange. It holds what arrives for a stream
 before the stream's source is planned, and replays it when the source attaches.
