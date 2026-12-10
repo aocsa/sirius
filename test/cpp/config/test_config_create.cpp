@@ -266,7 +266,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.footer_local", o.parquet_footer_statistics_max_local_reads)(
     "op.dense_bytes", o.dense_count_join_max_bytes)("op.dense_fraction",
                                                     o.dense_count_join_memory_fraction)(
-    "op.admission", o.admission_bytes_per_gpu)("op.var_bytes", o.avg_variable_column_bytes);
+    "op.admission", o.admission_bytes_per_gpu)("op.var_bytes", o.avg_variable_column_bytes)(
+    "op.having", o.enable_complete_group_having);
 
   auto const& tel = c.get_telemetry_config();
   d("tel.quent", tel.enable_quent)("tel.nvtx", tel.enable_nvtx)("tel.dir", tel.output_directory)(
@@ -638,6 +639,7 @@ TEST_CASE("every key of a configuration reaches its runtime field", "[config][co
   CHECK_FALSE(o.enable_partial_aggregate_below_join);
   CHECK(o.enable_subquery_key_carry);
   CHECK(o.enable_exists_from_aggregate);
+  CHECK_FALSE(o.enable_complete_group_having);
   CHECK(o.parquet_footer_statistics_max_remote_reads == 64);
   CHECK(o.parquet_footer_statistics_max_local_reads == -1);
   CHECK(o.admission_bytes_per_gpu == 4 * GiB);
