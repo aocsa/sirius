@@ -43,12 +43,13 @@ TEST_CASE("partition output metadata preserves sparse destinations through recon
           "[partition_exchange][unit]")
 {
   // Metadata only: null placeholders are never prepared or executed as batches.
-  routed_operator_data output({nullptr, nullptr}, {1, 4});
+  routed_operator_data output({nullptr, nullptr}, {1, 4}, std::nullopt, {7, 9});
   output.set_preferred_device_id(5);
   auto reconstructed = output.with_batches_preserving_rows({nullptr, nullptr});
   auto const* routed = dynamic_cast<routed_operator_data const*>(reconstructed.get());
   REQUIRE(routed);
   CHECK(routed->destinations() == std::vector<std::size_t>{1, 4});
+  CHECK(routed->numbers() == std::vector<std::uint64_t>{7, 9});
   CHECK(routed->get_preferred_device_id() == 5);
   CHECK_THROWS_AS(output.with_batches_preserving_rows({nullptr}), std::invalid_argument);
 }
