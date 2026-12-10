@@ -44,8 +44,8 @@ keeps that name from there on. No other column's name changes.
 
 A NESTLOOP_JOIN_NODE is an inner nested-loop join ("nested_loop_join"): each pair of a row of
 its first child, which probes, and a row of its second, which builds. Its output is its probe's
-columns, then its build's. It builds no runtime filter, so one that the plan gives it is left
-out with a note.
+columns, then its build's, named as an inner join names them. It builds no runtime filter, so one
+that the plan gives it is left out with a note.
 
 A scan is an HDFS_SCAN_NODE (an Iceberg table) or a FILE_SCAN_NODE (FILES()).
 A SELECT_NODE is a filter over its child.
@@ -692,6 +692,20 @@ def rename(node, index, name, where):
         node["columns"][index]["name"] = name
     else:
         die(f"{where}: a column of a {node['op']} cannot be named {name}")
+
+
+def unique_build_columns(probe_cols, build, build_cols, where):
+    """A join's build columns as its output has them: one that has the name of a probe column
+    is named with its slot id, in the project or the exchange source that brings it to the
+    join."""
+    taken = {c["name"] for c in probe_cols}
+    cols = copy.deepcopy(build_cols)
+    for i, c in enumerate(cols):
+        if c["name"] in taken:
+            note(where, f"build column {c['name']} is named with its slot id")
+            c["name"] = f"{c['name']}_{c['slot']}"
+            rename(build, i, c["name"], where)
+    return cols
 
 
 def ids_below(tree):
@@ -1371,12 +1385,7 @@ class Translator:
             out["runtime_filters"] = filters
         cols = [] if kind in ("right_semi", "right_anti") else copy.deepcopy(probe_cols)
         if kind not in ("left_semi", "null_aware_left_anti"):
-            taken = {c["name"] for c in cols}
-            for i, c in enumerate(copy.deepcopy(build_cols)):
-                if c["name"] in taken:
-                    note(where, f"build column {c['name']} is named with its slot id")
-                    c["name"] = f"{c['name']}_{c['slot']}"
-                    rename(build, i, c["name"], where)
+            for c in unique_build_columns(cols, build, build_cols, where):
                 c["nullable"] = c["nullable"] or kind == "left"
                 cols.append(c)
         if join.get("other_join_conjuncts"):
@@ -1412,7 +1421,8 @@ class Translator:
             die(f"{where}: a {join_op} is not supported")
         self.runtime_filters(node, join, "nested-loop", build_cols, [], [], where)
         out = {"op": "nested_loop_join", "probe": probe, "build": build}
-        cols = copy.deepcopy(probe_cols) + copy.deepcopy(build_cols)
+        cols = copy.deepcopy(probe_cols)
+        cols += unique_build_columns(cols, build, build_cols, where)
         if join.get("join_conjuncts"):
             note(where, "the join's condition is written as a filter above the join")
             out = self.filter(join["join_conjuncts"], out, cols, f"{where} join")
