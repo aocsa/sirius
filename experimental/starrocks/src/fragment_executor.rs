@@ -5,6 +5,7 @@
 //! rows leave there. A [`StubExecutor`] stands in for the GPU engine so the StarRocks dispatch
 //! and result-return plumbing can be exercised end to end without a build tree or a GPU.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
@@ -129,6 +130,26 @@ pub trait FragmentExecutor: std::fmt::Debug + Send + Sync {
     /// Stops the engine's query group `query` with `reason`. With `normal_end` the FE has what
     /// it needed, and a fragment this stops is cancelled, not failed.
     fn cancel_query(&self, _query: u64, _reason: &str, _normal_end: bool) {}
+
+    /// Typed mode: runs the stages that the stage folder `stage_dir` states for worker `worker`
+    /// as one execution named `execution_id`, the same on every CN, which stops after
+    /// `timeout_ms` (0: never). Blocks until the execution is over. Returns the rows of the
+    /// query's output when this worker has it, and nothing on a worker without it or when
+    /// [`cancel_execution`](Self::cancel_execution) ended the execution normally. The default
+    /// runs no typed plans.
+    fn run_stages(
+        &self,
+        _stage_dir: &Path,
+        _worker: u32,
+        _execution_id: &str,
+        _timeout_ms: u64,
+    ) -> Result<Option<FragmentResult>, String> {
+        Err("this executor runs no typed plans".to_string())
+    }
+
+    /// Typed mode: stops the execution named `execution_id` with `reason`, in this engine and,
+    /// unless `normal_end`, on every worker. Returns at once.
+    fn cancel_execution(&self, _execution_id: &str, _reason: &str, _normal_end: bool) {}
 
     /// Exchange mode: fails exchange query `query` on every worker with `reason`, so its fragments
     /// elsewhere fail instead of waiting for rows. Returns at once. The default has no exchange.

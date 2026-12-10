@@ -59,6 +59,7 @@ mod purged_queries;
 mod recent_queries;
 mod result_encoder;
 mod result_store;
+mod typed_mode;
 
 pub use brpc::BrpcServer;
 #[cfg(feature = "sirius-engine")]

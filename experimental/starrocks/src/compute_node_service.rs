@@ -21,6 +21,7 @@ use crate::proto::starrocks::{
 use crate::recent_queries::{self, ENDED_NORMALLY, QueryEnds, RecentQueries};
 use crate::result_encoder::{self, ThriftBinary};
 use crate::result_store::{FragmentInstanceId, ResultStore};
+use crate::typed_mode::TypedMode;
 use starrocks_plan_translator::{ExchangeInput, PlanTranslator, TranslatedPlan};
 use starrocks_thrift::{
     data_sinks::{TDataSinkType, TDataStreamSink, TPlanFragmentDestination, TResultSinkType},
@@ -78,6 +79,9 @@ pub(crate) struct SiriusComputeNodeService {
     /// Exchange mode, when the CN was started with exchange peers: fragments exchange through
     /// the engine's exchange.
     exchange: Option<Arc<ExchangeMode>>,
+    /// Typed mode, when the CN's exchange world was started with it: a query's fragments run
+    /// as typed plans instead of as Substrait.
+    typed: Option<Arc<TypedMode>>,
     /// Survey mode (`SIRIUS_CN_TRANSLATE_ONLY` is set): every fragment is accepted and
     /// translated, and none runs.
     translate_only: bool,
@@ -157,6 +161,7 @@ impl SiriusComputeNodeService {
             deadlines: Arc::default(),
             fragments_running: Arc::default(),
             exchange: None,
+            typed: None,
             translate_only: std::env::var_os("SIRIUS_CN_TRANSLATE_ONLY").is_some(),
             dump_dir: std::env::var("SIRIUS_CN_DUMP_FRAGMENTS")
                 .ok()
@@ -166,6 +171,18 @@ impl SiriusComputeNodeService {
 
     /// Puts the CN in exchange mode as a worker of `world`, when it has one.
     pub(crate) fn on_exchange(mut self, world: Option<ExchangeWorld>) -> Self {
+        self.typed =
+            world
+                .as_ref()
+                .and_then(ExchangeWorld::typed_plans)
+                .map(|(plans, translate)| {
+                    info!(
+                        plans = %plans.display(),
+                        translate = %translate.display(),
+                        "typed mode: fragments run as typed plans"
+                    );
+                    Arc::new(TypedMode::new(plans.clone(), translate.clone()))
+                });
         self.exchange = world.map(|world| {
             info!(
                 worker = world.worker(),
@@ -473,6 +490,13 @@ impl SiriusComputeNodeService {
             return Ok(());
         }
         if let Some(exchange) = &self.exchange {
+            // A fragment with no edge is a query of its own, which runs as outside typed mode.
+            if let Some(typed) = &self.typed
+                && (!Self::receiver_exchanges(&params)?.is_empty()
+                    || !Self::is_mysql_result_sink(&params)?)
+            {
+                return self.accept_typed(typed, exchange, &params);
+            }
             return self.accept_on_exchange(exchange, params, dump_seq);
         }
         let translated = self.translate_fragment_logged(&params, &[], dump_seq)?;
@@ -567,6 +591,115 @@ impl SiriusComputeNodeService {
             }
         }
         Ok(())
+    }
+
+    /// Typed mode: records `params`' fragment in its query's folder. The last fragment the FE
+    /// sends this CN starts a thread that waits for the query's stage files and runs this CN's
+    /// stages. The dispatch reply carries what fails before that; a later failure fails the
+    /// query, which the FE reads from `fetch_data`.
+    fn accept_typed(
+        &self,
+        typed: &Arc<TypedMode>,
+        exchange: &ExchangeMode,
+        params: &TExecPlanFragmentParams,
+    ) -> std::result::Result<(), String> {
+        let exec = params
+            .params
+            .as_ref()
+            .ok_or_else(|| "fragment is missing execution params".to_string())?;
+        let id = FragmentInstanceId::from(&exec.fragment_instance_id);
+        let query = FragmentInstanceId::from(&exec.query_id);
+        // The FE's count says when this CN has the query's last fragment.
+        let group = Self::query_group(params)?;
+        let returns_rows = Self::is_mysql_result_sink(params)?;
+        if returns_rows {
+            self.results.reserve(id, query);
+        }
+        let worker = exchange.world.worker();
+        let recorded = typed.record(
+            query,
+            worker,
+            group.expected_members,
+            params,
+            returns_rows.then_some(id),
+        )?;
+        info!(instance = %id, last = recorded.is_some(), "recorded a fragment in typed mode");
+        let Some(recorded) = recorded else {
+            return Ok(());
+        };
+
+        let workers = exchange.world.peers().len();
+        let (service, typed) = (self.clone(), Arc::clone(typed));
+        self.fragments_running.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new()
+            .name("typed-query".to_string())
+            .spawn(move || {
+                service.contain_panic(Some(query), || {
+                    let ran = service.run_typed(
+                        &typed,
+                        query,
+                        worker,
+                        workers,
+                        group.timeout_ms,
+                        recorded.result,
+                    );
+                    if let Err(err) = ran {
+                        warn!(error = %err, "a query in typed mode failed");
+                        service.fail_and_purge(query, &err);
+                    }
+                });
+                service.fragments_running.fetch_sub(1, Ordering::SeqCst);
+            });
+        spawned.map(drop).map_err(|err| {
+            self.fragments_running.fetch_sub(1, Ordering::SeqCst);
+            format!("cannot spawn a thread for the query's stages: {err}")
+        })
+    }
+
+    /// Typed mode: waits until every CN has recorded its fragments of `query` and one has
+    /// translated them, then runs this CN's stages as one execution of the engine. `result`,
+    /// the instance the FE fetches from this CN, gets the rows.
+    fn run_typed(
+        &self,
+        typed: &TypedMode,
+        query: FragmentInstanceId,
+        worker: u32,
+        workers: usize,
+        timeout_ms: u64,
+        result: Option<FragmentInstanceId>,
+    ) -> std::result::Result<(), String> {
+        let limit = match timeout_ms {
+            0 => RESULT_WAIT,
+            timeout_ms => Duration::from_millis(timeout_ms),
+        };
+        let stages = typed.stages(query, workers, limit)?;
+        let rows = self.executor.run_stages(
+            &stages,
+            worker,
+            &TypedMode::execution_id(query),
+            timeout_ms,
+        )?;
+        match (result, rows) {
+            (Some(id), Some(rows)) => {
+                let packets = result_encoder::MysqlResultEncoder::encode(
+                    &rows.batches,
+                    result_encoder::MAX_PACKET_BYTES,
+                )?;
+                self.results.insert(id, query, packets);
+                Ok(())
+            }
+            (None, None) => Ok(()),
+            // The execution was stopped when the query ended here: nobody fetches its rows.
+            (Some(_), None) if self.ends.cause(query).is_some() => Ok(()),
+            (Some(id), None) => Err(format!(
+                "typed mode: this CN's stages have no output for result instance {id}"
+            )),
+            (None, Some(_)) => Err(
+                "typed mode: this CN's stages have the query's output, but the FE sent it no \
+                 result fragment"
+                    .to_string(),
+            ),
+        }
     }
 
     /// Exchange mode: each exchange node of `receives` as the stream its fragment reads. Named by
@@ -900,7 +1033,12 @@ impl SiriusComputeNodeService {
         } else {
             info!(%query, reason = error, "ended a finished query on this CN");
         }
-        if self.exchange.is_some() {
+        if let Some(typed) = &self.typed {
+            typed.forget(query);
+            // The engine names a typed query's group and exchange query by its execution id.
+            self.executor
+                .cancel_execution(&TypedMode::execution_id(query), error, !failed);
+        } else if self.exchange.is_some() {
             // Stops the query's fragments that still run in the engine, whatever they wait for.
             self.executor
                 .cancel_query(exchange_query_number(query), error, !failed);
@@ -2374,6 +2512,228 @@ mod tests {
         fragments_done(&service);
         assert_eq!(*executor.ended.lock().unwrap(), [WEATHER_QUERY]);
         assert!(executor.aborted.lock().unwrap().is_empty());
+    }
+
+    /// Records the stage runs and the executions the service cancelled in typed mode.
+    #[derive(Debug, Default)]
+    struct StageRecorder {
+        /// The stage folder, worker, execution id and timeout of each run.
+        runs: Mutex<Vec<(PathBuf, u32, String, u64)>>,
+        /// The executions stopped: id, reason, and whether the query ended normally.
+        cancelled: Mutex<Vec<(String, String, bool)>>,
+    }
+
+    impl FragmentExecutor for StageRecorder {
+        fn execute(&self, translated: &TranslatedPlan) -> Result<FragmentResult, String> {
+            StubExecutor.execute(translated)
+        }
+
+        /// The worker whose stage folder holds a file `output` has the query's rows.
+        fn run_stages(
+            &self,
+            stage_dir: &std::path::Path,
+            worker: u32,
+            execution_id: &str,
+            timeout_ms: u64,
+        ) -> Result<Option<FragmentResult>, String> {
+            self.runs.lock().unwrap().push((
+                stage_dir.to_path_buf(),
+                worker,
+                execution_id.to_string(),
+                timeout_ms,
+            ));
+            let output = std::fs::read_to_string(stage_dir.join("output")).unwrap_or_default();
+            if output.trim() != worker.to_string() {
+                return Ok(None);
+            }
+            let plan = TranslatedPlan {
+                plan: Default::default(),
+                output_names: vec!["rows".to_string()],
+                output_partition_columns: None,
+                stream_inputs: Vec::new(),
+            };
+            StubExecutor.execute(&plan).map(Some)
+        }
+
+        fn cancel_execution(&self, execution_id: &str, reason: &str, normal_end: bool) {
+            self.cancelled.lock().unwrap().push((
+                execution_id.to_string(),
+                reason.to_string(),
+                normal_end,
+            ));
+        }
+    }
+
+    /// A translator for typed mode: a script that runs `body` with the query folder as `$1`.
+    fn translator(dir: &std::path::Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("translate.sh");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The CN at `brpc_port` of a two-CN machine in typed mode, with the shared folder `plans`.
+    fn typed_cn(
+        brpc_port: u16,
+        plans: &std::path::Path,
+        translate: &std::path::Path,
+    ) -> (SiriusComputeNodeService, Arc<StageRecorder>) {
+        let node = ComputeNodeConfig {
+            brpc_port,
+            ..ComputeNodeConfig::default()
+        };
+        let peers = |ports: [u16; 2]| ports.map(|port| format!("127.0.0.1:{port}")).to_vec();
+        let world = ExchangeWorld::from_flags(&peers([7000, 7001]), &peers([8060, 8160]), &node)
+            .unwrap()
+            .map(|world| {
+                world.with_typed_plans(Some((plans.to_path_buf(), translate.to_path_buf())))
+            });
+        let executor = Arc::new(StageRecorder::default());
+        let service = SiriusComputeNodeService::with_executor(executor.clone()).on_exchange(world);
+        (service, executor)
+    }
+
+    /// The weather-4cn leaf that cn3 got, as the only fragment the FE sends its CN.
+    fn lone_leaf() -> TExecPlanFragmentParams {
+        let mut leaf = weather("leaf-0");
+        leaf.params.as_mut().unwrap().instances_number = Some(1);
+        leaf
+    }
+
+    /// Dispatches `params` without waiting for what it starts: in typed mode a CN's last
+    /// fragment starts a thread that waits for the other CNs.
+    fn record_ok(service: &SiriusComputeNodeService, params: &TExecPlanFragmentParams) {
+        let status = dispatch(service, params);
+        assert_eq!(
+            status.status_code,
+            TStatusCode::OK.0,
+            "{:?}",
+            status.error_msgs
+        );
+    }
+
+    const WEATHER_EXECUTION: &str = "starrocks query 01a233c9-b718-7221-87e0-a4f64225fd69";
+
+    #[test]
+    fn the_cns_of_a_machine_record_a_query_translate_it_once_and_run_their_stages() {
+        let plans = tempfile::tempdir().unwrap();
+        // Worker 1 has the output. Each translation adds a line to `translated`.
+        let translate = translator(
+            plans.path(),
+            r#"mkdir "$1/stages" && echo '{}' > "$1/stages/query.json" && echo 1 > "$1/stages/output" && echo x >> "$1/translated""#,
+        );
+        let (cn0, runs0) = typed_cn(8060, plans.path(), &translate);
+        let (cn1, runs1) = typed_cn(8160, plans.path(), &translate);
+
+        for name in ["gather", "merge-1", "leaf-1"] {
+            record_ok(&cn1, &weather(name));
+        }
+        let query = plans.path().join("01a233c9-b718-7221-87e0-a4f64225fd69");
+        eventually("cn1 to mark the query complete", || {
+            query.join("cn1.complete").exists()
+        });
+        assert_eq!(std::fs::read_dir(query.join("cn1")).unwrap().count(), 3);
+        // Nothing is translated or run before every CN has its fragments.
+        assert!(!query.join("translate.lock").exists());
+        assert!(runs1.runs.lock().unwrap().is_empty());
+
+        record_ok(&cn0, &lone_leaf());
+        fragments_done(&cn0);
+        fragments_done(&cn1);
+        assert_eq!(
+            std::fs::read_to_string(query.join("translated")).unwrap(),
+            "x\n",
+            "one CN translates"
+        );
+        // Each CN runs its own stages of the one folder under the one execution id, with the
+        // FE's query timeout.
+        let stages = query.join("stages");
+        let timeout_ms = SiriusComputeNodeService::query_group(&weather("gather"))
+            .unwrap()
+            .timeout_ms;
+        let run = |worker| {
+            vec![(
+                stages.clone(),
+                worker,
+                WEATHER_EXECUTION.to_string(),
+                timeout_ms,
+            )]
+        };
+        assert_eq!(*runs0.runs.lock().unwrap(), run(0));
+        assert_eq!(*runs1.runs.lock().unwrap(), run(1));
+
+        // The gather's rows reach the FE from cn1.
+        let rows = route(
+            &cn1,
+            methods::FETCH_DATA,
+            fetch_request(WEATHER_QUERY_HI, WEATHER_QUERY_LO + 1),
+            Vec::new(),
+        );
+        let reply = PFetchDataResult::decode(rows.body.as_slice()).unwrap();
+        assert_eq!(reply.status.status_code, TStatusCode::OK.0);
+        let batch =
+            SiriusComputeNodeService::deserialize_binary::<TResultBatch>(&rows.attachment).unwrap();
+        assert_eq!(batch.rows.len(), 1);
+        assert!(runs0.cancelled.lock().unwrap().is_empty());
+        assert!(runs1.cancelled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_translation_that_fails_fails_the_query_on_every_cn_with_the_tools_message() {
+        let plans = tempfile::tempdir().unwrap();
+        let translate = translator(
+            plans.path(),
+            "echo 'stages_from_fragments: error: no such node' >&2; exit 1",
+        );
+        let (cn0, runs0) = typed_cn(8060, plans.path(), &translate);
+        let (cn1, runs1) = typed_cn(8160, plans.path(), &translate);
+        for name in ["gather", "merge-1", "leaf-1"] {
+            record_ok(&cn1, &weather(name));
+        }
+        record_ok(&cn0, &lone_leaf());
+        fragments_done(&cn0);
+        fragments_done(&cn1);
+
+        let error = fetch_error(&cn1, WEATHER_QUERY_HI, WEATHER_QUERY_LO + 1);
+        assert!(
+            error.contains("stages_from_fragments: error: no such node"),
+            "{error}"
+        );
+        for runs in [&runs0, &runs1] {
+            assert!(runs.runs.lock().unwrap().is_empty());
+            // The query fails in the engine by its execution id, not as a normal end.
+            let cancelled = runs.cancelled.lock().unwrap().clone();
+            let [(execution, reason, normal_end)] = cancelled.as_slice() else {
+                panic!("one cancel: {cancelled:?}");
+            };
+            assert_eq!(execution, WEATHER_EXECUTION);
+            assert!(reason.contains("no such node"), "{reason}");
+            assert!(!normal_end);
+        }
+    }
+
+    #[test]
+    fn a_query_of_which_one_cn_gets_no_fragment_fails_at_its_timeout() {
+        let plans = tempfile::tempdir().unwrap();
+        let translate = translator(plans.path(), "exit 1");
+        let (cn1, runs1) = typed_cn(8160, plans.path(), &translate);
+        for name in ["gather", "merge-1", "leaf-1"] {
+            record_ok(&cn1, &with_timeout(weather(name), 1));
+        }
+        fragments_done(&cn1);
+        let error = fetch_error(&cn1, WEATHER_QUERY_HI, WEATHER_QUERY_LO + 1);
+        assert!(
+            error.contains("CN 0 did not get its fragments") || error.contains("timed out"),
+            "{error}"
+        );
+        assert!(runs1.runs.lock().unwrap().is_empty());
+        assert!(
+            !plans
+                .path()
+                .join("01a233c9-b718-7221-87e0-a4f64225fd69/translate.lock")
+                .exists()
+        );
     }
 
     #[test]
