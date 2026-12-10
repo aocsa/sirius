@@ -211,6 +211,14 @@ node (sirius_plan_project()), a CASE between two expressions (sirius_expression_
 inner, left semi, left outer, right semi, right anti, null-aware left anti or right outer hash join of a left and a right input (sirius_plan_hash_join(), SIRIUS_JOIN_INNER, SIRIUS_JOIN_LEFT_SEMI, SIRIUS_JOIN_LEFT, whose output has NULL right columns for a left row without a match, SIRIUS_JOIN_RIGHT_SEMI, whose output is each right row that has a match in left, one time, SIRIUS_JOIN_RIGHT_ANTI, whose output is each right row that has none, SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI, SQL's NOT IN, whose output is each left row without a match in right, or no row if a right key is NULL, and SIRIUS_JOIN_RIGHT, whose output has NULL left columns for a right row without a match), an inner nested-loop join, each pair of a left row and a right row, whose condition is a filter over it (sirius_plan_nested_loop_join()), the build side of either join, the input whose rows it holds (sirius_join_build_side: SIRIUS_JOIN_BUILD_LEFT, SIRIUS_JOIN_BUILD_RIGHT, or SIRIUS_JOIN_BUILD_AUTO, which leaves the choice to preparation), a sort (sirius_plan_sort()), the first rows of an order (sirius_plan_top_n(), which takes the limit and then the keys) and an aggregation, with or without keys
 (sirius_plan_aggregate(), in one phase, SIRIUS_AGGREGATE_SINGLE, or as a SIRIUS_AGGREGATE_PARTIAL that computes the state of each measure and a SIRIUS_AGGREGATE_FINAL that merges those states: a count of rows or of the values of a column that are not NULL, sum, avg, min and max, or keys and no measure for the distinct keys).
 
+Five further factories state what an engine may do with a node, and each takes the node it
+adds to: a predicate that a split scan applies itself (sirius_plan_scan_predicate()), the HAVING
+of the query on a PARTIAL aggregate (sirius_plan_aggregate_having()), a hash join that returns
+each right key with the count of its matches (sirius_plan_hash_join_count()), an exchange source
+that shares its partition with other sources of its process
+(sirius_plan_exchange_source_shared()), and a runtime filter sink that merges its filter across
+the processes of an execution (sirius_plan_runtime_filter_sink_merge(), sirius_filter_merge).
+
 Plan nodes and expression trees currently support up to 256 levels. Unknown type
 and comparison identifiers, mismatched scopes, invalid schemas, and unsupported
 construction operations return SIRIUS_INVALID_ARGUMENT. Plans do not yet have a

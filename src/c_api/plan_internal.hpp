@@ -107,9 +107,15 @@ struct split {
   uint64_t offset;
   uint64_t length;
 };
+struct scan_term {
+  size_t column;  // of the scan's schema
+  sirius_comparison operation;
+  std::vector<owner<sirius_expression>> literals;  // more than one: an IN list, with `equal`
+};
 struct parquet_split_scan {
   std::string table;
   std::vector<split> splits;
+  std::vector<scan_term> predicate = {};  // joined by AND; sirius_plan_scan_predicate()
 };
 struct filter {
   owner<sirius_plan_node> input;
@@ -140,6 +146,8 @@ struct hash_join {
   std::vector<size_t> right_keys;
   sirius_join_type type;
   sirius_join_build_side build_side;
+  /// sirius_plan_hash_join_count(): the output is the right key and its count of matches.
+  bool count = false;
 };
 struct nested_loop_join {
   owner<sirius_plan_node> left;
@@ -162,6 +170,7 @@ struct aggregate {
   sirius_aggregate_phase phase;
   std::vector<size_t> keys;
   std::vector<measure> measures;
+  owner<sirius_expression> having = nullptr;  // over the output; sirius_plan_aggregate_having()
 };
 /// The contract of one end of an edge, as a checked sirius_port states it.
 struct port {
@@ -181,15 +190,23 @@ struct exchange_sink {
 struct exchange_source {
   plan::port port;
   uint32_t partition;
+  bool shared = false;  // sirius_plan_exchange_source_shared()
 };
 struct output {
   owner<sirius_plan_node> input;
   std::string name;
 };
+struct filter_merge {
+  uint32_t edge_id;
+  uint32_t sender_count;
+  uint64_t build_rows;
+  bool operator==(const filter_merge&) const = default;
+};
 struct runtime_filter_sink {
   owner<sirius_plan_node> input;
   uint32_t filter_id;
   size_t column;
+  std::optional<filter_merge> merge = std::nullopt;  // sirius_plan_runtime_filter_sink_merge()
 };
 struct runtime_filter_source {
   owner<sirius_plan_node> input;

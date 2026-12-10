@@ -345,6 +345,41 @@ pub type sirius_filter_wait = u32;
 pub const SIRIUS_FILTER_WAIT_NEVER: _bindgen_ty_13 = 0;
 pub const SIRIUS_FILTER_WAIT_BUILD: _bindgen_ty_13 = 1;
 pub type _bindgen_ty_13 = ::core::ffi::c_uint;
+/** How a runtime filter sink merges its filter across the processes of an execution. It is for
+ an input that an edge hashed across the processes, where the filter of one process lacks the
+ values of the others: each process builds a filter of one size from the values its sink
+ gets, and the sources of the filter in every process apply the union. sender_count is the
+ number of processes that run a plan with the sink, at least 1. edge_id is an edge number of
+ the execution that the merge takes for itself: no port and no other merge uses it. build_rows
+ is the number of rows the sinks get over all the processes, at least 1, which sizes the
+ filters. Every process states the same merge.
+
+ The sinks on the right input of one hash join merge together: all of them state one merge,
+ which takes n edge numbers from edge_id on, n being the number of columns those sinks name.*/
+#[repr(C)]
+pub struct sirius_filter_merge {
+    pub edge_id: u32,
+    pub sender_count: u32,
+    pub build_rows: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    [
+        "Size of sirius_filter_merge",
+    ][::core::mem::size_of::<sirius_filter_merge>() - 16usize];
+    [
+        "Alignment of sirius_filter_merge",
+    ][::core::mem::align_of::<sirius_filter_merge>() - 8usize];
+    [
+        "Offset of field: sirius_filter_merge::edge_id",
+    ][::core::mem::offset_of!(sirius_filter_merge, edge_id) - 0usize];
+    [
+        "Offset of field: sirius_filter_merge::sender_count",
+    ][::core::mem::offset_of!(sirius_filter_merge, sender_count) - 4usize];
+    [
+        "Offset of field: sirius_filter_merge::build_rows",
+    ][::core::mem::offset_of!(sirius_filter_merge, build_rows) - 8usize];
+};
 pub const SIRIUS_BINDGEN_ABI_VERSION: u32 = 0;
 unsafe extern "C" {
     /** Acquire another owning reference without allocating. A null handle is allowed.
@@ -533,6 +568,25 @@ unsafe extern "C" {
         splits: *const sirius_scan_split,
         split_count: usize,
         schema: *const sirius_schema,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Describe a split scan that applies predicate itself: it reads no row group that the file's
+ statistics rule out and returns only the rows for which predicate is true. scan is a node of
+ sirius_plan_scan_parquet_splits() without a predicate; the result is a scan of the same
+ splits and schema, and the expressions above it are scoped to the result. predicate is
+ Boolean, scoped to scan, and is one term or terms joined by AND. A term compares one column
+ with one literal of the column's type, on either side, by any sirius_comparison; or it is
+ equalities of one column with literals, joined by OR (an IN list). Literals are not NULL.
+ Column types: Int64, Int32, Float64, Date32, String. Anything else is refused: state it as a
+ sirius_plan_filter() over the scan. scan, predicate, and out_node must not be NULL.
+ ```c
+ sirius_plan_node *pruned = NULL;
+ sirius_status status = sirius_plan_scan_predicate(scan, predicate, &pruned, NULL);
+ ```*/
+    pub fn sirius_plan_scan_predicate(
+        scan: *const sirius_plan_node,
+        predicate: *const sirius_expression,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
@@ -838,6 +892,35 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** State the HAVING of the query on a PARTIAL aggregate. The result is partial with one more
+ property: it may leave out a group for which predicate is not TRUE, where it has every row of
+ the group in one batch of its input. Its input, keys, measures, states and schema are those
+ of partial, a SIRIUS_AGGREGATE_PARTIAL aggregate with at least one key and no HAVING.
+ predicate is Boolean and reads the columns of partial, as
+ sirius_expression_column(partial, ...) names them, or none.
+
+ With it the host states that no group of the aggregate has rows in two files of the split scan
+ it reads, over the splits of every process that runs the aggregate. The engine knows a group
+ whole where an Int64 or Int32 key, which the aggregate reads from that scan through filters,
+ runtime filter sources and columns that a project node passes on, lies inside the key range
+ of one row group and the row groups of each file hold key ranges that meet at most at their
+ ends; it reads that from the footers. Any other group stays, and so does every group where a
+ measure's state is not its value: an average, or a sum of an Int64 column. The plans still
+ merge the states in a FINAL aggregate and filter them by the predicate.
+ ```c
+ sirius_expression *sum = NULL, *limit = NULL, *large = NULL;
+ sirius_expression_column(partial, 1, &sum, NULL);
+ sirius_expression_literal_float64(300, &limit, NULL);
+ sirius_expression_compare(sum, SIRIUS_COMPARISON_GREATER, limit, &large, NULL);
+ sirius_plan_node *kept = NULL;
+ sirius_status status = sirius_plan_aggregate_having(partial, large, &kept, NULL);
+ ```*/
+    pub fn sirius_plan_aggregate_having(
+        partial: *const sirius_plan_node,
+        predicate: *const sirius_expression,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Join two inputs on equal keys. left is the first input and right the second: `left_keys[i]`
  and `right_keys[i]` are zero-based columns of one type, and key_count is at least 1. The inputs
  are not swapped.
@@ -877,6 +960,38 @@ unsafe extern "C" {
         left_keys: *const usize,
         right_keys: *const usize,
         key_count: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** Count the rows of left, the first input, that match each key of right, the second: a hash
+ join that returns no pair. `left_keys[0]` and `right_keys[0]` are zero-based columns of one
+ type, and key_count is 1. The output is the right key column, then count_name, an Int64 that
+ is never NULL: for each value of the right key, NULL among them, the number of pairs of a
+ right row and a left row whose keys are equal and not NULL, which is 0 where no left row
+ matches. Where the right keys are distinct that is each right row's key with the number of
+ left rows that match it. A key that several right rows have may be in more than one row of
+ the output, whose counts add up to that number. It is the count of the left key by the right
+ key over a SIRIUS_JOIN_RIGHT join, from the join alone. The inputs are not swapped, and
+ build_side is that of sirius_plan_hash_join(). A process counts the rows it reads: where
+ several processes run the join, an edge hashes both inputs on the key. count_name is
+ nonempty UTF-8 without NUL, is copied, and is not the name of the key column. left, right
+ and out_node must not be NULL.
+ ```c
+ size_t order_customer = 0, customer_key = 0;
+ sirius_plan_node *counts = NULL;
+ sirius_status status = sirius_plan_hash_join_count(
+   orders, customers, SIRIUS_JOIN_BUILD_RIGHT, &order_customer, &customer_key, 1, "c_count", 7,
+   &counts, NULL);
+ ```*/
+    pub fn sirius_plan_hash_join_count(
+        left: *const sirius_plan_node,
+        right: *const sirius_plan_node,
+        build_side: sirius_join_build_side,
+        left_keys: *const usize,
+        right_keys: *const usize,
+        key_count: usize,
+        count_name: *const ::core::ffi::c_char,
+        count_name_size: usize,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
@@ -987,6 +1102,23 @@ unsafe extern "C" {
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;
+    /** State that more than one exchange source reads the partition of source in its process.
+ source is a node of sirius_plan_exchange_source() that does not state it; the result is a
+ source of the same schema, port and partition. Each of the sources reads every row that the
+ edge brings the partition, one time, and the rows cross the edge one time. The sources are in
+ one plan, or in plans of one execution that one process runs, and every one of them states
+ it, with the same column types and port. No runtime filter crosses the edge: a runtime filter
+ source in a plan that sends on it applies a filter whose sink is in that plan. source and
+ out_node must not be NULL.
+ ```c
+ sirius_plan_node *shared = NULL;
+ sirius_status status = sirius_plan_exchange_source_shared(source, &shared, NULL);
+ ```*/
+    pub fn sirius_plan_exchange_source_shared(
+        source: *const sirius_plan_node,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
     /** Give the rows of input as a result of the plan, under a nonempty UTF-8 name. The node is a
  terminal: it keeps its input's schema and cannot be the input of another node. input and
  out_node must not be NULL.
@@ -1018,6 +1150,21 @@ unsafe extern "C" {
         input: *const sirius_plan_node,
         filter_id: u32,
         column: usize,
+        out_node: *mut *mut sirius_plan_node,
+        out_error: *mut *mut sirius_error,
+    ) -> sirius_status;
+    /** State that a runtime filter sink merges its filter across processes. sink is a node of
+ sirius_plan_runtime_filter_sink() without a merge; the result is a sink of the same input,
+ filter id and column that merges as merge states. A merge that breaks a rule of
+ sirius_filter_merge is refused. sink, merge and out_node must not be NULL.
+ ```c
+ sirius_filter_merge merge = {40, 4, 1500000000};
+ sirius_plan_node *merged = NULL;
+ sirius_status status = sirius_plan_runtime_filter_sink_merge(held, &merge, &merged, NULL);
+ ```*/
+    pub fn sirius_plan_runtime_filter_sink_merge(
+        sink: *const sirius_plan_node,
+        merge: *const sirius_filter_merge,
         out_node: *mut *mut sirius_plan_node,
         out_error: *mut *mut sirius_error,
     ) -> sirius_status;

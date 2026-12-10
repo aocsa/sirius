@@ -10,6 +10,7 @@
 #include "exec/stream_bind_catalog.hpp"
 #include "expression/ast/node.hpp"
 #include "helper/type_conversions.hpp"
+#include "op/distributed/bloom_all_gather_merge.hpp"
 #include "op/dynamic_filter/dynamic_filter_key_domain.hpp"
 #include "op/dynamic_filter/sirius_dynamic_filter.hpp"
 #include "op/partition/consumer_partition_policy.hpp"
@@ -17,6 +18,8 @@
 #include "op/scan/parquet_gpu_ingestible.hpp"
 #include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/scan/sirius_physical_dynamic_filter.hpp"
+#include "op/sirius_physical_column_data_scan.hpp"
+#include "op/sirius_physical_cte.hpp"
 #include "op/sirius_physical_filter.hpp"
 #include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_grouped_aggregate_merge.hpp"
@@ -30,17 +33,23 @@
 #include "op/sirius_physical_ungrouped_aggregate.hpp"
 #include "op/sirius_physical_ungrouped_aggregate_merge.hpp"
 #include "plan/waiting_scan.hpp"
+#include "planner/distributed_plan.hpp"
 #include "planner/dynamic_filter/dynamic_filter_target_discovery.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "planner/sirius_plan_join_utils.hpp"
+#include "scan_manager/sirius_scan_manager.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 #include "transparent/read_view_registry.hpp"
 
+#include <duckdb/common/serializer/binary_serializer.hpp>
+#include <duckdb/common/serializer/memory_stream.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/bound_result_modifier.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/operator/logical_dummy_scan.hpp>
+#include <duckdb/planner/table_filter_set.hpp>
 
 #include <algorithm>
 #include <array>
@@ -279,13 +288,23 @@ struct filter_ends {
   std::multimap<std::uint32_t, source> sources;
 };
 
+/// The exchange sources of one edge in the plans of this process.
+struct edge_reads {
+  std::size_t sources = 0;
+  /// Those that state the edge shared.
+  std::size_t shared            = 0;
+  const sirius_plan_node* first = nullptr;
+};
+
 /// Refuses the first node at or under @p node that has no operator, declares each exchange
-/// source as an input of the fragment in @p inputs, and adds the runtime filter nodes that are
-/// where the engine runs them to @p filters.
-/// @throws sirius::invalid_input_exception on a second sink of one runtime filter.
+/// source as an input of the fragment in @p inputs and counts it in @p reads, and adds the
+/// runtime filter nodes that are where the engine runs them to @p filters.
+/// @throws sirius::invalid_input_exception on a second sink of one runtime filter, and on
+///         sources that share an edge with other column types or another number of senders.
 refusal check_node(const sirius_plan_node& node,
                    std::map<exec::stream_id_t, exec::stream_input_spec>& inputs,
-                   filter_ends& filters)
+                   filter_ends& filters,
+                   std::map<std::uint32_t, edge_reads>& reads)
 {
   auto const build_side = [&](const auto& joined) -> refusal {
     if (joined.build_side == SIRIUS_JOIN_BUILD_RIGHT) { return std::nullopt; }
@@ -294,7 +313,7 @@ refusal check_node(const sirius_plan_node& node,
                     ", and the engine builds a join from its right input");
   };
   auto const input_of = [&](const auto& with_input) {
-    return check_node(*with_input.input, inputs, filters);
+    return check_node(*with_input.input, inputs, filters, reads);
   };
   return std::visit(
     cucascade::utils::overloaded{
@@ -311,12 +330,30 @@ refusal check_node(const sirius_plan_node& node,
         }
         input.types    = logical_types(*node.schema);
         input.exchange = exec::exchange_input{source.port.edge_id, source.port.sender_count};
-        if (inputs.emplace(source.port.edge_id, std::move(input)).second) { return std::nullopt; }
+        auto& of       = reads[source.port.edge_id];
+        if (of.sources == 0) {
+          of.first = &node;
+        } else if (source.shared &&
+                   (input.types != logical_types(*of.first->schema) ||
+                    source.port.sender_count !=
+                      std::get<ir::exchange_source>(of.first->value).port.sender_count)) {
+          throw sirius::invalid_input_exception(
+            "prepare: the exchange sources of edge {}, which is stated shared, do not have the "
+            "same column types and number of senders",
+            source.port.edge_id);
+        }
+        ++of.sources;
+        if (source.shared) { ++of.shared; }
+        // The fragment has one input for an edge, however many sources share it. Sources of
+        // which only some state it are the caller's mistake (check_shared()).
+        if (inputs.emplace(source.port.edge_id, std::move(input)).second || of.shared != 0) {
+          return std::nullopt;
+        }
         // An edge has one stream in a process, and a stream one receiver.
         return refuse(node,
                       "edge " + std::to_string(source.port.edge_id) +
                         " is read by two exchange sources of this process, and the engine reads "
-                        "an edge with one source in a process");
+                        "an edge with one source in a process unless each states it shared");
       },
       [&](const ir::aggregate& aggregate) { return input_of(aggregate); },
       [&](const ir::filter& filter) { return input_of(filter); },
@@ -328,6 +365,11 @@ refusal check_node(const sirius_plan_node& node,
         // The sinks directly on the right input are the filters the join builds from its keys.
         const sirius_plan_node* right = joined.right.get();
         while (auto sink = std::get_if<ir::runtime_filter_sink>(&right->value)) {
+          if (joined.count) {
+            return refuse(*right,
+                          "its join counts the matches of its right keys, and the engine builds "
+                          "no runtime filter in a join that counts");
+          }
           if (!planner::probe_filter_join_type_admissible(engine_join_type(joined.type))) {
             return refuse(*right,
                           "its join returns left rows that have no match, so the engine builds "
@@ -344,13 +386,13 @@ refusal check_node(const sirius_plan_node& node,
           }
           right = sink->input.get();
         }
-        if (auto refused = check_node(*right, inputs, filters)) { return refused; }
-        return check_node(*joined.left, inputs, filters);
+        if (auto refused = check_node(*right, inputs, filters, reads)) { return refused; }
+        return check_node(*joined.left, inputs, filters, reads);
       },
       [&](const ir::nested_loop_join& joined) -> refusal {
         if (auto refused = build_side(joined)) { return refused; }
-        if (auto refused = check_node(*joined.right, inputs, filters)) { return refused; }
-        return check_node(*joined.left, inputs, filters);
+        if (auto refused = check_node(*joined.right, inputs, filters, reads)) { return refused; }
+        return check_node(*joined.left, inputs, filters, reads);
       },
       [&](const ir::runtime_filter_sink&) {
         return refuse(node,
@@ -433,6 +475,79 @@ refusal check_filter_ends(const filter_ends& filters)
   return std::nullopt;
 }
 
+/// The merge of each hash join whose runtime filter sinks merge, by the join.
+/// @throws sirius::invalid_input_exception on sinks of one join that do not state one merge, on
+///         a merge whose sender count is not the number of ranks of the exchange, and on an
+///         edge number of a merge that does not fit a stream id, that another merge takes or
+///         that is in @p used, the edges the plans read and send on.
+std::map<const sirius_plan_node*, ir::filter_merge> merges_of(const filter_ends& filters,
+                                                              const execution_bindings& bindings,
+                                                              std::set<std::uint32_t> used)
+{
+  struct stated {
+    std::optional<ir::filter_merge> merge;
+    std::set<std::size_t> columns;
+  };
+  std::map<const sirius_plan_node*, stated> by_join;
+  for (const auto& [id, sink] : filters.sinks) {
+    auto const& built      = std::get<ir::runtime_filter_sink>(sink.node->value);
+    auto const [of, first] = by_join.try_emplace(sink.join, stated{built.merge, {}});
+    if (!first && of->second.merge != built.merge) {
+      throw sirius::invalid_input_exception(
+        "prepare: runtime filter {} is one of the sinks on the right input of one hash join, "
+        "which do not state one merge",
+        id);
+    }
+    of->second.columns.insert(built.column);
+  }
+  std::map<const sirius_plan_node*, ir::filter_merge> merges;
+  for (const auto& [join, of] : by_join) {
+    if (!of.merge) { continue; }
+    // The merge waits for a part from every rank of the exchange.
+    if (bindings.service && of.merge->sender_count != bindings.service->world_size()) {
+      throw sirius::invalid_input_exception(
+        "prepare: a hash join merges its runtime filters across {} sender(s), and the exchange "
+        "has {} rank(s)",
+        of.merge->sender_count,
+        bindings.service->world_size());
+    }
+    for (std::uint64_t edge = of.merge->edge_id; edge < of.merge->edge_id + of.columns.size();
+         ++edge) {
+      // A larger number would be a stream of another execution.
+      if (edge >= std::uint64_t{1} << exchange::query_stream_bits ||
+          !used.insert(static_cast<std::uint32_t>(edge)).second) {
+        throw sirius::invalid_input_exception(
+          "prepare: a filter merge takes edge number {}, which a port or another merge of the "
+          "plans uses or which is not below 2^{}",
+          edge,
+          exchange::query_stream_bits);
+      }
+    }
+    merges.emplace(join, *of.merge);
+  }
+  return merges;
+}
+
+/// @throws sirius::invalid_input_exception on an edge that some of its sources state shared and
+///         others do not, and on one that its only source states shared.
+void check_shared(const std::map<std::uint32_t, edge_reads>& reads)
+{
+  for (const auto& [edge, of] : reads) {
+    if (of.shared != 0 && of.shared != of.sources) {
+      throw sirius::invalid_input_exception(
+        "prepare: edge {} is read by {} exchange sources of this process, and not every one "
+        "states it shared",
+        edge,
+        of.sources);
+    }
+    if (of.sources == 1 && of.shared == 1) {
+      throw sirius::invalid_input_exception(
+        "prepare: edge {} is stated shared, and one exchange source of this process reads it",
+        edge);
+    }
+  }
+}
+
 /// The ranks that @p bindings give the partitions of the edge that @p port sends on.
 /// @throws sirius::invalid_input_exception unless they are one rank per partition, each a rank
 ///         of the exchange's world.
@@ -509,12 +624,14 @@ void place_producers(const sirius_plan_node& node,
 {
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
     auto sender = senders.find(source->port.edge_id);
-    if (sender == senders.end() && !unread.empty()) {
+    // A shared source feeds every reader of its edge, so it takes no such producer, which
+    // would hold them all back.
+    if (sender == senders.end() && !unread.empty() && !source->shared) {
       sender = senders.find(unread.back());
       unread.pop_back();
     }
-    if (sender != senders.end()) {
-      under.emplace(source->port.edge_id, sender->first);
+    // The first source of a shared edge places its sender; the others read the same one.
+    if (sender != senders.end() && under.emplace(source->port.edge_id, sender->first).second) {
       place_producers(*sender->second.body, senders, unread, under);
     }
     return;
@@ -527,9 +644,27 @@ void place_producers(const sirius_plan_node& node,
   }
 }
 
+/// Whether a producer that no plan of this process reads runs under an exchange source at or
+/// under @p node, or under one of the plans whose sinks run there (place_producers()).
+bool takes_unread(const sirius_plan_node& node, const producers& senders, const placement& under)
+{
+  if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
+    auto const placed = under.find(source->port.edge_id);
+    if (placed == under.end()) { return false; }
+    return placed->second != source->port.edge_id ||
+           takes_unread(*senders.at(placed->second).body, senders, under);
+  }
+  auto* right = sirius_plan_node_right_input(&node);
+  auto* input = sirius_plan_node_input(&node);
+  return (right && takes_unread(*right, senders, under)) ||
+         (input && takes_unread(*input, senders, under));
+}
+
 /// Adds to @p sources the runtime filter sources at and under @p node, and those of the plans
 /// whose rows reach it in this fragment: a sink that runs under a source of another edge
-/// (place_producers()) feeds the node through other processes, if at all.
+/// (place_producers()) feeds the node through other processes, if at all. No filter crosses a
+/// shared edge: a scan under it would drop the rows that one reader's join cannot match for
+/// the other readers too.
 void filter_sources_under(const sirius_plan_node& node,
                           const producers& senders,
                           const placement& under,
@@ -539,7 +674,7 @@ void filter_sources_under(const sirius_plan_node& node,
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
     auto const edge   = source->port.edge_id;
     auto const placed = under.find(edge);
-    if (placed != under.end() && placed->second == edge) {
+    if (placed != under.end() && placed->second == edge && !source->shared) {
       filter_sources_under(*senders.at(edge).body, senders, under, sources);
     }
     return;
@@ -591,11 +726,21 @@ struct filter_target {
   std::size_t column;
 };
 
+/// An edge that more than one exchange source of the plans reads. Its one EXCHANGE_SOURCE
+/// becomes the definition of a CTE, and each read a CTE_SCAN of it.
+struct shared_edge {
+  operator_ptr definition;
+  /// As sirius_physical_cte::cte_scans takes them.
+  duckdb::vector<duckdb::const_reference<op::sirius_physical_operator>> scans;
+};
+
 struct build_state {
   duckdb::ClientContext& context;
   duckdb::SiriusContext& sirius;
   const producers& senders;
   const placement& under;
+  /// By the hash join whose runtime filter sinks merge.
+  const std::map<const sirius_plan_node*, ir::filter_merge>& merges;
   exec::exchange_edges edges;
   /// The contracts of the scans.
   std::shared_ptr<transparent::read_view_registry> read_views =
@@ -605,7 +750,59 @@ struct build_state {
   /// By filter id: the scans built so far that apply a filter which no join built so far
   /// publishes. A join takes those of the filters it builds, which are under its left input.
   std::multimap<std::uint32_t, filter_target> filters;
+  /// By edge id.
+  std::map<std::uint32_t, shared_edge> shared;
+  /// The shared edges in the order their definitions were completed.
+  std::vector<std::uint32_t> shared_done;
 };
+
+/// The predicate of @p scan as the filters DuckDB's optimizer gives a planned scan: one per
+/// column, at the column's position in the scan, which ANDs the column's terms.
+duckdb::unique_ptr<duckdb::TableFilterSet> table_filters(const sirius_plan_node& node,
+                                                         const ir::parquet_split_scan& scan)
+{
+  auto value = [](const sirius_expression& literal) {
+    if (auto number = std::get_if<int64_t>(&literal.value)) {
+      return duckdb::Value::BIGINT(*number);
+    }
+    if (auto number = std::get_if<int32_t>(&literal.value)) {
+      return duckdb::Value::INTEGER(*number);
+    }
+    if (auto number = std::get_if<double>(&literal.value)) {
+      return duckdb::Value::DOUBLE(*number);
+    }
+    if (auto day = std::get_if<ir::date>(&literal.value)) {
+      return duckdb::Value::DATE(duckdb::date_t(day->days));
+    }
+    return duckdb::Value(std::get<std::string>(literal.value));
+  };
+  auto filters = duckdb::make_uniq<duckdb::TableFilterSet>();
+  for (const auto& term : scan.predicate) {
+    duckdb::unique_ptr<duckdb::TableFilter> filter;
+    if (term.literals.size() == 1) {
+      // In the order of sirius_comparison.
+      constexpr std::array comparisons{duckdb::ExpressionType::COMPARE_EQUAL,
+                                       duckdb::ExpressionType::COMPARE_NOTEQUAL,
+                                       duckdb::ExpressionType::COMPARE_LESSTHAN,
+                                       duckdb::ExpressionType::COMPARE_LESSTHANOREQUALTO,
+                                       duckdb::ExpressionType::COMPARE_GREATERTHAN,
+                                       duckdb::ExpressionType::COMPARE_GREATERTHANOREQUALTO};
+      filter = duckdb::ExpressionFilter::CreateComparisonFilter(comparisons[term.operation],
+                                                                value(*term.literals[0]));
+    } else {
+      duckdb::vector<duckdb::Value> values;
+      for (const auto& literal : term.literals) {
+        values.push_back(value(*literal));
+      }
+      auto column = duckdb::make_uniq<duckdb::BoundReferenceExpression>(
+        sirius::to_duckdb(logical_type(node.schema->fields[term.column].type)), 0);
+      filter = duckdb::make_uniq<duckdb::ExpressionFilter>(
+        duckdb::ExpressionFilter::CreateInExpression(std::move(column), std::move(values)));
+    }
+    filters->PushFilter(duckdb::ProjectionIndex(term.column), std::move(filter));
+  }
+  return filters;
+}
 
 /// The scan of @p node under the filters that @p applied, the runtime filter sources directly
 /// over it, name.
@@ -647,7 +844,19 @@ operator_ptr scan_operator(const sirius_plan_node& node,
   // of the table function; this one states it from the plan's schema, with no bound read view.
   op::scan::column_requirements columns;
   columns.column_ids = info->column_ids;
+  // A scan with a predicate prunes its row groups and drops its rows by it, as a planned scan
+  // does with the filters the optimizer pushed into it. The contract states them the same way.
   op::scan::predicate_contract predicates;
+  if (auto scan = std::get_if<ir::parquet_split_scan>(&node.value);
+      scan && !scan->predicate.empty()) {
+    info->table_filters = table_filters(node, *scan);
+    duckdb::MemoryStream buffer;
+    duckdb::BinarySerializer::Serialize(*info->table_filters, buffer);
+    predicates.static_filter_fingerprint.assign(reinterpret_cast<char const*>(buffer.GetData()),
+                                                buffer.GetPosition());
+    predicates.pushdown_mode = std::to_string(
+      static_cast<uint8_t>(op::scan::dynamic_filter_apply_mode::MEMBERSHIP_MASKS_ONLY));
+  }
   auto const contract =
     op::scan::allocate_scan_contract(*build.read_views,
                                      std::nullopt,
@@ -809,6 +1018,95 @@ op::dynamic_filter_publish_plan publish_plan(const ir::hash_join& join,
                .max_bloom_bytes_per_gpu   = params.max_dynamic_filter_bloom_bytes_per_gpu()}};
 }
 
+/// Has @p join merge the filters it builds with those of the other processes, as
+/// distribute_plan() has a join whose build input a hash exchange brought.
+/// @throws sirius::invalid_input_exception without an exchange service, and where the Bloom
+///         budget of a GPU does not hold the filters at their smallest size.
+void merge_filters(op::sirius_physical_hash_join& join,
+                   const ir::filter_merge& merge,
+                   build_state& build)
+{
+  auto const& service = build.edges.service;
+  if (!service) {
+    throw sirius::invalid_input_exception(
+      "prepare: a hash join merges its runtime filters, and the bindings have no exchange "
+      "service");
+  }
+  auto const world    = static_cast<std::size_t>(service->world_size());
+  auto const& filters = join.dynamic_filter_plan();
+  auto const keys     = filters.admitted_keys().size();
+  auto const bloom_keys =
+    planner::merged_bloom_keys(merge.build_rows, filters.max_bloom_bytes_per_gpu(), world, keys);
+  if (!bloom_keys) {
+    throw sirius::invalid_input_exception(
+      "prepare: a hash join merges its runtime filters, and the Bloom budget of a GPU, {} "
+      "bytes, does not hold them at their smallest size",
+      filters.max_bloom_bytes_per_gpu());
+  }
+  planner::install_filter_merge(
+    join,
+    std::make_shared<op::bloom_all_gather_merge>(
+      service,
+      exchange::make_stream_id(build.edges.query, merge.edge_id),
+      keys,
+      *build.sirius.get_memory_manager().get_memory_space(cucascade::memory::Tier::GPU, 0)),
+    *bloom_keys);
+}
+
+/// The split scan, and its column, that column @p index of @p node is, through filters, runtime
+/// filter sources and the columns that a project node passes on.
+std::optional<std::pair<const sirius_plan_node*, std::size_t>> scan_column(
+  const sirius_plan_node& node, std::size_t index)
+{
+  if (std::holds_alternative<ir::parquet_split_scan>(node.value)) {
+    return std::pair{&node, index};
+  }
+  if (auto filter = std::get_if<ir::filter>(&node.value)) {
+    return scan_column(*filter->input, index);
+  }
+  if (auto applied = std::get_if<ir::runtime_filter_source>(&node.value)) {
+    return scan_column(*applied->input, index);
+  }
+  if (auto project = std::get_if<ir::project>(&node.value)) {
+    auto reference = std::get_if<ir::column>(&project->columns[index]->value);
+    return reference ? scan_column(*project->input, reference->index) : std::nullopt;
+  }
+  return std::nullopt;
+}
+
+/// Gives @p local the HAVING that its node states, as distribute_plan() gives one to the partial
+/// aggregate under a HAVING: for the first Int64 or Int32 key it reads from a split scan in whose
+/// files the row groups hold key ranges that meet at most at their ends. distribute_plan() also
+/// all-gathers the key ranges of every worker's files; this process has its own splits only, so
+/// that no group is in two files is the host's statement.
+void install_having(op::sirius_physical_grouped_aggregate& local,
+                    const ir::aggregate& aggregate,
+                    build_state& build)
+{
+  if (!build.sirius.get_config().get_operator_params().enable_complete_group_having) { return; }
+  auto const predicate = to_ast(*aggregate.having);
+  for (std::size_t key = 0; key < aggregate.keys.size(); ++key) {
+    auto const source = scan_column(*aggregate.input, aggregate.keys[key]);
+    if (!source) { continue; }
+    auto const& [scan, column] = *source;
+    std::set<std::string> files;
+    for (const auto& split : std::get<ir::parquet_split_scan>(scan->value).splits) {
+      files.insert(split.path);
+    }
+    if (planner::install_complete_group_having(
+          local,
+          *predicate,
+          key,
+          {files.begin(), files.end()},
+          scan->schema->fields[column].name,
+          [&scans = build.sirius.get_scan_manager()](const std::string& path) {
+            return scans.parquet_footer(path);
+          })) {
+      return;
+    }
+  }
+}
+
 /// The types of @p node's columns as the engine's aggregate gives them. It adds Int64 values
 /// up in 128 bits, as DuckDB does, so their sum is a HUGEINT where the plan states an Int64. The
 /// columns of a PARTIAL aggregate are states, which stay as the plan states them.
@@ -896,7 +1194,10 @@ operator_ptr aggregate_halves(const sirius_plan_node& node,
     auto local = duckdb::make_uniq<op::sirius_physical_grouped_aggregate>(
       std::move(types), std::move(measures), std::move(groups), 0);
     local->children.push_back(std::move(input));
-    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) { return local; }
+    if (aggregate.phase == SIRIUS_AGGREGATE_PARTIAL) {
+      if (aggregate.having) { install_having(*local, aggregate, build); }
+      return local;
+    }
     // The merge copies the final schema of the local half. A wide integer sum's states are
     // INT64 or DECIMAL128, batch by batch, until the merge reconciles them.
     auto merge = duckdb::make_uniq<op::sirius_physical_grouped_aggregate_merge>(
@@ -977,7 +1278,7 @@ duckdb::vector<duckdb::BoundOrderByNode> order_keys(const sirius_schema& schema,
 operator_ptr node_operator(const sirius_plan_node& node, build_state& build);
 
 /// The source of edge @p id, over the sink that place_producers() put under it.
-operator_ptr source_operator(std::uint32_t id, build_state& build)
+operator_ptr edge_source(std::uint32_t id, build_state& build)
 {
   auto source =
     exchange::make_fragment_source(build.context, *exec::catalog_for(build.context), id, 0);
@@ -990,6 +1291,26 @@ operator_ptr source_operator(std::uint32_t id, build_state& build)
       exchange::make_fragment_sink(sender, node_operator(*from.body, build)));
   }
   return source;
+}
+
+/// What reads @p source: its edge's source, or for a shared source a CTE_SCAN of it. The first
+/// read of a shared edge lowers the edge's one source, which prepare()'s operator source makes
+/// the definition of a CTE.
+operator_ptr source_operator(const sirius_plan_node& node,
+                             const ir::exchange_source& source,
+                             build_state& build)
+{
+  auto const id = source.port.edge_id;
+  if (!source.shared) { return edge_source(id, build); }
+  auto const [shared, first] = build.shared.try_emplace(id);
+  if (first) {
+    shared->second.definition = edge_source(id, build);
+    build.shared_done.push_back(id);
+  }
+  auto scan = duckdb::make_uniq<op::sirius_physical_column_data_scan>(
+    logical_types(*node.schema), op::SiriusPhysicalOperatorType::CTE_SCAN, 0, id);
+  shared->second.scans.push_back(*scan);
+  return scan;
 }
 
 operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
@@ -1009,7 +1330,7 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     return scan_operator(*below, applied, build);
   }
   if (auto source = std::get_if<ir::exchange_source>(&node.value)) {
-    return source_operator(source->port.edge_id, build);
+    return source_operator(node, *source, build);
   }
   if (auto filter = std::get_if<ir::filter>(&node.value)) {
     auto kept = duckdb::make_uniq<op::sirius_physical_filter>(
@@ -1062,6 +1383,14 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     const bool not_in = join->type == SIRIUS_JOIN_NULL_AWARE_LEFT_ANTI;
     auto joined_types = logical_types(*node.schema);
     if (not_in) { joined_types.push_back(sirius::logical_type::make(sirius::type_id::BOOLEAN)); }
+    // A join that counts is made as the RIGHT join it is, with the left input's columns and
+    // then the right's, and takes the node's schema when it is switched to counting.
+    if (join->count) {
+      joined_types = logical_types(*join->left->schema);
+      for (auto const& type : logical_types(*join->right->schema)) {
+        joined_types.push_back(type);
+      }
+    }
     duckdb::LogicalDummyScan output(duckdb::TableIndex(0));
     output.types = sirius::to_duckdb_vec(joined_types);
     duckdb::vector<sirius::join_condition> conditions;
@@ -1100,11 +1429,24 @@ operator_ptr node_operator(const sirius_plan_node& node, build_state& build)
     auto* publisher = joined.get();
     // A right semi and a right anti join keep their build rows and stream their probe rows
     // through them, whatever the sizes of the two: the planner's wrapping reads this, so it is
-    // set first. A RIGHT join has the probe rows of a partition whole.
+    // set first. A RIGHT join streams its probe rows through a build that fits, as the wrapping
+    // sets it (operator_params.stream_right_joins), and else has the probe rows of a partition
+    // whole.
     if (join->type == SIRIUS_JOIN_RIGHT_SEMI || join->type == SIRIUS_JOIN_RIGHT_ANTI) {
       joined->set_kept_build_streaming(true);
     }
+    // As the planner folds a count by the build key into a RIGHT join: the join counts the
+    // pairs of each build key, reads no column of a probe row, and counts 0 without a match.
+    if (join->count) {
+      joined->enable_build_counts({.build_key   = static_cast<cudf::size_type>(join->right_keys[0]),
+                                   .probe_value = std::nullopt,
+                                   .unmatched_fill = 0},
+                                  logical_types(*node.schema));
+    }
     auto partitioned = planner::make_partitioned_join(std::move(joined), params, &build.sirius);
+    if (auto merge = build.merges.find(&node); merge != build.merges.end()) {
+      merge_filters(*publisher, merge->second, build);
+    }
     for (auto* scan : scans) {
       scan->wait_for(*publisher);
     }
@@ -1227,6 +1569,7 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   // The edges the plans send on, in the order of the plans.
   std::vector<std::uint32_t> sent;
   std::shared_ptr<const sirius_plan_node> root;
+  std::map<std::uint32_t, edge_reads> reads;
   for (const auto* plan : in_dependency_order(plans)) {
     const sirius_plan_node* body = plan->root.get();
     std::optional<exec::exchange_output> output;
@@ -1244,7 +1587,7 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
     } else if (auto named = std::get_if<ir::output>(&body->value)) {
       body = named->input.get();
     }
-    if (auto refused = check_node(*body, result.spec.inputs, filters)) { return *refused; }
+    if (auto refused = check_node(*body, result.spec.inputs, filters, reads)) { return *refused; }
     auto owned = std::shared_ptr<const sirius_plan_node>(ir::acquire(body));
     if (!output) {
       if (root) { throw sirius::invalid_input_exception("prepare: two plans have a result"); }
@@ -1257,6 +1600,13 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
     }
   }
   if (auto refused = check_filter_ends(filters)) { return *refused; }
+  check_shared(reads);
+  std::set<std::uint32_t> ports(sent.begin(), sent.end());
+  for (const auto& [edge, input] : result.spec.inputs) {
+    ports.insert(static_cast<std::uint32_t>(edge));
+  }
+  auto merges = std::make_shared<std::map<const sirius_plan_node*, ir::filter_merge>>(
+    merges_of(filters, bindings, std::move(ports)));
   // An exchange source counts the ranks that have ended its edge.
   if (bindings.service) {
     for (const auto& [edge, input] : result.spec.inputs) {
@@ -1293,6 +1643,24 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
         " is read by no plan of this process, and no plan after its sender has an exchange "
         "source that only other processes send to, which the sink could run under"};
   }
+  // Such a producer keeps the source it is under open until its own sink ends. The right input
+  // of a join would end that late, while the other processes wait for this one's part of the
+  // merge; and it would hold back every reader of a shared edge.
+  for (const auto& [join, merge] : *merges) {
+    if (takes_unread(*std::get<ir::hash_join>(join->value).right, *senders, *under)) {
+      throw sirius::invalid_input_exception(
+        "prepare: a hash join that merges its runtime filters has, under its right input, a "
+        "plan that no plan of this process reads");
+    }
+  }
+  for (const auto& [edge, of] : reads) {
+    if (of.shared != 0 && takes_unread(*of.first, *senders, *under)) {
+      throw sirius::invalid_input_exception(
+        "prepare: under edge {}, which more than one exchange source reads, is a plan that no "
+        "plan of this process reads",
+        edge);
+    }
+  }
   if (auto refused = check_filter_positions(filters, *senders, *under)) { return *refused; }
   if (result.spec.exchange_output || !result.spec.inputs.empty()) {
     if (bindings.execution_id.empty()) {
@@ -1304,13 +1672,29 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
   }
   auto edges = result.spec.edges.value_or(exec::exchange_edges{});
   // The spec outlives the caller's plan handles.
-  result.spec.operators = [root, senders, under, edges](duckdb::ClientContext& context) {
+  result.spec.operators = [root, senders, under, merges, edges](duckdb::ClientContext& context) {
     auto sirius = context.registered_state->Get<duckdb::SiriusContext>("sirius_state");
     if (!sirius) {
       throw sirius::invalid_input_exception("prepare: Sirius is not registered on this connection");
     }
-    build_state build{context, *sirius, *senders, *under, edges};
-    return node_operator(*root, build);
+    build_state build{context, *sirius, *senders, *under, *merges, edges};
+    auto tree = node_operator(*root, build);
+    // The readers of a shared edge can be in any plan of the process, and the top is above
+    // them all. A definition that reads another shared edge was completed after it, so its
+    // CTE goes inside that one's, where its scan of that one is registered.
+    for (auto id = build.shared_done.rbegin(); id != build.shared_done.rend(); ++id) {
+      auto& shared   = build.shared.at(*id);
+      auto types     = tree->types;
+      auto cte       = duckdb::make_uniq<op::sirius_physical_cte>("edge " + std::to_string(*id),
+                                                            *id,
+                                                            std::move(types),
+                                                            std::move(shared.definition),
+                                                            std::move(tree),
+                                                            0);
+      cte->cte_scans = std::move(shared.scans);
+      tree           = std::move(cte);
+    }
+    return tree;
   };
   return result;
 }

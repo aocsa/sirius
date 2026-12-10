@@ -108,6 +108,15 @@ reads the columns of both inputs: a HAVING against a scalar subquery is the grou
 with the subquery's one row, under a filter. The join must read every row of the input it
 holds, not a part of them.
 
+Five methods state what an engine may do with a node, and each returns the node with that
+statement. `PlanNode::scan_predicate()` gives a split scan a predicate that the scan applies
+itself. `PlanNode::having()` states the HAVING of the query on a partial aggregate, which may
+then leave out a group it has whole. `PlanNode::hash_join_count()` is a hash join that returns
+each right key with the count of the left rows that match it. `PlanNode::shared()` states that
+several exchange sources of a process read one partition of an edge. And
+`PlanNode::runtime_filter_sink_merge()` has a runtime filter sink merge its filter across the
+processes of an execution, as a `FilterMerge` states.
+
 ## More documentation
 
 - [Build and development guide](https://github.com/sirius-db/sirius/blob/main/docs/DEVELOPMENT.md)

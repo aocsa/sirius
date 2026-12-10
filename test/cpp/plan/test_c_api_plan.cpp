@@ -2617,3 +2617,239 @@ TEST_CASE("C top-N nodes print their limit and keys and refuse no rows or keys",
   CHECK(sirius_plan_top_n(nullptr, 100, keys, 2, &out, nullptr) == SIRIUS_INVALID_ARGUMENT);
   CHECK(sirius_plan_top_n(leaf.get(), 100, keys, 2, nullptr, nullptr) == SIRIUS_INVALID_ARGUMENT);
 }
+
+namespace {
+// The description of the plan whose root is `root`.
+std::string described(const sirius_plan_node* root)
+{
+  auto whole = plan(root);
+  return sirius_plan_describe(whole.get());
+}
+// The status of a factory call and the message of its diagnostic.
+template <class Call>
+std::string refused(Call&& factory)
+{
+  sirius_plan_node* out = nullptr;
+  sirius_error* error   = nullptr;
+  CHECK(factory(&out, &error) == SIRIUS_INVALID_ARGUMENT);
+  CHECK(out == nullptr);
+  return message_of(error);
+}
+expression_handle both(const sirius_expression* left,
+                       sirius_logical operation,
+                       const sirius_expression* right)
+{
+  sirius_expression* out = nullptr;
+  REQUIRE(sirius_expression_logical(left, operation, right, &out, nullptr) == SIRIUS_SUCCESS);
+  return {out, sirius_expression_release};
+}
+}  // namespace
+
+TEST_CASE("C scan predicates are comparisons with literals and IN lists, joined by AND",
+          "[public_plan][plan]")
+{
+  auto columns = schema_of(
+    {{"l_quantity", 10, SIRIUS_TYPE_INT64, 1}, {"l_shipmode", 10, SIRIUS_TYPE_STRING, 1}});
+  auto lines    = split_scan("lineitem", columns.get());
+  auto quantity = column(lines.get(), 0);
+  auto mode     = column(lines.get(), 1);
+  // 5 < l_quantity is l_quantity > 5: the literal goes to the right.
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_compare(
+            literal(5).get(), SIRIUS_COMPARISON_LESS, quantity.get(), &raw, nullptr) ==
+          SIRIUS_SUCCESS);
+  expression_handle large(raw, sirius_expression_release);
+  auto mail      = compare(mode.get(), text("MAIL").get());
+  auto ship      = compare(mode.get(), text("SHIP").get());
+  auto modes     = both(mail.get(), SIRIUS_LOGICAL_OR, ship.get());
+  auto predicate = both(large.get(), SIRIUS_LOGICAL_AND, modes.get());
+
+  sirius_plan_node* out = nullptr;
+  REQUIRE(sirius_plan_scan_predicate(lines.get(), predicate.get(), &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle pruned(out, sirius_plan_node_release);
+  // Still a split scan of the same columns, and a leaf.
+  CHECK(sirius_plan_node_get_kind(pruned.get()) == SIRIUS_NODE_PARQUET_SPLIT_SCAN);
+  CHECK(sirius_plan_node_schema(pruned.get()) == columns.get());
+  CHECK(sirius_plan_node_input(pruned.get()) == nullptr);
+  CHECK(
+    described(pruned.get()).find("where=[l_quantity > 5 AND l_shipmode IN (\"MAIL\", \"SHIP\")]") !=
+    std::string::npos);
+
+  // A second predicate, a term that is no comparison with a literal, an OR over two columns, a
+  // predicate of another scan, and a scan that has no splits.
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_scan_predicate(pruned.get(), predicate.get(), node, error);
+        }) == "The scan already has a predicate");
+  auto columns_only = compare(quantity.get(), quantity.get());
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_scan_predicate(lines.get(), columns_only.get(), node, error);
+        }).find("is not a comparison of a column with a literal") != std::string::npos);
+  auto mixed = both(large.get(), SIRIUS_LOGICAL_OR, mail.get());
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_scan_predicate(lines.get(), mixed.get(), node, error);
+        }).find("is not an IN list") != std::string::npos);
+  auto other = split_scan("lineitem", columns.get());
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_scan_predicate(other.get(), predicate.get(), node, error);
+        }) == "Scan predicate belongs to another input scope");
+  auto file      = scan(columns.get());
+  auto file_mode = compare(column(file.get(), 1).get(), text("MAIL").get());
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_scan_predicate(file.get(), file_mode.get(), node, error);
+        }) == "A scan predicate is stated on a split scan");
+}
+
+TEST_CASE("C a partial aggregate states the HAVING of the query over its own columns",
+          "[public_plan][plan]")
+{
+  auto columns = schema_of(
+    {{"l_orderkey", 10, SIRIUS_TYPE_INT64, 1}, {"l_quantity", 10, SIRIUS_TYPE_FLOAT64, 1}});
+  auto lines               = split_scan("lineitem", columns.get());
+  const size_t key         = 0;
+  const sirius_measure sum = {SIRIUS_AGGREGATE_SUM, 1, "quantity", 8};
+  sirius_plan_node* out    = nullptr;
+  auto aggregate_in        = [&](sirius_aggregate_phase phase, size_t keys) {
+    REQUIRE(sirius_plan_aggregate(lines.get(), phase, &key, keys, &sum, 1, &out, nullptr) ==
+            SIRIUS_SUCCESS);
+    return node_handle(out, sirius_plan_node_release);
+  };
+  auto partial           = aggregate_in(SIRIUS_AGGREGATE_PARTIAL, 1);
+  sirius_expression* raw = nullptr;
+  REQUIRE(sirius_expression_literal_float64(300, &raw, nullptr) == SIRIUS_SUCCESS);
+  expression_handle limit(raw, sirius_expression_release);
+  REQUIRE(
+    sirius_expression_compare(
+      column(partial.get(), 1).get(), SIRIUS_COMPARISON_GREATER, limit.get(), &raw, nullptr) ==
+    SIRIUS_SUCCESS);
+  expression_handle large(raw, sirius_expression_release);
+
+  REQUIRE(sirius_plan_aggregate_having(partial.get(), large.get(), &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle kept(out, sirius_plan_node_release);
+  // The aggregate with its input, columns and states: an exchange sink over it carries them.
+  CHECK(sirius_plan_node_get_kind(kept.get()) == SIRIUS_NODE_AGGREGATE);
+  CHECK(sirius_plan_node_input(kept.get()) == lines.get());
+  CHECK(sirius_plan_node_schema(kept.get()) == sirius_plan_node_schema(partial.get()));
+  const sirius_port port = {
+    2, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 4, nullptr, 0};
+  REQUIRE(sirius_plan_exchange_sink(kept.get(), &port, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle sink(out, sirius_plan_node_release);
+  auto const text = described(sink.get());
+  CHECK(text.find("states=[sum(Float64)]") != std::string::npos);
+  CHECK(text.find("having=") != std::string::npos);
+
+  // A predicate of another node, an aggregate that is not partial or has no key, and a second
+  // HAVING.
+  auto again = aggregate_in(SIRIUS_AGGREGATE_PARTIAL, 1);
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_aggregate_having(again.get(), large.get(), node, error);
+        }) == "HAVING predicate belongs to another input scope");
+  auto single  = aggregate_in(SIRIUS_AGGREGATE_SINGLE, 1);
+  auto keyless = aggregate_in(SIRIUS_AGGREGATE_PARTIAL, 0);
+  for (auto* refused_node : {single.get(), keyless.get(), lines.get()}) {
+    CHECK(refused([&](auto** node, auto** error) {
+            return sirius_plan_aggregate_having(refused_node, truth().get(), node, error);
+          }) == "A HAVING is stated on a partial aggregate with keys");
+  }
+  REQUIRE(sirius_plan_aggregate_having(partial.get(), truth().get(), &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle always(out, sirius_plan_node_release);
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_aggregate_having(always.get(), truth().get(), node, error);
+        }) == "The aggregate has a HAVING");
+}
+
+TEST_CASE("A C count join returns the right key and the count of its matches, and has one key",
+          "[public_plan][plan]")
+{
+  auto order_columns =
+    schema_of({{"o_custkey", 9, SIRIUS_TYPE_INT64, 1}, {"o_orderkey", 10, SIRIUS_TYPE_INT64, 1}});
+  auto customer_columns = schema_of({{"c_custkey", 9, SIRIUS_TYPE_INT64, 0}});
+  auto orders           = split_scan("orders", order_columns.get());
+  auto customers        = split_scan("customer", customer_columns.get());
+  const size_t keys[]   = {0, 1};
+  sirius_plan_node* out = nullptr;
+  REQUIRE(sirius_plan_hash_join_count(orders.get(),
+                                      customers.get(),
+                                      SIRIUS_JOIN_BUILD_RIGHT,
+                                      keys,
+                                      keys,
+                                      1,
+                                      "c_count",
+                                      7,
+                                      &out,
+                                      nullptr) == SIRIUS_SUCCESS);
+  node_handle counts(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(counts.get()) == SIRIUS_NODE_HASH_JOIN);
+  CHECK(sirius_plan_node_input(counts.get()) == orders.get());
+  CHECK(sirius_plan_node_right_input(counts.get()) == customers.get());
+  CHECK(sirius_plan_node_join_build_side(counts.get()) == SIRIUS_JOIN_BUILD_RIGHT);
+  CHECK(columns_of(counts.get()) == "c_custkey Int64, c_count Int64");
+  CHECK(described(counts.get()).find("HashJoin count [o_custkey] = [c_custkey] build=right") !=
+        std::string::npos);
+
+  auto count_of = [&](size_t key_count, std::string_view name, sirius_join_build_side side) {
+    return refused([&](auto** node, auto** error) {
+      return sirius_plan_hash_join_count(orders.get(),
+                                         customers.get(),
+                                         side,
+                                         keys,
+                                         keys,
+                                         key_count,
+                                         name.data(),
+                                         name.size(),
+                                         node,
+                                         error);
+    });
+  };
+  CHECK(count_of(2, "c_count", SIRIUS_JOIN_BUILD_RIGHT) == "A count join has one key");
+  CHECK(count_of(1, "c_custkey", SIRIUS_JOIN_BUILD_RIGHT) == "Duplicate output column name");
+  CHECK(count_of(1, "c_count", 3) == "Unknown join build side");
+}
+
+TEST_CASE("C exchange sources state that they share their partition, and a filter sink a merge",
+          "[public_plan][plan]")
+{
+  auto columns           = schema_of({{"o_orderkey", 10, SIRIUS_TYPE_INT64, 1}});
+  const size_t key       = 0;
+  const sirius_port port = {
+    3, SIRIUS_PARTITION_HASH, SIRIUS_HASH_MURMUR3, &key, 1, 4, 4, nullptr, 0};
+  sirius_plan_node* out = nullptr;
+  REQUIRE(sirius_plan_exchange_source(columns.get(), &port, 1, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle source(out, sirius_plan_node_release);
+  REQUIRE(sirius_plan_exchange_source_shared(source.get(), &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle shared(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(shared.get()) == SIRIUS_NODE_EXCHANGE_SOURCE);
+  CHECK(sirius_plan_node_schema(shared.get()) == columns.get());
+  CHECK(described(source.get()).find("shared") == std::string::npos);
+  CHECK(described(shared.get()).find("partitions=4 senders=4 partition=1 shared") !=
+        std::string::npos);
+  CHECK(refused([&](auto** node, auto** error) {
+          return sirius_plan_exchange_source_shared(shared.get(), node, error);
+        }) == "The source is already stated shared");
+
+  REQUIRE(sirius_plan_runtime_filter_sink(source.get(), 5, 0, &out, nullptr) == SIRIUS_SUCCESS);
+  node_handle held(out, sirius_plan_node_release);
+  const sirius_filter_merge merge = {40, 4, 1500000000};
+  REQUIRE(sirius_plan_runtime_filter_sink_merge(held.get(), &merge, &out, nullptr) ==
+          SIRIUS_SUCCESS);
+  node_handle merged(out, sirius_plan_node_release);
+  CHECK(sirius_plan_node_get_kind(merged.get()) == SIRIUS_NODE_RUNTIME_FILTER_SINK);
+  CHECK(sirius_plan_node_input(merged.get()) == source.get());
+  CHECK(
+    described(merged.get())
+      .find(
+        "RuntimeFilterSink filter=5 column=o_orderkey merge=edge 40 senders=4 rows=1500000000") !=
+    std::string::npos);
+
+  auto merge_of = [&](const sirius_plan_node* sink, sirius_filter_merge stated) {
+    return refused([&](auto** node, auto** error) {
+      return sirius_plan_runtime_filter_sink_merge(sink, &stated, node, error);
+    });
+  };
+  CHECK(merge_of(merged.get(), merge) == "The sink already has a merge");
+  CHECK(merge_of(source.get(), merge) == "A filter merge is stated on a runtime filter sink");
+  CHECK(merge_of(held.get(), {40, 0, 10}) == "A filter merge has at least one sender");
+  CHECK(merge_of(held.get(), {40, 4, 0}) == "A filter merge needs the number of build rows");
+}
