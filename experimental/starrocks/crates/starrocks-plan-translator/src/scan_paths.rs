@@ -1,11 +1,12 @@
-//! Per-scan-node parquet file paths collected from a fragment's broker scan ranges.
+//! Per-scan-node parquet file paths collected from a fragment's broker and HDFS scan ranges.
 
 use std::collections::BTreeMap;
 
+use starrocks_thrift::descriptors::THdfsFileFormat;
 use starrocks_thrift::exprs::TExprNodeType;
 use starrocks_thrift::internal_service::{TExecPlanFragmentParams, TScanRangeParams};
 use starrocks_thrift::plan_nodes::{
-    TBrokerRangeDesc, TBrokerScanRangeParams, TFileFormatType, TFileScanType,
+    TBrokerRangeDesc, TBrokerScanRangeParams, TFileFormatType, TFileScanType, THdfsScanRange,
 };
 use starrocks_thrift::types::TFileType;
 
@@ -15,13 +16,17 @@ use crate::error::{Result, TranslateError};
 /// Parquet files (whole or byte-range slices) for each scan node in a fragment, keyed by plan
 /// node id.
 ///
-/// Built from the fragment's broker scan ranges so `FILE_SCAN` nodes emit Substrait
-/// `local_files` reads DuckDB resolves as `parquet_scan(<paths>)`. Nodes without broker ranges
-/// have no entry and fall back to a named-table read.
+/// Built from the fragment's broker scan ranges (`FILE_SCAN` nodes) and HDFS scan ranges
+/// (`HDFS_SCAN` nodes over Iceberg tables) so both emit Substrait `local_files` reads DuckDB
+/// resolves as `parquet_scan(<paths>)`. Nodes without ranges have no entry.
 ///
 /// Collection fails closed: only the slice that maps faithfully onto a `parquet_scan` over
 /// local files is accepted — a `FILES()` query (not a load), reading local parquet files whose
-/// columns are direct passthroughs to the scan tuple. Byte ranges assigned to this instance are
+/// columns are direct passthroughs to the scan tuple, or the data files of an Iceberg table
+/// that carry no deletes and no column the BE fills from the range (see `check_hdfs_range`).
+/// Those columns bind by name, as the BE binds a file without field ids; a file that has field
+/// ids and predates a rename or a drop-and-add of a column is not detected here. Byte ranges
+/// assigned to this instance are
 /// normalized per file: overlaps are refused (StarRocks reads shared rows once per range, the
 /// engine once per file), adjacent ranges
 /// coalesce, an exact tiling of the whole file collapses to a whole-file read, and anything
@@ -124,6 +129,10 @@ impl ScanFilePaths {
             if range.empty == Some(true) {
                 continue;
             }
+            if let Some(hdfs) = range.scan_range.hdfs_scan_range.as_ref() {
+                self.add_hdfs_range(node_id, hdfs, desc)?;
+                continue;
+            }
             let Some(broker) = range.scan_range.broker_scan_range.as_ref() else {
                 continue;
             };
@@ -146,6 +155,72 @@ impl ScanFilePaths {
                     });
             }
         }
+        Ok(())
+    }
+
+    /// Validates one HDFS scan range and appends its file and byte range to `node_id`.
+    fn add_hdfs_range(
+        &mut self,
+        node_id: i32,
+        range: &THdfsScanRange,
+        desc: &DescriptorTable,
+    ) -> Result<()> {
+        // Other table formats place and name their columns by rules this read does not model
+        // (Hive partition values, Delta column mapping, Hudi log files).
+        let Some(location) = range
+            .table_id
+            .and_then(|table_id| desc.iceberg_table_location(table_id))
+        else {
+            return Err(Self::unsupported(
+                node_id,
+                "only HDFS scan ranges of an Iceberg table are supported",
+            ));
+        };
+        Self::check_hdfs_range(node_id, range)?;
+        let non_empty = |path: &Option<String>| path.clone().filter(|path| !path.is_empty());
+        let path = match (non_empty(&range.full_path), non_empty(&range.relative_path)) {
+            (Some(full_path), _) => full_path,
+            // The FE names a data file under the table's location by the rest of its path, and
+            // the BE puts the two together again.
+            (None, Some(relative_path)) if !location.is_empty() => format!(
+                "{}/{}",
+                location.trim_end_matches('/'),
+                relative_path.trim_start_matches('/')
+            ),
+            _ => {
+                return Err(Self::unsupported(
+                    node_id,
+                    "an HDFS scan range without a file path is not supported",
+                ));
+            }
+        };
+        let path = path.as_str();
+        Self::check_local_path(node_id, path)?;
+        let (Some(start), Some(size)) = (range.offset, range.length) else {
+            return Err(Self::unsupported(
+                node_id,
+                "an HDFS scan range without an offset and a length is not supported",
+            ));
+        };
+        // Refused here: `resolve_ranges` reads a size of -1 as "to end of file", which is the
+        // broker range's encoding, not this one's.
+        if size < 0 {
+            return Err(Self::unsupported(node_id, "scan range has a negative size"));
+        }
+        let node_paths = self.by_node.entry(node_id).or_default();
+        if !node_paths.iter().any(|known| known == path) {
+            node_paths.push(path.to_string());
+        }
+        self.byte_ranges
+            .entry(node_id)
+            .or_default()
+            .entry(path.to_string())
+            .or_default()
+            .push(ByteRange {
+                start,
+                size,
+                file_size: range.file_length,
+            });
         Ok(())
     }
 
@@ -393,6 +468,65 @@ impl ScanFilePaths {
             ));
         }
         Self::check_local_path(node_id, &desc.path)
+    }
+
+    /// Rejects an HDFS scan range outside the supported slice: a byte range of a parquet data
+    /// file of an Iceberg table, read by column name with nothing added or removed.
+    fn check_hdfs_range(node_id: i32, range: &THdfsScanRange) -> Result<()> {
+        if range.file_format != Some(THdfsFileFormat::PARQUET) {
+            return Err(Self::unsupported(
+                node_id,
+                "only parquet HDFS scan ranges are supported",
+            ));
+        }
+        // Position deletes, equality deletes and deletion vectors remove rows the data file
+        // still holds; reading the file alone would return them.
+        if range
+            .delete_files
+            .as_ref()
+            .is_some_and(|files| !files.is_empty())
+            || range
+                .delete_column_slot_ids
+                .as_ref()
+                .is_some_and(|slots| !slots.is_empty())
+            || range.deletion_vector_descriptor.is_some()
+        {
+            return Err(Self::unsupported(
+                node_id,
+                "Iceberg delete files are not supported",
+            ));
+        }
+        // The BE fills these columns from the range, not from the file; `parquet_scan` would
+        // not find them under their names.
+        if range
+            .identity_partition_slot_ids
+            .as_ref()
+            .is_some_and(|slots| !slots.is_empty())
+        {
+            return Err(Self::unsupported(
+                node_id,
+                "identity partition columns filled from the scan range are not supported",
+            ));
+        }
+        if range
+            .extended_columns
+            .as_ref()
+            .is_some_and(|columns| !columns.is_empty())
+        {
+            return Err(Self::unsupported(
+                node_id,
+                "extended columns filled from the scan range are not supported",
+            ));
+        }
+        // A split read through a JNI reader, or one that is a serialized metadata-table split,
+        // is not a plain read of the named file.
+        if range.use_iceberg_jni_metadata_reader == Some(true) || range.serialized_split.is_some() {
+            return Err(Self::unsupported(
+                node_id,
+                "Iceberg metadata-table scan ranges are not supported",
+            ));
+        }
+        Ok(())
     }
 
     /// Rejects non-local URI schemes and glob metacharacters in a scan path.

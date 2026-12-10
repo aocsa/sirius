@@ -50,6 +50,9 @@ struct TableInfo {
     db_name: String,
     /// StarRocks table name.
     table_name: String,
+    /// The table location of an Iceberg table (empty if the FE sent none); `None` for any
+    /// other table.
+    iceberg_location: Option<String>,
 }
 
 /// Key into the slot map: a slot is identified by its owning tuple plus its slot id.
@@ -99,6 +102,10 @@ impl TryFrom<&TDescriptorTable> for DescriptorTable {
                     TableInfo {
                         db_name: table.db_name.clone(),
                         table_name: table.table_name.clone(),
+                        iceberg_location: table
+                            .iceberg_table
+                            .as_ref()
+                            .map(|iceberg| iceberg.location.clone().unwrap_or_default()),
                     },
                 )
             })
@@ -256,6 +263,12 @@ impl DescriptorTable {
                 nullability: r#type::Nullability::Required as i32,
             }),
         })
+    }
+
+    /// The table location of Iceberg table `table_id`, empty if the FE sent none. `None` when
+    /// `table_id` is not an Iceberg table of this descriptor table.
+    pub(crate) fn iceberg_table_location(&self, table_id: i64) -> Option<&str> {
+        self.tables.get(&table_id)?.iceberg_location.as_deref()
     }
 
     /// Returns the Substrait named-table path for a tuple's backing table.

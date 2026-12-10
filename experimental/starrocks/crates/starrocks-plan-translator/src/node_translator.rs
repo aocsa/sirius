@@ -271,7 +271,7 @@ fn translate_file_scan(
     translate_scan(node, children, tuple_id, ctx)
 }
 
-/// Builds a named-table read for `HDFS_SCAN_NODE`.
+/// Builds a local-files read for `HDFS_SCAN_NODE` from its scan ranges.
 fn translate_hdfs_scan(
     node: &TPlanNode,
     children: Vec<TranslatedRel>,
@@ -287,6 +287,40 @@ fn translate_hdfs_scan(
             context: "HDFS_SCAN_NODE",
             field: "tuple_id",
         })?;
+    // No engine catalog holds the FE's external tables, so a named-table read could only fail
+    // later, at the engine's bind. The BE returns no rows here: the scan's files were all
+    // pruned, or this instance holds only the end marker of an incremental delivery.
+    if ctx.scan_paths.for_node(node.node_id).is_empty() {
+        return Err(TranslateError::UnsupportedScanRange {
+            node_id: node.node_id,
+            reason: "an HDFS scan instance with no file to read is not supported",
+        });
+    }
+    // The BE computes these columns instead of reading them (a row count from the range's
+    // `record_count`, row lineage, file path and position); no data file holds them under
+    // these names, or it holds values the BE would replace.
+    const COMPUTED_COLUMNS: [&str; 9] = [
+        "___count___",
+        "$data_sequence_number",
+        "$spec_id",
+        "_row_id",
+        "_last_updated_sequence_number",
+        "_file",
+        "_pos",
+        "_row_source_id",
+        "_scan_range_id",
+    ];
+    if ctx.desc.named_struct(tuple_id)?.names.iter().any(|name| {
+        COMPUTED_COLUMNS
+            .iter()
+            .any(|computed| name.eq_ignore_ascii_case(computed))
+    }) {
+        return Err(TranslateError::UnsupportedPlanNode {
+            node_id: node.node_id,
+            node_type: node.node_type,
+            reason: "a scan column that the BE computes instead of reading is not supported",
+        });
+    }
     translate_scan(node, children, tuple_id, ctx)
 }
 
@@ -1539,11 +1573,10 @@ fn and_conditions(
 
 /// Builds a Substrait read for a StarRocks scan tuple.
 ///
-/// With `file_paths` present (FILE_SCAN broker ranges) it emits a `local_files`
-/// parquet read so DuckDB's Substrait reader resolves the scan to
-/// `parquet_scan(<paths>)`. v1 assumes parquet files whose column order matches
-/// the scan tuple's slot order, which holds for `FILES()` `SELECT *`. Without
-/// paths (e.g. HDFS scans) it falls back to a named-table read.
+/// With `file_paths` present (FILE_SCAN broker ranges, HDFS_SCAN ranges of an Iceberg
+/// table) it emits a `local_files` parquet read so DuckDB's Substrait reader resolves the
+/// scan to `parquet_scan(<paths>)`, which binds the file's columns to the scan tuple's slot
+/// names. Without paths it falls back to a named-table read.
 fn scan_rel(
     desc: &DescriptorTable,
     tuple_id: i32,
