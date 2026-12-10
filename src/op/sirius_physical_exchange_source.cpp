@@ -20,6 +20,7 @@
 #include "cudf/cudf_utils.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exchange/exchange_service.hpp"
+#include "exchange/ghost_tag.hpp"
 #include "exec/query_lifecycle_registry.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "pipeline/sirius_pipeline.hpp"
@@ -42,6 +43,7 @@ struct sirius_physical_exchange_source::state {
   std::mutex mutex;
   std::set<exchange::worker_t> const senders;
   bool const ordered;
+  bool const ghost;
   /// Unordered: the repository of the port from this worker's sink, once wired. Batches queued
   /// there can be spilled under memory pressure; a deque outside any repository cannot.
   cucascade::shared_data_repository* repo = nullptr;
@@ -51,7 +53,8 @@ struct sirius_physical_exchange_source::state {
   sirius::query_id_t query_id{};
   /// Unordered: batches that arrived before the port was wired, in arrival order.
   std::deque<std::shared_ptr<cucascade::data_batch>> queue;
-  /// Ordered: batches by (sender, batch number), released together.
+  /// Ordered: batches by (sender, batch number), released together. Ghost: by (sender, tag),
+  /// released one (target, side) at a time.
   /// TODO(#2376): `queue` and `held` live outside any repository, so they cannot spill.
   std::map<std::pair<exchange::worker_t, std::uint64_t>, std::shared_ptr<cucascade::data_batch>>
     held;
@@ -63,8 +66,8 @@ struct sirius_physical_exchange_source::state {
   /// Whether a task has taken any batch from this source.
   bool delivered = false;
 
-  state(std::set<exchange::worker_t> sender_workers, bool is_ordered)
-    : senders(std::move(sender_workers)), ordered(is_ordered)
+  state(std::set<exchange::worker_t> sender_workers, bool is_ordered, bool is_ghost)
+    : senders(std::move(sender_workers)), ordered(is_ordered), ghost(is_ghost)
   {
   }
 
@@ -125,7 +128,7 @@ struct sirius_physical_exchange_source::receiver : exchange::inbound {
       if (!s->senders.contains(from) || s->ended.contains(from)) {
         s->error = std::make_exception_ptr(
           sirius::internal_exception("exchange source: an unexpected batch from worker {}", from));
-      } else if (s->ordered) {
+      } else if (s->ordered || s->ghost) {
         // Released once every sender has ended. A number seen twice would drop a batch.
         if (s->held.emplace(std::make_pair(from, batch), std::move(data)).second) { return; }
         s->error = std::make_exception_ptr(sirius::internal_exception(
@@ -172,14 +175,19 @@ sirius_physical_exchange_source::sirius_physical_exchange_source(
   std::shared_ptr<exchange::exchange_service> service,
   exchange::stream_id stream,
   std::set<exchange::worker_t> senders,
-  bool ordered)
+  bool ordered,
+  bool ghost)
   : sirius_physical_operator(
       SiriusPhysicalOperatorType::EXCHANGE_SOURCE, std::move(types), estimated_cardinality),
     _service(std::move(service)),
     _stream(stream),
-    _state(std::make_shared<state>(std::move(senders), ordered))
+    _state(std::make_shared<state>(std::move(senders), ordered, ghost))
 {
   if (!_service) { throw sirius::invalid_input_exception("exchange source: no exchange service"); }
+  if (ordered && ghost) {
+    throw sirius::invalid_input_exception(
+      "exchange source: an ordered gather's batch numbers are not ghost tags");
+  }
   for (auto const r : _state->senders) {
     if (r >= _service->world_size()) {
       throw sirius::invalid_input_exception(
@@ -240,7 +248,9 @@ void sirius_physical_exchange_source::bind_repository()
 {
   // Ports are wired after the plan is built, and a peer may send before then; the task creator
   // only asks once they are.
-  if (_state->repo != nullptr || _state->ordered || _state->lifecycle == nullptr) { return; }
+  if (_state->repo != nullptr || _state->ordered || _state->ghost || _state->lifecycle == nullptr) {
+    return;
+  }
   auto pipeline = _state->pipeline.lock();
   if (!pipeline) { return; }
   for (auto const& p : get_ports()) {
@@ -287,6 +297,7 @@ bool sirius_physical_exchange_source::all_ports_empty()
 std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_input_data()
 {
   std::vector<std::shared_ptr<cucascade::data_batch>> batches;
+  std::optional<std::size_t> position;
   cucascade::memory::memory_space* empty_on = nullptr;
   {
     std::lock_guard lock{_state->mutex};
@@ -297,6 +308,20 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
       _state->queue.pop_front();
     } else if (auto batch = _state->repo ? _state->repo->pop_next_data_batch() : nullptr) {
       batches.push_back(std::move(batch));
+    } else if (_state->ghost && _state->all_ended() && !_state->held.empty()) {
+      // `held` is in (sender, tag) order, and tags of one target and side differ by their source
+      // alone: a scan keeps (sender, source) order.
+      auto const group_of = [](std::uint64_t number) {
+        auto tag   = exchange::ghost_tag::decode(number);
+        tag.source = 0;
+        return tag.encode();
+      };
+      position = group_of(_state->held.begin()->first.second);
+      std::erase_if(_state->held, [&](auto& arrival) {
+        if (group_of(arrival.first.second) != *position) { return false; }
+        batches.push_back(std::move(arrival.second));
+        return true;
+      });
     } else if (_state->all_ended() && !_state->held.empty()) {
       for (auto& [key, batch] : _state->held) {
         batches.push_back(std::move(batch));
@@ -322,14 +347,14 @@ std::unique_ptr<operator_data> sirius_physical_exchange_source::get_next_task_in
       make_data_batch(std::move(empty), *empty_on, cudf::get_default_stream(), batch_telemetry()));
   }
   if (batches.empty()) { return nullptr; }
-  return std::make_unique<pipelineable_operator_data>(std::move(batches));
+  return std::make_unique<pipelineable_operator_data>(std::move(batches), position);
 }
 
 std::unique_ptr<operator_data> sirius_physical_exchange_source::execute(
   const operator_data& input, ::cuda::stream_ref /*stream*/)
 {
-  return std::make_unique<pipelineable_operator_data>(
-    dynamic_cast<const pipelineable_operator_data&>(input).get_data_batches());
+  auto const& data = dynamic_cast<const pipelineable_operator_data&>(input);
+  return std::make_unique<pipelineable_operator_data>(data.get_data_batches(), data.get_position());
 }
 
 std::size_t sirius_physical_exchange_source::no_history_peak_memory_estimate(

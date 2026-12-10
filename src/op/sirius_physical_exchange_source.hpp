@@ -46,6 +46,12 @@ namespace sirius::op {
  * i-th range, and its sink numbers its batches by MERGE_SORT's positions (exchange_spec::ordered),
  * or in send order when they carry none.
  *
+ * Ghost, its sinks are in ghost mode and each batch's number is a ghost_tag. Nothing is released
+ * until every sender has ended; then the batches of one (target, side) go out as one task, by
+ * sender worker and within a sender by source partition. After a distributed sort worker i holds
+ * the i-th range, so that is key order. The task's position is the tag without its source: the
+ * consumer puts the task's rows before or after its own partition `target`.
+ *
  * The stream ends once every expected sender has ended. A failed exchange surfaces as the
  * exception of the next task this source hands out.
  */
@@ -56,12 +62,15 @@ class sirius_physical_exchange_source : public sirius_physical_operator {
   /// @param senders The workers that send on @p stream: every worker, or none on a worker a gather
   ///        does not target.
   /// @param ordered Release by (worker, batch number) once every sender has ended.
+  /// @param ghost Release one task per ghost_tag target and side once every sender has ended.
+  /// @throws sirius::invalid_input_exception when both @p ordered and @p ghost are set.
   sirius_physical_exchange_source(duckdb::vector<sirius::logical_type> types,
                                   std::size_t estimated_cardinality,
                                   std::shared_ptr<exchange::exchange_service> service,
                                   exchange::stream_id stream,
                                   std::set<exchange::worker_t> senders,
-                                  bool ordered);
+                                  bool ordered,
+                                  bool ghost = false);
   ~sirius_physical_exchange_source() override;
 
   [[nodiscard]] exchange::stream_id stream() const noexcept { return _stream; }
