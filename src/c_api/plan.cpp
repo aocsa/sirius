@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -186,6 +187,58 @@ const sirius_plan_node* right_of(const sirius_plan_node& node)
   if (auto value = std::get_if<nested_loop_join>(&node.value)) { return value->right.get(); }
   return nullptr;
 }
+const char* type_name(sirius_data_type type)
+{
+  constexpr std::array names{"Boolean", "Int64", "String", "Float64", "Date32", "Int32"};
+  return names[type - 1];
+}
+bool counts(sirius_aggregate_function function)
+{
+  return function == SIRIUS_AGGREGATE_COUNT_STAR || function == SIRIUS_AGGREGATE_COUNT;
+}
+/// The type of the final value of @p function over an input of type @p input, which is also the
+/// type of the first column of its state.
+sirius_data_type measure_type(sirius_aggregate_function function, sirius_data_type input)
+{
+  return counts(function) ? sirius_data_type{SIRIUS_TYPE_INT64} : input;
+}
+/// The types of the columns that hold @p states, in order: one per state, and the Float64 sum
+/// and the Int64 count of an average.
+std::vector<sirius_data_type> state_column_types(const std::vector<aggregate_state>& states)
+{
+  std::vector<sirius_data_type> types;
+  for (const auto& state : states) {
+    types.push_back(measure_type(state.function, state.input));
+    if (state.function == SIRIUS_AGGREGATE_AVG) { types.push_back(SIRIUS_TYPE_INT64); }
+  }
+  return types;
+}
+struct node_states {
+  std::vector<aggregate_state> states;
+  size_t key_columns;
+};
+/// The states of @p node and the number of key columns before its state columns; none for a
+/// node that has no states.
+std::optional<node_states> states_of(const sirius_plan_node& node)
+{
+  if (auto value = std::get_if<aggregate>(&node.value);
+      value && value->phase == SIRIUS_AGGREGATE_PARTIAL) {
+    node_states result{{}, value->keys.size()};
+    const auto& columns = value->input->schema->fields;
+    for (const auto& measure : value->measures) {
+      bool counts_rows = measure.function == SIRIUS_AGGREGATE_COUNT_STAR;
+      result.states.push_back(
+        {measure.function, counts_rows ? sirius_data_type{0} : columns[measure.column].type});
+    }
+    return result;
+  }
+  if (auto value = std::get_if<exchange_source>(&node.value);
+      value && !value->port.states.empty()) {
+    auto state_columns = state_column_types(value->port.states).size();
+    return node_states{value->port.states, node.schema->fields.size() - state_columns};
+  }
+  return std::nullopt;
+}
 bool is_terminal(const sirius_plan_node& node)
 {
   return std::holds_alternative<exchange_sink>(node.value) ||
@@ -214,10 +267,23 @@ std::string column_names(const sirius_schema& schema, const std::vector<size_t>*
   }
   return result;
 }
+/// @p function as a plan description names it.
+const char* function_name(sirius_aggregate_function function)
+{
+  constexpr std::array functions{"count", "sum", "avg", "min", "max", "count"};
+  return functions[function - SIRIUS_AGGREGATE_COUNT_STAR];
+}
 /// The contract of @p port over the columns of @p schema, as
-/// `edge=2 hash=murmur3 keys=[a, b] partitions=4 senders=2`.
+/// `edge=2 hash=murmur3 keys=[a, b] partitions=4 senders=2 states=[count(*), sum(Int64)]`.
 std::string port_text(const sirius_schema& schema, const port& port)
 {
+  std::string states;
+  for (const auto& state : port.states) {
+    states += states.empty() ? " states=[" : ", ";
+    states += std::string(function_name(state.function)) + "(" +
+              (state.input ? type_name(state.input) : "*") + ")";
+  }
+  if (!states.empty()) { states += "]"; }
   constexpr std::array hashes{"murmur3"};
   std::string scheme = "broadcast";
   if (port.scheme == SIRIUS_PARTITION_SINGLE) { scheme = "single"; }
@@ -227,7 +293,7 @@ std::string port_text(const sirius_schema& schema, const port& port)
   }
   return "edge=" + std::to_string(port.edge_id) + " " + scheme +
          " partitions=" + std::to_string(port.partition_count) +
-         " senders=" + std::to_string(port.sender_count);
+         " senders=" + std::to_string(port.sender_count) + states;
 }
 /// The keys of a sort or a top-N over @p schema, as `a asc, b desc nulls first`.
 std::string sort_keys_text(const sirius_schema& schema, const std::vector<sort_key>& keys)
@@ -304,14 +370,14 @@ std::string node_text(const sirius_plan_node& node,
   std::string measures;
   for (const auto& measure : value.measures) {
     if (!measures.empty()) { measures += ", "; }
-    constexpr std::array functions{"sum", "avg", "min", "max", "count"};
     measures += measure.function == SIRIUS_AGGREGATE_COUNT_STAR
                   ? "count(*)"
-                  : std::string(functions[measure.function - SIRIUS_AGGREGATE_SUM]) + "(" +
+                  : std::string(function_name(measure.function)) + "(" +
                       absl::CHexEscape(input.fields[measure.column].name) + ")";
   }
-  return "Aggregate single keys=[" + column_names(input, &value.keys) + "] measures=[" + measures +
-         "]";
+  constexpr std::array phases{"single", "partial", "final"};
+  return std::string("Aggregate ") + phases[value.phase - SIRIUS_AGGREGATE_SINGLE] + " keys=[" +
+         column_names(input, &value.keys) + "] measures=[" + measures + "]";
 }
 /// The lines of @p node and of what is under it: @p first before its own line, @p rest before
 /// the lines of its inputs.
@@ -351,8 +417,13 @@ std::vector<sort_key> sort_keys_of(const sirius_plan_node& input,
 /// sirius_port.
 port port_of(const sirius_port& stated, size_t columns)
 {
-  port result{
-    stated.edge_id, stated.scheme, stated.hash, {}, stated.partition_count, stated.sender_count};
+  port result{stated.edge_id,
+              stated.scheme,
+              stated.hash,
+              {},
+              stated.partition_count,
+              stated.sender_count,
+              {}};
   if (stated.scheme == SIRIUS_PARTITION_HASH) {
     require(stated.hash != 0, "A hash port states its hash function");
     require(stated.hash == SIRIUS_HASH_MURMUR3, "Unknown hash function");
@@ -374,12 +445,19 @@ port port_of(const sirius_port& stated, size_t columns)
   require(stated.scheme != SIRIUS_PARTITION_SINGLE || stated.partition_count == 1,
           "A single port has one partition");
   require(stated.sender_count != 0, "A port has at least one sender");
+  require(stated.states || !stated.state_count, "Port states are NULL");
+  for (size_t i = 0; i < stated.state_count; ++i) {
+    auto [function, input] = stated.states[i];
+    require(function >= SIRIUS_AGGREGATE_COUNT_STAR && function <= SIRIUS_AGGREGATE_COUNT,
+            "Unknown aggregate function");
+    bool reads = function == SIRIUS_AGGREGATE_COUNT_STAR
+                   ? input == 0
+                   : input == SIRIUS_TYPE_FLOAT64 ||
+                       (input == SIRIUS_TYPE_INT64 && function != SIRIUS_AGGREGATE_AVG);
+    require(reads, "State input type does not fit its function");
+    result.states.push_back({function, input});
+  }
   return result;
-}
-const char* type_name(sirius_data_type type)
-{
-  constexpr std::array names{"Boolean", "Int64", "String", "Float64", "Date32", "Int32"};
-  return names[type - 1];
 }
 std::string describe(const sirius_plan_node& root)
 {
@@ -884,12 +962,13 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
   return create(out_node, out_error, [&] {
     require(input != nullptr, "Aggregate input is NULL");
     require(!is_terminal(*input), "A terminal node cannot be an input");
-    require(phase == SIRIUS_AGGREGATE_SINGLE, "Unknown aggregate phase");
+    require(phase >= SIRIUS_AGGREGATE_SINGLE && phase <= SIRIUS_AGGREGATE_FINAL,
+            "Unknown aggregate phase");
     require(key_count || measure_count, "Expected at least one key or measure");
     require((keys || !key_count) && (measures || !measure_count), "Keys or measures are NULL");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
     const auto& columns = input->schema->fields;
-    aggregate value{acquire(input), {}, {}};
+    aggregate value{acquire(input), phase, {}, {}};
     std::vector<field> output;
     std::set<std::string> names;
     for (size_t i = 0; i < key_count; ++i) {
@@ -900,31 +979,58 @@ sirius_status sirius_plan_aggregate(const sirius_plan_node* input,
       output.push_back(columns[keys[i]]);
       names.insert(columns[keys[i]].name);
     }
+    bool merges = phase == SIRIUS_AGGREGATE_FINAL;
+    std::vector<aggregate_state> merged;
+    if (merges) {
+      auto states = states_of(*input);
+      require(states || !measure_count, "Final aggregate input has no states");
+      auto key_columns = states ? states->key_columns : columns.size();
+      if (states) { merged = std::move(states->states); }
+      require(measure_count == merged.size(),
+              "A final aggregate has one measure per state of its input");
+      bool in_order = key_count == key_columns;
+      for (size_t i = 0; in_order && i < key_count; ++i) {
+        in_order = keys[i] == i;
+      }
+      require(in_order, "A final aggregate keeps the key columns of its input in order");
+    }
+    size_t state_column = key_count;
     for (size_t i = 0; i < measure_count; ++i) {
       const auto& measure = measures[i];
       require(measure.function >= SIRIUS_AGGREGATE_COUNT_STAR &&
                 measure.function <= SIRIUS_AGGREGATE_COUNT,
               "Unknown aggregate function");
-      bool counts = measure.function == SIRIUS_AGGREGATE_COUNT_STAR ||
-                    measure.function == SIRIUS_AGGREGATE_COUNT;
-      bool counts_rows      = measure.function == SIRIUS_AGGREGATE_COUNT_STAR;
+      bool averages         = measure.function == SIRIUS_AGGREGATE_AVG;
+      bool counts_rows      = measure.function == SIRIUS_AGGREGATE_COUNT_STAR && !merges;
       sirius_data_type type = SIRIUS_TYPE_INT64;
-      if (!counts_rows) {
+      if (merges) {
+        require(measure.function == merged[i].function,
+                "A final measure differs from the state of its input");
+        require(measure.column == state_column,
+                "A final measure reads the first column of its state");
+        state_column += averages ? 2 : 1;
+        type = measure_type(measure.function, merged[i].input);
+      } else if (!counts_rows) {
         require(measure.column < columns.size(), "Measure column is out of range");
         type = columns[measure.column].type;
-        if (measure.function == SIRIUS_AGGREGATE_AVG) {
+        if (averages) {
           require(type == SIRIUS_TYPE_FLOAT64, "Average column is not Float64");
         } else {
           require(type == SIRIUS_TYPE_INT64 || type == SIRIUS_TYPE_FLOAT64,
                   "Measure column is not Int64 or Float64");
-          if (counts) { type = SIRIUS_TYPE_INT64; }
+          type = measure_type(measure.function, type);
         }
       }
       auto name = bytes(measure.name, measure.name_size);
       require(is_valid_utf8(name), "Measure name is not UTF-8");
       require(names.insert(name).second, "Duplicate output column name");
       value.measures.push_back({measure.function, counts_rows ? 0 : measure.column});
-      output.push_back({std::move(name), type, !counts});
+      auto count = name + ".count";
+      output.push_back({std::move(name), type, !counts(measure.function)});
+      if (averages && phase == SIRIUS_AGGREGATE_PARTIAL) {
+        require(names.insert(count).second, "Duplicate output column name");
+        output.push_back({std::move(count), SIRIUS_TYPE_INT64, false});
+      }
     }
     owner<sirius_schema> schema(new sirius_schema(std::move(output)));
     return new sirius_plan_node(std::move(schema), std::move(value), input->depth + 1);
@@ -1044,10 +1150,15 @@ sirius_status sirius_plan_exchange_sink(const sirius_plan_node* input,
     require(input && port, "Sink input or port is NULL");
     require(!is_terminal(*input), "A terminal node cannot be an input");
     require(input->depth < max_depth, "Plan node depth exceeds 256");
-    return new sirius_plan_node(
-      acquire(input->schema.get()),
-      exchange_sink{acquire(input), port_of(*port, input->schema->fields.size())},
-      input->depth + 1);
+    auto contract = port_of(*port, input->schema->fields.size());
+    auto states   = states_of(*input);
+    auto carried  = states ? std::move(states->states) : std::vector<aggregate_state>{};
+    require(contract.states.empty() || contract.states == carried,
+            "The states of a sink's port are those of its input");
+    contract.states = std::move(carried);
+    return new sirius_plan_node(acquire(input->schema.get()),
+                                exchange_sink{acquire(input), std::move(contract)},
+                                input->depth + 1);
   });
 }
 sirius_status sirius_plan_exchange_source(const sirius_schema* schema,
@@ -1060,6 +1171,15 @@ sirius_status sirius_plan_exchange_source(const sirius_schema* schema,
     require(schema && port, "Source schema or port is NULL");
     auto contract = port_of(*port, schema->fields.size());
     require(partition < contract.partition_count, "Partition is out of range");
+    auto types          = state_column_types(contract.states);
+    const auto& columns = schema->fields;
+    require(
+      types.size() <= columns.size() &&
+        std::equal(types.begin(),
+                   types.end(),
+                   columns.end() - static_cast<std::ptrdiff_t>(types.size()),
+                   [](sirius_data_type type, const field& column) { return type == column.type; }),
+      "Port states do not fit the schema");
     return new sirius_plan_node(
       acquire(schema), exchange_source{std::move(contract), partition}, 1);
   });
