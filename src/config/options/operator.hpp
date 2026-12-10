@@ -235,6 +235,11 @@ struct operator_options : block_base<operator_options> {
                                                   .fallback(defaults().enable_dense_count_join)
                                                   .describe("fused count-over-outer-join operator")
                                                   .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits")
+      .build();
   config_option<bool> enable_delim_aggregate_reuse =
     option<bool>("enable_delim_aggregate_reuse")
       .fallback(defaults().enable_delim_aggregate_reuse)
@@ -382,6 +387,7 @@ struct operator_options : block_base<operator_options> {
       enable_compressed_materialization,
       enable_dictionary_carrier,
       enable_dense_count_join,
+      stream_right_joins,
       enable_delim_aggregate_reuse,
       enable_equal_join_sharing,
       enable_subquery_aggregate_reuse,
