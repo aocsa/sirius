@@ -648,7 +648,7 @@ std::vector<cudf::data_type> scan_physical_schema(duckdb::LogicalGet& op,
   // unpinned scan follows the native path, and a pinned-native column is not narrowed while
   // serving. A pin that cannot serve every requested column also takes the native disk-read path,
   // avoiding recurring range verification and downcasts.
-  auto const projection = entry->cache_info.column_projection_for(ids);
+  auto const projection = entry->cache_info.column_projection_for(ids, scan_source_names(op));
   if (projection.empty()) { return {}; }
 
   std::vector<cudf::data_type> result;
@@ -802,6 +802,10 @@ sirius_physical_plan_generator::create_streaming_source_plan(duckdb::LogicalGet&
                                                                     binding.expected_senders,
                                                                     read_views,
                                                                     contract_id);
+
+  // GPU admission sizes the stream from the declared count; the cardinality above is one row
+  // for a stream that declared none.
+  source->set_declared_rows(binding.estimated_rows);
 
   // Plan owns op; catalog.built back-pointer for session registration.
   catalog->set_built(bind->stream_id, source.get());
@@ -1305,10 +1309,13 @@ sirius_physical_plan_generator::create_plan(duckdb::LogicalGet& op)
       } else {
         combined = std::move(select_list[0]);
       }
-      filter =
+      auto unpushed =
         duckdb::make_uniq<sirius::op::sirius_physical_filter>(sirius::from_duckdb_vec(filter_types),
                                                               sirius::ast::from_duckdb(*combined),
                                                               op.estimated_cardinality);
+      // These are table filters of the scan, which DuckDB runs in an order of its own.
+      unpushed->is_filter_set = true;
+      filter                  = std::move(unpushed);
     }
   }
   op.ResolveOperatorTypes();
