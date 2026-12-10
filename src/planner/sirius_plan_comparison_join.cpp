@@ -452,33 +452,25 @@ std::vector<duckdb::idx_t> proven_unique_scan_outputs(duckdb::ClientContext& con
   return outputs;
 }
 
-// A correlated IN / ANY / ALL (see sirius_physical_hash_join::is_correlated_mark). DuckDB sends
-// `=` or `<>` here; it plans an ordered comparison as a min/max aggregate under a SINGLE join.
-/// Where an integer or DATE @p value stands among its type's values, or nullopt for another type.
-static std::optional<double> ordinal_of(duckdb::Value const& value)
-{
-  if (value.IsNull()) { return std::nullopt; }
-  if (value.type().id() == duckdb::LogicalTypeId::DATE) {
-    return static_cast<double>(duckdb::DateValue::Get(value).days);
-  }
-  if (value.type().IsIntegral()) { return value.GetValue<double>(); }
-  return std::nullopt;
-}
-
 /// Narrows @p low to @p high to the values @p condition keeps, when it is comparisons of the
-/// filtered column with a constant, joined by AND. False for any other condition.
-static bool narrow_to_range(duckdb::Expression const& condition, double& low, double& high)
+/// filtered column, of type @p type, with a constant of that type, joined by AND. False for any
+/// other condition. The bounds are integers, so a strict comparison moves one by exactly 1.
+static bool narrow_to_range(duckdb::Expression const& condition,
+                            duckdb::LogicalType const& type,
+                            __int128& low,
+                            __int128& high)
 {
   if (condition.GetExpressionType() == duckdb::ExpressionType::CONJUNCTION_AND) {
     auto const& all = condition.Cast<duckdb::BoundConjunctionExpression>().GetChildren();
     return std::ranges::all_of(
-      all, [&](auto const& child) { return narrow_to_range(*child, low, high); });
+      all, [&](auto const& child) { return narrow_to_range(*child, type, low, high); });
   }
   if (!duckdb::BoundComparisonExpression::IsComparison(condition)) { return false; }
   auto comparison     = duckdb::ExpressionType::INVALID;
   auto const constant = duckdb::ExpressionFilter::TryGetColumnConstantComparison(
     condition.Cast<duckdb::BoundFunctionExpression>(), comparison);
-  auto const bound = constant ? ordinal_of(constant->GetValue()) : std::nullopt;
+  if (!constant || constant->GetValue().type() != type) { return false; }
+  auto const bound = transparent::integer_of(constant->GetValue());
   if (!bound) { return false; }
   switch (comparison) {
     case duckdb::ExpressionType::COMPARE_EQUAL:
@@ -538,21 +530,30 @@ static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext
     }
     auto const& filter = entry.Filter().Cast<duckdb::ExpressionFilter>();
     if (!filter.expr || !filter.column_indexes.empty()) { return std::nullopt; }
-    // Footer statistics are kept under the bound name, which a column alias does not change.
-    auto const statistics = bind->file_options.GetColumnStatistics(
-      duckdb::Identifier(scan_source_names(get)[column]), get.returned_types[column]);
-    if (!statistics || !duckdb::NumericStats::HasMinMax(*statistics)) { return std::nullopt; }
-    auto const min = ordinal_of(duckdb::NumericStats::Min(*statistics));
-    auto const max = ordinal_of(duckdb::NumericStats::Max(*statistics));
+    auto const& type = get.returned_types[column];
+    if (!type.IsIntegral() && type.id() != duckdb::LogicalTypeId::DATE) { return std::nullopt; }
+    // DuckDB answers with the supplied or footer-merged column_statistics, or with the
+    // statistics of the one file it opened. Statistics of another kind hold no numeric bounds.
+    if (!get.function.statistics_extended) { return std::nullopt; }
+    duckdb::TableFunctionGetStatisticsInput input(get.bind_data.get(), ids[index]);
+    auto const statistics = get.function.statistics_extended(context, input);
+    if (!statistics || statistics->GetStatsType() != duckdb::StatisticsType::NUMERIC_STATS ||
+        !duckdb::NumericStats::HasMinMax(*statistics)) {
+      return std::nullopt;
+    }
+    auto const min = transparent::integer_of(duckdb::NumericStats::Min(*statistics));
+    auto const max = transparent::integer_of(duckdb::NumericStats::Max(*statistics));
     if (!min || !max || *max < *min) { return std::nullopt; }
     auto low  = *min;
     auto high = *max;
-    if (!narrow_to_range(*filter.expr, low, high)) { return std::nullopt; }
+    if (!narrow_to_range(*filter.expr, type, low, high)) { return std::nullopt; }
     rows = rows_in_value_range(*scan_rows, *min, *max, low, high);
   }
   return rows;
 }
 
+// A correlated IN / ANY / ALL (see sirius_physical_hash_join::is_correlated_mark). DuckDB sends
+// `=` or `<>` here; it plans an ordered comparison as a min/max aggregate under a SINGLE join.
 static bool is_correlated_any_mark(duckdb::LogicalComparisonJoin const& op)
 {
   std::vector<sirius::comparison_type> comparisons;
@@ -1089,11 +1090,11 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
       // Every partition keeps its build rows resident until the whole probe is read, and that
       // state cannot be spilled, so partitioning does not bound it. Build on the kept side only
       // when this process's part of it fits the per-GPU BUILD_PROBE residency budget across its
-      // GPUs. The estimate is of the whole kept side, also on a rank of a distributed plan. A
+      // GPUs. The estimate is of the whole kept side, also on a worker of a distributed plan. A
       // kept side that is a scan under a range uses the range's share of the column's values
       // where that is below DuckDB's estimate.
       auto const num_gpus   = std::max<std::size_t>(1, gpu_spaces.size());
-      auto const ranks      = std::max<std::size_t>(1, op_params.exchange_peers.size());
+      auto const workers    = std::max<std::size_t>(1, op_params.exchange_peers.size());
       auto const kept_rows  = std::min(rhs_cardinality, kept_scan_rows.value_or(rhs_cardinality));
       auto const kept_bytes = sirius::memory::saturating_mul(
         kept_rows,
@@ -1101,23 +1102,23 @@ sirius_physical_plan_generator::plan_comparison_join(duckdb::LogicalComparisonJo
                                                 op_params.avg_variable_column_bytes));
       auto const budget =
         sirius::memory::saturating_mul(num_gpus, op_params.max_build_probe_resident_bytes);
-      if (sirius::planner::kept_side_fits(kept_bytes, ranks, budget)) {
+      if (sirius::planner::kept_side_fits(kept_bytes, workers, budget)) {
         hj.set_kept_build_streaming(true);
         SIRIUS_LOG_DEBUG(
           "[sirius_plan_comparison_join] {} builds on its kept side and streams the probe (probe "
-          "est {} rows, build est {} rows, {} bytes over {} rank(s)).",
+          "est {} rows, build est {} rows, {} bytes over {} worker(s)).",
           duckdb::JoinTypeToString(op.join_type),
           lhs_cardinality,
           kept_rows,
           kept_bytes,
-          ranks);
+          workers);
       } else {
         SIRIUS_LOG_DEBUG(
           "[sirius_plan_comparison_join] {} keeps the STANDARD build: its kept side, est {} "
-          "bytes over {} rank(s), exceeds the {} GPU(s)' residency budget of {} bytes.",
+          "bytes over {} worker(s), exceeds the {} GPU(s)' residency budget of {} bytes.",
           duckdb::JoinTypeToString(op.join_type),
           kept_bytes,
-          ranks,
+          workers,
           num_gpus,
           budget);
       }
