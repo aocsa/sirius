@@ -26,6 +26,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/memory>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/transform.h>
 
@@ -248,8 +249,9 @@ kway_key_comparator kway_key_comparator::create(std::span<const cudf::table_view
   const std::size_t padded_bytes = view_bytes + alignof(cudf::column_device_view);
   auto staging = cudf::detail::make_pinned_vector_async<std::int8_t>(padded_bytes, stream);
   rmm::device_buffer views(padded_bytes, stream, mr);
-  auto* const h_begin = cudf::detail::align_ptr_for_type<cudf::column_device_view>(staging.data());
-  auto* const d_begin = cudf::detail::align_ptr_for_type<cudf::column_device_view>(views.data());
+  auto* const h_begin =
+    cuda::align_up(static_cast<void*>(staging.data()), alignof(cudf::column_device_view));
+  auto* const d_begin = cuda::align_up(views.data(), alignof(cudf::column_device_view));
   // Places the column views at h_begin and their children's views behind them, with the child
   // pointers already relative to d_begin.
   const auto* const d_columns =

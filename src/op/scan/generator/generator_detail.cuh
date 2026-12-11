@@ -20,6 +20,7 @@
 // tests. The hash helpers define the generator's determinism; changing them changes every
 // generated value. The public entry point, generate_batch, is declared in generator_batch.hpp.
 
+#include "cudf/bitmask_buffer.hpp"
 #include "op/scan/generator/generator_batch.hpp"
 #include "op/scan/generator/generator_spec.hpp"
 
@@ -28,7 +29,6 @@
 #include <cudf/utilities/span.hpp>
 
 #include <cuda/stream>
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -119,7 +119,7 @@ struct drawn_column {
   rmm::device_uvector<std::int64_t> ints;    // int64 / varchar (the key before formatting)
   rmm::device_uvector<std::int32_t> ints32;  // int32
   rmm::device_uvector<double> doubles;       // float64
-  rmm::device_buffer null_mask;              // empty when null_fraction == 0
+  bitmask_buffer null_mask;                  // empty when null_fraction == 0
   cudf::size_type null_count{0};
 };
 
@@ -135,7 +135,7 @@ drawn_column draw_column(const generator_spec& spec,
 /// generator_spec.hpp), taking ownership of the null mask. Negative keys are clamped to 0 here,
 /// so the caller passes the raw draw. Defined in generator_strings.cu.
 std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_t> keys,
-                                             rmm::device_buffer null_mask,
+                                             bitmask_buffer null_mask,
                                              cudf::size_type null_count,
                                              const column_spec& column,
                                              std::uint64_t seed,

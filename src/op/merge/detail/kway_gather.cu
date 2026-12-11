@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 
 #include <cudf/column/column.hpp>
@@ -161,7 +162,7 @@ struct copy_short_strings_fn {
 
 /// The output null mask of one column; an empty buffer when no window's column is nullable.
 struct gathered_validity {
-  rmm::device_buffer mask;
+  bitmask_buffer mask;
   rmm::device_uvector<cudf::bitmask_type const*> masks;
   rmm::device_uvector<cudf::size_type> mask_offsets;
   bool nullable{false};
@@ -193,7 +194,7 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
     mask_offsets[i] = col.offset();
     nullable        = nullable || col.nullable();
   }
-  gathered_validity result{rmm::device_buffer{},
+  gathered_validity result{cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                            cudf::detail::make_device_uvector_async(masks, stream, temp_mr),
                            cudf::detail::make_device_uvector_async(mask_offsets, stream, temp_mr),
                            nullable};
@@ -204,7 +205,7 @@ gathered_validity gather_validity(std::span<const cudf::table_view> windows,
     cudf::detail::grid_1d const grid{rows, block_size};
     cudf::detail::valid_if_kernel<block_size>
       <<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
-        static_cast<cudf::bitmask_type*>(result.mask.data()),
+        result.mask.data(),
         cuda::counting_iterator<cudf::size_type>{0},
         rows,
         result.device_fn(map),

@@ -377,7 +377,7 @@ drawn_column draw_column(const generator_spec& spec,
       size_if(column.type == value_type::int64 || column.type == value_type::varchar), stream, mr),
     rmm::device_uvector<std::int32_t>(size_if(column.type == value_type::int32), stream, mr),
     rmm::device_uvector<double>(size_if(column.type == value_type::float64), stream, mr),
-    rmm::device_buffer{0, stream, mr},
+    bitmask_buffer{stream, mr},
     0};
   const thrust::counting_iterator<std::int64_t> first_row{0};
   switch (column.type) {
@@ -397,9 +397,9 @@ drawn_column draw_column(const generator_spec& spec,
 
   if (column.null_fraction > 0 && rows > 0) {
     out.null_mask    = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, stream, mr);
-    auto* const bits = static_cast<cudf::bitmask_type*>(out.null_mask.data());
+    auto* const bits = out.null_mask.data();
     // Every word of the (padded) allocation is written; bits past `rows` are 0.
-    const auto words = static_cast<std::int64_t>(out.null_mask.size() / sizeof(cudf::bitmask_type));
+    const auto words = static_cast<std::int64_t>(out.null_mask.size());
     thrust::transform(policy,
                       first_row,
                       first_row + words,

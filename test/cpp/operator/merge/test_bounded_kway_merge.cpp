@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/bounded_kway_merge.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 #include "operator/merge/merge_test_utils.hpp"
@@ -112,10 +113,8 @@ void set_nulls(cudf::column& column, const std::vector<std::uint8_t>& valids)
       ++null_count;
     }
   }
-  rmm::device_buffer mask(words.data(),
-                          words.size() * sizeof(cudf::bitmask_type),
-                          cudf::get_default_stream(),
-                          cudf::get_current_device_resource_ref());
+  sirius::bitmask_buffer mask{
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), words};
   column.set_null_mask(std::move(mask), null_count);
 }
 
@@ -379,7 +378,7 @@ std::unique_ptr<cudf::column> storage_column(cudf::data_type type, const std::ve
                        typed.size() * sizeof(T),
                        cudf::get_default_stream(),
                        cudf::get_current_device_resource_ref()),
-    rmm::device_buffer{},
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
     0);
 }
 
@@ -968,7 +967,7 @@ TEST_CASE("bounded_kway_merge runs on a non-default stream", "[bounded_kway_merg
 
   rmm::cuda_stream stream;
   const auto actual = bounded_kway_merge(
-    input.windows, input.keys, none, 3000, stream.view(), cudf::get_current_device_resource_ref());
+    input.windows, input.keys, none, 3000, stream, cudf::get_current_device_resource_ref());
   // The call returns after its last sync, so the output is ready without waiting on the stream.
   REQUIRE(actual.output->num_rows() == expected.output->num_rows());
   REQUIRE(actual.consumed == expected.consumed);

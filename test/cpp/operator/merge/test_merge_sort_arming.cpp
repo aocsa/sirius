@@ -141,8 +141,11 @@ std::shared_ptr<data_batch> make_key_and_list_batch(memory_space& space, std::si
 
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(make_int64());
-  cols.push_back(
-    cudf::make_lists_column(size, std::move(offsets_col), make_int64(), 0, rmm::device_buffer{}));
+  cols.push_back(cudf::make_lists_column(size,
+                                         std::move(offsets_col),
+                                         make_int64(),
+                                         0,
+                                         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
   return ::sirius::make_data_batch(std::make_unique<cudf::table>(std::move(cols)),
                                    space,
                                    stream,

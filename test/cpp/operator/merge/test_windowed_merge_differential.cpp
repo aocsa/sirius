@@ -18,6 +18,7 @@
 // over runs in the GPU, HOST and DISK tiers, against a full sort of the same rows.
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/windowed_merge.hpp"
 #include "operator/merge/merge_test_utils.hpp"
 #include "operator/operator_test_utils.hpp"
@@ -93,9 +94,9 @@ Tier tier_of(const cucascade::data_batch& batch)
 // ---------------------------------------------------------------------------
 
 /// The null mask of @p valid (true == valid) and its null count; no mask when @p valid is empty.
-std::pair<rmm::device_buffer, cudf::size_type> make_mask(const std::vector<bool>& valid)
+std::pair<sirius::bitmask_buffer, cudf::size_type> make_mask(const std::vector<bool>& valid)
 {
-  if (valid.empty()) { return {rmm::device_buffer{}, 0}; }
+  if (valid.empty()) { return {cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0}; }
   std::vector<cudf::bitmask_type> words(
     cudf::bitmask_allocation_size_bytes(static_cast<cudf::size_type>(valid.size())) /
       sizeof(cudf::bitmask_type),
@@ -108,10 +109,8 @@ std::pair<rmm::device_buffer, cudf::size_type> make_mask(const std::vector<bool>
       ++nulls;
     }
   }
-  return {rmm::device_buffer(words.data(),
-                             words.size() * sizeof(cudf::bitmask_type),
-                             cudf::get_default_stream(),
-                             cudf::get_current_device_resource_ref()),
+  return {sirius::bitmask_buffer{
+            cudf::get_default_stream(), cudf::get_current_device_resource_ref(), words},
           nulls};
 }
 

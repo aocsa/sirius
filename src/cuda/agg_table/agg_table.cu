@@ -1420,12 +1420,11 @@ struct table::impl {
     auto const size  = static_cast<cudf::size_type>(n);
     auto g           = grid_for(n);
     auto make_mask   = [&](int word, int64_t nrow, cudf::size_type& nulls) {
-      rmm::device_buffer mk =
-        cudf::create_null_mask(size, cudf::mask_state::UNINITIALIZED, stream, out_mr);
+      auto mk = cudf::create_null_mask(size, cudf::mask_state::UNINITIALIZED, stream, out_mr);
       out_mask_kernel<<<grid_for(n, 32), KBLOCK, 0, stream.get()>>>(
-        static_cast<uint32_t*>(mk.data()), rows, W, word, nrow, n);
+        mk.data(), rows, W, word, nrow, n);
       check(cudaGetLastError(), "agg_table: out_mask_kernel");
-      nulls = cudf::null_count(static_cast<cudf::bitmask_type const*>(mk.data()), 0, size, stream);
+      nulls = cudf::null_count(mk.data(), 0, size, stream);
       return mk;
     };
     std::vector<std::unique_ptr<cudf::column>> cols;
@@ -1434,7 +1433,7 @@ struct table::impl {
       out_key_kernel<<<g, KBLOCK, 0, stream.get()>>>(
         static_cast<uint8_t*>(data.data()), key_store, rows, W, n);
       check(cudaGetLastError(), "agg_table: out_key_kernel");
-      rmm::device_buffer mk{0, stream, out_mr};
+      ::cuda::device_buffer<cudf::bitmask_type> mk{stream, out_mr};
       cudf::size_type nulls = 0;
       if (null_row >= 0) mk = make_mask(-1, null_row, nulls);
       cols.push_back(
@@ -1459,11 +1458,11 @@ struct table::impl {
         sq >= 0 ? hi[static_cast<std::size_t>(sq)] : nullptr,
         n);
       check(cudaGetLastError(), "agg_table: out_value_kernel");
-      rmm::device_buffer mk{0, stream, out_mr};
+      ::cuda::device_buffer<cudf::bitmask_type> mk{stream, out_mr};
       cudf::size_type nulls = 0;
       if (L.agg_valid[a] >= 0) {
         mk = make_mask(L.agg_valid[a], -1, nulls);
-        if (nulls == 0) mk = rmm::device_buffer{0, stream, out_mr};
+        if (nulls == 0) mk = ::cuda::device_buffer<cudf::bitmask_type>{stream, out_mr};
       }
       cols.push_back(
         std::make_unique<cudf::column>(type, size, std::move(data), std::move(mk), nulls));
@@ -1577,8 +1576,8 @@ struct table::impl {
         }
       }
       sync(stream);
-      res.unapplied =
-        std::make_unique<cudf::column>(std::move(map), rmm::device_buffer{0, stream, mr}, 0);
+      res.unapplied = std::make_unique<cudf::column>(
+        std::move(map), ::cuda::device_buffer<cudf::bitmask_type>{stream, mr}, 0);
     }
     if (!tk.refused && tk.left_partials != 0) {
       uint32_t const W = static_cast<uint32_t>(lay->ns) + 1;

@@ -86,7 +86,7 @@ struct format_varchar_fn {
 }  // namespace
 
 std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_t> keys,
-                                             rmm::device_buffer null_mask,
+                                             bitmask_buffer null_mask,
                                              cudf::size_type null_count,
                                              const column_spec& column,
                                              std::uint64_t seed,
@@ -109,7 +109,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
     throw std::invalid_argument("generator: VARCHAR null count out of range");
   }
   if (null_count > 0 &&
-      null_mask.size() < cudf::num_bitmask_words(rows) * sizeof(cudf::bitmask_type)) {
+      null_mask.size() < static_cast<std::size_t>(cudf::num_bitmask_words(rows))) {
     throw std::invalid_argument("generator: VARCHAR null mask is too small for the row count");
   }
   if (rows == 0) { return cudf::make_empty_column(cudf::type_id::STRING); }
@@ -117,9 +117,7 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
   const auto min_length = static_cast<std::int64_t>(column.p1);
   const auto max_drawn  = static_cast<std::int64_t>(column.p2);
   format_varchar_fn fn{.keys         = keys.data(),
-                       .null_mask    = null_count > 0
-                                         ? static_cast<const cudf::bitmask_type*>(null_mask.data())
-                                         : nullptr,
+                       .null_mask    = null_count > 0 ? null_mask.data() : nullptr,
                        .min_length   = min_length,
                        .length_range = static_cast<std::uint64_t>(max_drawn - min_length + 1),
                        .batch_key    = batch_key(seed, batch_index),
@@ -131,7 +129,9 @@ std::unique_ptr<cudf::column> format_varchar(cudf::device_span<const std::int64_
                                    std::move(offsets),
                                    chars.release(),
                                    null_count,
-                                   null_count > 0 ? std::move(null_mask) : rmm::device_buffer{});
+                                   null_count > 0
+                                     ? std::move(null_mask)
+                                     : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 }  // namespace sirius::op::scan::generator::detail

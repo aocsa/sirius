@@ -17,6 +17,7 @@
 #include "op/order/encoded_sort_order.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/traits.hpp>
@@ -722,7 +723,8 @@ std::unique_ptr<cudf::column> encoded_sorted_order(
       policy, tied.row.begin(), tied.row.end(), tied.position.begin(), result.begin());
   }
   if (stats != nullptr) { *stats = local; }
-  return std::make_unique<cudf::column>(std::move(result), rmm::device_buffer{}, 0);
+  return std::make_unique<cudf::column>(
+    std::move(result), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0);
 }
 
 }  // namespace sirius::op::order

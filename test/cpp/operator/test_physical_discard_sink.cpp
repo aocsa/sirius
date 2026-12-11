@@ -24,6 +24,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
@@ -425,12 +426,13 @@ TEST_CASE("sirius_physical_discard_sink order check refuses a key type it cannot
                                                       default_stream(),
                                                       space.get_default_allocator()));
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_structs_column(static_cast<cudf::size_type>(values.size()),
-                                                std::move(children),
-                                                0,
-                                                {},
-                                                default_stream(),
-                                                space.get_default_allocator()));
+    columns.push_back(
+      cudf::make_structs_column(static_cast<cudf::size_type>(values.size()),
+                                std::move(children),
+                                0,
+                                cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                default_stream(),
+                                space.get_default_allocator()));
     return sirius::make_data_batch(
       std::make_unique<cudf::table>(std::move(columns)), space, default_stream(), {});
   };

@@ -48,6 +48,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -445,7 +446,7 @@ TEST_CASE("sirius_discard COPY plan returns the query's row count",
         rows = result->Collection().GetRows().GetValue(0, 0).GetValue<std::int64_t>();
       },
       window.query_id());
-    window.finish();
+    std::move(window).finish();
     return rows;
   };
   auto const source = std::string("SELECT k2, k1 FROM ") + kSource;

@@ -1080,7 +1080,7 @@ TEST_CASE("windowed_merger keeps its windows across run() calls on different str
     views.push_back(chunks.back()->view());
   }
   for (const auto& stream : owned) {
-    stream.sync();
+    stream.synchronize();
   }
   CHECK(chunks.size() == stats.rounds);
   CHECK(tables_equal(cudf::concatenate(views)->view(), expected->view()));
@@ -1264,7 +1264,7 @@ TEST_CASE("windowed_merger follows a batch that changes tier while its rows are 
     auto mut = runs.back().batches[0]->to_mutable();
     mut.convert_to<cucascade::host_data_representation>(
       sirius::converter_registry::get(), fx.host, fx.stream);
-    fx.stream.sync();
+    fx.stream.synchronize();
   }
   auto expected = expected_full_sort(runs, keys);
   auto cursors  = make_cursors(runs);
@@ -1295,14 +1295,14 @@ TEST_CASE("windowed_merger follows a batch that changes tier while its rows are 
     auto mut = runs[0].batches[0]->to_mutable();
     mut.convert_to<cucascade::disk_data_representation>(
       sirius::converter_registry::get(), fx.disk, fx.stream);
-    fx.stream.sync();
+    fx.stream.synchronize();
     REQUIRE(mut.get_current_tier() == cucascade::memory::Tier::DISK);
   }
   {
     auto mut = runs[1].batches[0]->to_mutable();
     mut.convert_to<cucascade::gpu_table_representation>(
       sirius::converter_registry::get(), fx.gpu, fx.stream);
-    fx.stream.sync();
+    fx.stream.synchronize();
     REQUIRE(mut.get_current_tier() == cucascade::memory::Tier::GPU);
   }
 

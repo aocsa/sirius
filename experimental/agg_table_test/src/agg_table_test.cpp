@@ -91,7 +91,7 @@ std::unique_ptr<cudf::column> to_device(hcol const& h, ::cuda::stream_ref stream
   }
   rmm::device_buffer data(n * w, stream);
   if (n != 0) cudaMemcpy(data.data(), bytes.data(), n * w, cudaMemcpyHostToDevice);
-  rmm::device_buffer mask{0, stream};
+  auto mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream);
   cudf::size_type nulls = 0;
   if (!h.valid.empty()) {
     std::vector<uint32_t> words((n + 31) / 32 + 16, 0);
@@ -104,7 +104,7 @@ std::unique_ptr<cudf::column> to_device(hcol const& h, ::cuda::stream_ref stream
     }
     mask = cudf::create_null_mask(static_cast<cudf::size_type>(n), cudf::mask_state::UNINITIALIZED, stream);
     cudaMemcpy(mask.data(), words.data(), ((n + 31) / 32) * 4, cudaMemcpyHostToDevice);
-    if (nulls == 0) mask = rmm::device_buffer{0, stream};
+    if (nulls == 0) mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream);
   }
   return std::make_unique<cudf::column>(h.type, static_cast<cudf::size_type>(n), std::move(data), std::move(mask),
                                         nulls);
@@ -816,15 +816,17 @@ rmm::mr::callback_memory_resource make_fault_mr(fault_state* fs)
 {
   auto up = rmm::mr::get_current_device_resource_ref();
   return rmm::mr::callback_memory_resource(
-    [fs, up](std::size_t bytes, cuda::stream_ref stream, void*) mutable -> void* {
+    [fs, up](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable -> void* {
       int64_t c = fs->count.fetch_add(1);
       if (c == fs->fail_at) {
         fs->injected += 1;
         throw std::bad_alloc();
       }
-      return up.allocate(stream, bytes);
+      return up.allocate(stream, bytes, alignment);
     },
-    [up](void* p, std::size_t bytes, cuda::stream_ref stream, void*) mutable { up.deallocate(stream, p, bytes); });
+    [up](cuda::stream_ref stream, void* p, std::size_t bytes, std::size_t alignment, void*) mutable {
+      up.deallocate(stream, p, bytes, alignment);
+    });
 }
 
 int g_fail = 0, g_run = 0;
@@ -1035,7 +1037,7 @@ std::unique_ptr<cudf::column> raw_column(cudf::data_type type, std::vector<T> co
   auto stream = cudf::get_default_stream();
   rmm::device_buffer data(v.size() * sizeof(T), stream);
   cudaMemcpy(data.data(), v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice);
-  rmm::device_buffer mask{0, stream};
+  auto mask = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream);
   cudf::size_type nulls = 0;
   if (null_frac > 0) {
     std::vector<uint32_t> words((v.size() + 31) / 32 + 16, 0);

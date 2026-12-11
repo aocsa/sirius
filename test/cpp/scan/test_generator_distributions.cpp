@@ -95,11 +95,11 @@ std::vector<T> download(const void* device,
   std::vector<T> host(count);
   if (count > 0 &&
       ::cudaMemcpyAsync(
-        host.data(), device, count * sizeof(T), ::cudaMemcpyDeviceToHost, stream.value()) !=
+        host.data(), device, count * sizeof(T), ::cudaMemcpyDeviceToHost, stream.get()) !=
         cudaSuccess) {
     throw std::runtime_error("cudaMemcpyAsync failed");
   }
-  stream.synchronize();
+  stream.sync();
   return host;
 }
 
@@ -1148,9 +1148,9 @@ TEST_CASE("generator: batches generated concurrently on their own streams match 
         try {
           rmm::cuda_stream stream{rmm::cuda_stream::flags::non_blocking};
           for (int repeat = 0; repeat < 4; ++repeat) {
-            const auto table = generate_batch(spec, b, stream.view(), mr);
+            const auto table = generate_batch(spec, b, stream, mr);
             stream.synchronize();
-            actual[b] = image_of(*table, stream.view());
+            actual[b] = image_of(*table, stream);
             if (!(actual[b] == expected[b])) { break; }
           }
         } catch (...) {

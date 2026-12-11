@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 
 #include <cudf/column/column.hpp>
@@ -126,6 +127,12 @@ rmm::device_buffer to_device_buffer(const std::vector<T>& host)
                             cudf::get_current_device_resource_ref());
 }
 
+sirius::bitmask_buffer to_device_mask(const std::vector<cudf::bitmask_type>& words)
+{
+  return sirius::bitmask_buffer{
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), words};
+}
+
 template <typename T>
 std::vector<T> to_host(const T* device, std::size_t count)
 {
@@ -141,7 +148,7 @@ std::vector<T> to_host(const T* device, std::size_t count)
 /// A column of @p col's type whose storage type is T: the host values narrowed to T.
 template <typename T>
 std::unique_ptr<cudf::column> make_narrowed_column(const host_column& col,
-                                                   rmm::device_buffer&& mask,
+                                                   sirius::bitmask_buffer&& mask,
                                                    cudf::size_type null_count)
 {
   std::vector<T> values;
@@ -169,7 +176,9 @@ std::unique_ptr<cudf::column> make_column(const host_column& col)
     }
   }
   // A column without nulls gets no mask, so windows differ in nullability.
-  rmm::device_buffer mask = null_count > 0 ? to_device_buffer(mask_words) : rmm::device_buffer{};
+  sirius::bitmask_buffer mask = null_count > 0
+                                  ? to_device_mask(mask_words)
+                                  : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
 
   switch (col.type) {
     case kind::int32: {
@@ -224,11 +233,12 @@ std::unique_ptr<cudf::column> make_column(const host_column& col)
         }
         offsets[i + 1] = static_cast<cudf::size_type>(chars.size());
       }
-      auto offsets_col = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                                        size + 1,
-                                                        to_device_buffer(offsets),
-                                                        rmm::device_buffer{},
-                                                        0);
+      auto offsets_col =
+        std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
+                                       size + 1,
+                                       to_device_buffer(offsets),
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                       0);
       return cudf::make_strings_column(
         size, std::move(offsets_col), to_device_buffer(chars), null_count, std::move(mask));
     }
@@ -630,7 +640,8 @@ TEST_CASE("kway comparator rejects keys it cannot compare", "[kway_comparator]")
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(make_column(int64_column({1, 2})));
     std::vector<std::unique_ptr<cudf::column>> columns;
-    columns.push_back(cudf::make_structs_column(2, std::move(children), 0, rmm::device_buffer{}));
+    columns.push_back(cudf::make_structs_column(
+      2, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
     cudf::table nested(std::move(columns));
     CHECK_THROWS_AS(make_comparator({nested.view()}, one_order, one_null_order),
                     std::invalid_argument);

@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/detail/window_buffer.hpp"
 #include "operator/merge/merge_test_utils.hpp"
 #include "operator/operator_test_utils.hpp"
@@ -29,7 +30,6 @@
 #include <cudf/types.hpp>
 
 #include <rmm/cuda_stream.hpp>
-#include <rmm/device_buffer.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -134,10 +134,15 @@ void set_validity(cudf::column& col, const std::vector<Optional>& values)
       ++nulls;
     }
   }
-  rmm::device_buffer mask(words.size() * sizeof(cudf::bitmask_type), cudf::get_default_stream());
+  sirius::bitmask_buffer mask{cudf::get_default_stream(),
+                              cudf::get_current_device_resource_ref(),
+                              words.size(),
+                              ::cuda::no_init};
   if (!words.empty()) {
-    REQUIRE(cudaMemcpy(mask.data(), words.data(), mask.size(), cudaMemcpyHostToDevice) ==
-            cudaSuccess);
+    REQUIRE(cudaMemcpy(mask.data(),
+                       words.data(),
+                       words.size() * sizeof(cudf::bitmask_type),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
   }
   col.set_null_mask(std::move(mask), nulls);
 }

@@ -15,6 +15,7 @@
  */
 
 #include "catch.hpp"
+#include "cudf/bitmask_buffer.hpp"
 #include "op/merge/detail/kway_merge_detail.hpp"
 
 #include <cudf/column/column.hpp>
@@ -22,6 +23,7 @@
 #include <cudf/column/column_view.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
@@ -74,7 +76,7 @@ rmm::device_uvector<T> to_device(std::vector<T> const& host)
 }
 
 /// Null mask and null count of @p validity (true == valid); an empty mask when it is empty.
-std::pair<rmm::device_buffer, cudf::size_type> make_mask(std::vector<bool> const& validity)
+std::pair<sirius::bitmask_buffer, cudf::size_type> make_mask(std::vector<bool> const& validity)
 {
   std::vector<cudf::bitmask_type> words((validity.size() + 31) / 32, 0);
   cudf::size_type null_count = 0;
@@ -85,7 +87,7 @@ std::pair<rmm::device_buffer, cudf::size_type> make_mask(std::vector<bool> const
       ++null_count;
     }
   }
-  return {to_device_buffer(words), null_count};
+  return {sirius::bitmask_buffer{test_stream(), test_mr(), words}, null_count};
 }
 
 /// A fixed-width column of @p type over @p values (its storage representation); nullable when
@@ -115,11 +117,12 @@ std::unique_ptr<cudf::column> make_strings(std::vector<std::string> const& value
     chars += values[i];
     offsets[i + 1] = static_cast<std::int32_t>(chars.size());
   }
-  auto offsets_column     = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
-                                                       static_cast<cudf::size_type>(offsets.size()),
-                                                       to_device_buffer(offsets),
-                                                       rmm::device_buffer{},
-                                                       0);
+  auto offsets_column =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
+                                   static_cast<cudf::size_type>(offsets.size()),
+                                   to_device_buffer(offsets),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0);
   auto [mask, null_count] = make_mask(validity);
   return cudf::make_strings_column(
     static_cast<cudf::size_type>(values.size()),
@@ -140,11 +143,12 @@ std::unique_ptr<cudf::column> make_large_strings(std::vector<std::string> const&
     chars += values[i];
     offsets[i + 1] = static_cast<std::int64_t>(chars.size());
   }
-  auto offsets_column     = std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
-                                                       static_cast<cudf::size_type>(offsets.size()),
-                                                       to_device_buffer(offsets),
-                                                       rmm::device_buffer{},
-                                                       0);
+  auto offsets_column =
+    std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT64},
+                                   static_cast<cudf::size_type>(offsets.size()),
+                                   to_device_buffer(offsets),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0);
   auto [mask, null_count] = make_mask(validity);
   return cudf::make_strings_column(
     static_cast<cudf::size_type>(values.size()),
@@ -313,7 +317,7 @@ std::unique_ptr<cudf::table> run_gather(std::vector<cudf::table_view> const& win
   auto const input = to_device(map.input);
   auto const row   = to_device(map.row);
   auto result      = gather_kway(windows, input, row, test_stream(), test_mr());
-  test_stream().synchronize();
+  test_stream().sync();
   return result;
 }
 
@@ -711,7 +715,8 @@ TEST_CASE("gather_kway rejects mismatched and unsupported schemas", "[kway_gathe
     make_fixed(cudf::data_type{cudf::type_id::DECIMAL64, -2}, std::vector<std::int64_t>{1, 2}));
   auto const decimal3 = table_of(
     make_fixed(cudf::data_type{cudf::type_id::DECIMAL64, -3}, std::vector<std::int64_t>{1, 2}));
-  auto const nested = table_of(cudf::make_structs_column(0, {}, 0, rmm::device_buffer{}));
+  auto const nested = table_of(
+    cudf::make_structs_column(0, {}, 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
 
   host_map const map{{0, 1}, {1, 0}};
   auto const gather = [&map](std::vector<cudf::table_view> const& windows) {

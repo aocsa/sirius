@@ -765,7 +765,7 @@ inline std::unique_ptr<cudf::column> make_fixed_width_column_from_host(
         ++nulls;
       }
     }
-    rmm::device_buffer mask(mask_bytes, stream);
+    auto mask = cudf::create_null_mask(rows, cudf::mask_state::UNINITIALIZED, stream);
     if (mask_bytes != 0) {
       cuda_check(cudaMemcpyAsync(
         mask.data(), words.data(), mask_bytes, cudaMemcpyHostToDevice, stream.get()));
