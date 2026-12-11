@@ -68,6 +68,13 @@ std::size_t third_of(std::size_t node_bytes)
   return static_cast<std::size_t>(static_cast<double>(node_bytes) * (1.0 / 3.0));
 }
 
+/// Two GPUs on one node: the default is the fraction 2 * (1 / 3) of the node, which can be one
+/// byte above twice third_of().
+std::size_t two_thirds_of(std::size_t node_bytes)
+{
+  return static_cast<std::size_t>(static_cast<double>(node_bytes) * (2.0 * (1.0 / 3.0)));
+}
+
 }  // namespace
 
 TEST_CASE("the default host capacity is one third of the GPU's NUMA node per GPU",
@@ -95,12 +102,12 @@ TEST_CASE("the default host capacity is one third of the GPU's NUMA node per GPU
     }
     auto const two = host_spaces(resolve("sirius: {topology: {gpu_ids: [0, 1]}}", topology));
     REQUIRE(two.size() == 1);
-    CHECK(two[0].memory_capacity == 2 * third_of(*capacity));
+    CHECK(two[0].memory_capacity == two_thirds_of(*capacity));
     CHECK(two[0].reservation_limit_fraction == 1.0);
     if (topology.num_gpus >= 3) {
       auto const three = host_spaces(resolve("sirius: {topology: {gpu_ids: [0, 1, 2]}}", topology));
       REQUIRE(three.size() == 1);
-      CHECK(three[0].memory_capacity == 2 * third_of(*capacity));
+      CHECK(three[0].memory_capacity == two_thirds_of(*capacity));
     }
     // A reservation limit given in bytes stays that many bytes.
     auto const limited = host_spaces(resolve(

@@ -469,11 +469,7 @@ void downgrade_executor::process_request(downgrade_request& request)
           break;
         }
         auto all_repos = manager->get_repositories();
-        if (auto const order = _data_repo_registry.get_spill_order(victim_id)) {
-          (*order)(all_repos);
-        } else {
-          std::ranges::reverse(all_repos);
-        }
+        if (auto const order = _data_repo_registry.get_spill_order(victim_id)) { (*order)(all_repos); }
         // Read each priority once: it is an atomic that wiring may still be setting, and a key
         // that changes mid-sort would break the comparator's ordering. Repositories of one
         // priority keep the order they had before priorities: the query's spill order.

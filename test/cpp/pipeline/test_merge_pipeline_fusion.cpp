@@ -471,8 +471,9 @@ TEST_CASE_METHOD(merge_fusion_fixture,
         CHECK(merge != order);
         REQUIRE(order->get_source());
         CHECK(order->get_source()->type == SiriusPhysicalOperatorType::ORDER_BY);
+        // Its sorted runs end in the key sample that sizes the ranges.
         REQUIRE(order->get_sink());
-        CHECK(order->get_sink()->type == SiriusPhysicalOperatorType::ORDER_BY);
+        CHECK(order->get_sink()->type == SiriusPhysicalOperatorType::SORT_KEY_SAMPLE);
       });
   }
 
