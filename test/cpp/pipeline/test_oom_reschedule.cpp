@@ -18,6 +18,7 @@
 #include "creator/task_creator.hpp"
 #include "data/data_batch_utils.hpp"
 #include "exec/config.hpp"
+#include "helper/cuda_launch_error.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "pipeline/completion_handler.hpp"
 #include "pipeline/gpu_pipeline_executor.hpp"
@@ -31,6 +32,7 @@
 #include "utils/utils.hpp"
 
 #include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/cuda_stream.hpp>
 
@@ -457,6 +459,18 @@ TEST_CASE("GPU pipeline executor reschedules tasks on OOM", "[gpu_pipeline_execu
 // The 5 small tasks should all complete regardless.
 // After the error, per-query retirement should empty the task queue.
 // ---------------------------------------------------------------------------
+TEST_CASE("a failed device allocation reported by libcudf as a CUDA error counts as an OOM",
+          "[gpu_pipeline_executor][oom]")
+{
+  using sirius::is_cuda_allocation_failure;
+  CHECK(is_cuda_allocation_failure(cudf::cuda_error{"gather", cudaErrorMemoryAllocation}));
+  // The context is unusable after a fatal error: not a failure a larger reservation cures.
+  CHECK_FALSE(
+    is_cuda_allocation_failure(cudf::fatal_cuda_error{"gather", cudaErrorMemoryAllocation}));
+  CHECK_FALSE(is_cuda_allocation_failure(cudf::cuda_error{"launch", cudaErrorLaunchFailure}));
+  CHECK_FALSE(is_cuda_allocation_failure(std::runtime_error{"cudaErrorMemoryAllocation"}));
+}
+
 TEST_CASE("GPU pipeline executor fails after max OOM retries",
           "[gpu_pipeline_executor][oom][max_retries]")
 {

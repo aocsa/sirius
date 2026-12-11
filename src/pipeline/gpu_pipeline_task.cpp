@@ -315,6 +315,8 @@ std::unique_ptr<op::operator_data> run_one_operator(
                     op.get_name(),
                     op.get_operator_id(),
                     ex.what());
+    // The callers reschedule the task on rmm::out_of_memory.
+    if (is_cuda_allocation_failure(ex)) { throw rmm::out_of_memory(ex.what()); }
     throw;
   } catch (...) {
     synchronize_after_exception(stream, pipeline);

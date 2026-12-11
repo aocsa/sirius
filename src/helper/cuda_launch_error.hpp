@@ -16,7 +16,11 @@
 
 #pragma once
 
+#include <cudf/utilities/error.hpp>
+
 #include <cuda_runtime_api.h>
+
+#include <exception>
 
 namespace sirius {
 
@@ -30,6 +34,23 @@ namespace sirius {
 [[nodiscard]] constexpr bool is_retryable_launch_error(cudaError_t error) noexcept
 {
   return error == cudaErrorLaunchOutOfResources || error == cudaErrorInvalidValue;
+}
+
+/**
+ * @brief Whether @p ex is libcudf's report of a device allocation that failed inside a CUDA
+ * library call.
+ *
+ * Such an allocation does not go through the task's memory resource, so it surfaces as
+ * `cudf::cuda_error` with `cudaErrorMemoryAllocation`, not as `rmm::out_of_memory`. Since libcudf
+ * 26.12 the strings gather copies its characters with `cub::DeviceMemcpy::Batched` and fails this
+ * way when the device is full. The device stays usable (libcudf throws `cudf::fatal_cuda_error`
+ * when it does not), so `gpu_pipeline_task` treats it as an out-of-memory failure of the task.
+ */
+[[nodiscard]] inline bool is_cuda_allocation_failure(std::exception const& ex) noexcept
+{
+  auto const* error = dynamic_cast<cudf::cuda_error const*>(&ex);
+  return error != nullptr && error->error_code() == cudaErrorMemoryAllocation &&
+         dynamic_cast<cudf::fatal_cuda_error const*>(&ex) == nullptr;
 }
 
 }  // namespace sirius
