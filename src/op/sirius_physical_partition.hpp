@@ -33,6 +33,21 @@ namespace sirius::op {
 /// Consumers supply sizing/algorithm policy through a plan-bound partition_exchange.
 class sirius_physical_partition : public sirius_physical_operator {
  public:
+  /// Size a hash task's input group aims at for each of its output batches. A group hashed
+  /// into n partitions leaves n batches of 1/n of it, and a batch below
+  /// compression::spill_min_batch_bytes (64 MiB by default) is spilled as it is, one file per
+  /// batch. Twice that default, so partitions that come out smaller than the average pass it.
+  static constexpr uint64_t kGroupOutputBatchBytes = uint64_t{128} << 20;
+  /// The share of its GPU's memory limit a group may be: one eighth. A hash task reserves about
+  /// three times its input, so two such tasks run on a GPU at once.
+  static constexpr uint64_t kGroupGpuShare = 8;
+  /// Decoded bytes of the input batches one hash task takes: @p concat_batch_bytes, or
+  /// kGroupOutputBatchBytes for each of @p partitions when that is more, within kGroupGpuShare
+  /// of @p gpu_limit_bytes (0: not known, so @p concat_batch_bytes).
+  [[nodiscard]] static uint64_t input_group_bytes(uint64_t concat_batch_bytes,
+                                                  std::size_t partitions,
+                                                  uint64_t gpu_limit_bytes) noexcept;
+
   [[nodiscard]] sirius::OrderPreservationType output_order_preservation() const override
   {
     return sirius::OrderPreservationType::NO_ORDER;
@@ -72,6 +87,13 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] bool is_size_estimation_enabled() const { return _enable_size_estimation; }
   [[nodiscard]] std::vector<int> const& partition_keys() const { return _spec.key_columns; }
   [[nodiscard]] partition_spec const& specification() const { return _spec; }
+  /// Whether a task of this partition hashed several input batches into its output batches. Such
+  /// an output holds rows of each input: a key that every input batch holds once (the partials of
+  /// an aggregate) can repeat in it. Set before the first such output leaves.
+  [[nodiscard]] bool groups_input_batches() const noexcept
+  {
+    return _grouped_input.load(std::memory_order_acquire);
+  }
 
   /// Fixed layouts need no consumer or negotiation. Also used by a bound exchange's transaction.
   void set_layout(partition_layout layout);
@@ -91,6 +113,12 @@ class sirius_physical_partition : public sirius_physical_operator {
   [[nodiscard]] bool input_complete() const;
   [[nodiscard]] bool input_empty() const;
   partition_input_stats input_statistics(bool use_estimate = false);
+  /// The bytes pushed to this input so far, counted only after count_received_bytes().
+  [[nodiscard]] uint64_t received_bytes() const noexcept
+  {
+    return _received_bytes.load(std::memory_order_relaxed);
+  }
+  void count_received_bytes() noexcept { _count_received = true; }
 
  protected:
   void on_finalize_operator() override;
@@ -98,6 +126,18 @@ class sirius_physical_partition : public sirius_physical_operator {
 
  private:
   partition_input_stats compute_input_totals();
+  /// The next task's input when it may hold several batches: the waiting batches, in arrival
+  /// order, up to operator_params::concat_batch_bytes, or up to kGroupOutputBatchBytes per
+  /// partition when that is more and fits kGroupGpuShare of the GPU. nullptr when the port is empty
+  /// or this partition takes one batch per task: it does not hash or the input order matters. The
+  /// batches of a group are in one memory space; an input observer is told of each of them.
+  std::unique_ptr<operator_data> claim_input_group();
+  /// Whether hash tasks hold back for now: the input still arrives on a PARTIAL port (or the
+  /// partition is sized from an estimate) and fewer bytes than one input group are waiting. A
+  /// task started now would leave one small batch per partition for what has arrived, each
+  /// spilled as a file of its own.
+  /// False once the input is complete, so the last, partial group is taken.
+  [[nodiscard]] bool awaits_input_group();
   uint64_t compute_total_bytes() { return compute_input_totals().bytes; }
   std::optional<uint64_t> estimated_total_input_bytes();
 
@@ -114,6 +154,16 @@ class sirius_physical_partition : public sirius_physical_operator {
   sizing_basis _sizing_basis{sizing_basis::measured};
   uint64_t _sizing_bytes{0};
   std::atomic<uint64_t> _actual_bytes{0};
+  bool _count_received = false;
+  std::atomic<uint64_t> _received_bytes{0};
+  /// Hash tasks that succeeded, and the batches they took and left; logged when the operator ends.
+  std::atomic<uint64_t> _hash_tasks{0};
+  std::atomic<uint64_t> _hash_input_batches{0};
+  std::atomic<uint64_t> _hash_output_batches{0};
+  std::atomic<bool> _grouped_input{false};
+  /// Memory limit of the GPU this partition's batches were last seen on, 0 before one was seen
+  /// there. claim_input_group() sizes a group within a share of it.
+  std::atomic<uint64_t> _gpu_limit_bytes{0};
 };
 
 }  // namespace sirius::op

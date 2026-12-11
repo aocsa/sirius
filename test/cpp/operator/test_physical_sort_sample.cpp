@@ -158,6 +158,9 @@ class recording_boundaries final : public cross_worker_sort_boundaries {
     return {};
   }
 
+  [[nodiscard]] std::size_t processes() const override { return ranks; }
+
+  std::size_t ranks = 1;
   std::vector<cudf::size_type> key_columns;
   std::vector<std::size_t> num_parts;
   //! Whether the other processes' samples are in.
@@ -1584,4 +1587,47 @@ TEST_CASE("sirius_physical_sort_partition rejects a key type that differs from t
   CHECK_THROWS_AS(
     partition_op.execute(pipelineable_operator_data({wide}), cudf::get_default_stream()),
     sirius::internal_exception);
+}
+
+TEST_CASE("sirius_physical_sort_sample sizes its share of the rows behind a range exchange",
+          "[physical_sort_sample]")
+{
+  auto* space = get_default_gpu_space();
+  REQUIRE(space != nullptr);
+
+  // The plan estimates 1000 rows (make_sort_sample) over every rank. A batch holds 100 rows and
+  // a partition one batch, so one rank alone keeps 10 partitions and one of five keeps 2.
+  constexpr std::size_t rows_per_batch = 100;
+  auto const ranks                     = GENERATE(std::size_t{1}, std::size_t{5});
+  auto const expected_parts            = 10 / ranks;
+
+  std::vector<int32_t> values(rows_per_batch);
+  std::iota(values.begin(), values.end(), 0);
+  auto batch = make_numeric_batch<int32_t>(*space, values, cudf::type_id::INT32);
+  std::size_t batch_bytes;
+  {
+    auto read_only = batch->to_read_only();
+    batch_bytes    = read_only.get_data()->get_size_in_bytes();
+  }
+
+  auto sample_op = make_sort_sample(/*sort_sample_bytes=*/batch_bytes,
+                                    /*max_partition_bytes=*/batch_bytes);
+  auto hook      = std::make_shared<recording_boundaries>();
+  hook->ranks    = ranks;
+  sample_op.set_cross_worker_boundaries(hook);
+  auto repo = std::make_unique<cucascade::shared_data_repository>();
+  feed(sample_op, *repo, std::move(batch));
+
+  const sirius::pipeline::pipeline_build_context build_ctx{nullptr};
+  auto src_pipeline = std::make_shared<mock_gpu_pipeline>(build_ctx);
+  src_pipeline->set_finished(false);
+  attach_port(sample_op, *repo, src_pipeline);
+
+  REQUIRE(sample_op.get_next_task_hint()->hint == TaskCreationHint::READY);
+  auto input = sample_op.get_next_task_input_data();
+  REQUIRE(input != nullptr);
+  prepare(*input, *space);
+  (void)sample_op.execute(*input, cudf::get_default_stream());
+  REQUIRE(hook->num_parts.size() == 1);
+  CHECK(hook->num_parts.front() == expected_parts);
 }

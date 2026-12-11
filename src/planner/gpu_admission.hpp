@@ -23,6 +23,7 @@
 #include <duckdb/function/table_function.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -284,6 +285,34 @@ inline uint64_t accumulate_scan_bytes(uint64_t running, uint64_t rows, uint64_t 
   auto const scan_bytes = rows * bytes_per_row;
   if (running > k_max - scan_bytes) { return k_max; }
   return running + scan_bytes;
+}
+
+/**
+ * @brief Whether this process's GPUs can keep its part of a RIGHT_SEMI / RIGHT_ANTI kept side.
+ *
+ * @p kept_bytes estimates the whole kept side. A distributed plan hash-exchanges that side, so
+ * each of the @p workers keeps one share of it; one process alone keeps all of it.
+ * @p budget_bytes is the residency budget of this process's GPUs.
+ */
+inline bool kept_side_fits(uint64_t kept_bytes, std::size_t workers, uint64_t budget_bytes)
+{
+  return kept_bytes / std::max<std::size_t>(1, workers) < budget_bytes;
+}
+
+/**
+ * @brief Rows of a scan that a filter keeps which holds one column from @p low to @p high, both
+ * included, where the column's values run from @p min to @p max and are spread evenly.
+ */
+inline uint64_t rows_in_value_range(
+  uint64_t scan_rows, __int128 min, __int128 max, __int128 low, __int128 high)
+{
+  low  = std::max(low, min);
+  high = std::min(high, max);
+  if (high < low) { return 0; }
+  // Both widths are exact; only their ratio is rounded.
+  return static_cast<uint64_t>(
+    std::ceil(static_cast<double>(scan_rows) * static_cast<double>(high - low + 1) /
+              static_cast<double>(max - min + 1)));
 }
 
 /// Size of one input of the plan, a GPU scan or a streaming source: a row count and per-row

@@ -24,6 +24,7 @@
 #include "exec/query_lifecycle_registry.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
@@ -204,6 +205,32 @@ struct fixture {
     return p;
   }
 
+  /// Adds table @p name, the rows of @p select written to Parquet in row groups of
+  /// @p row_group_size rows.
+  void add_table(std::string const& name, std::string const& select, int row_group_size)
+  {
+    {
+      sirius::test::scoped_sirius_disable disable_sirius;
+      duckdb::DuckDB db(nullptr);
+      duckdb::Connection gen(db);
+      auto r =
+        gen.Query("COPY (" + select + ") TO " + shared.path(name) +
+                  " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) + ")");
+      REQUIRE_FALSE(r->HasError());
+    }
+    REQUIRE_FALSE(con
+                    ->Query("CREATE OR REPLACE VIEW " + name + " AS SELECT * FROM read_parquet(" +
+                            shared.path(name) + ")")
+                    ->HasError());
+  }
+
+  /// Reads Parquet footers through the scan manager, as the plan generator does.
+  [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
+  {
+    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return [ctx](std::string const& file) { return ctx->get_scan_manager().parquet_footer(file); };
+  }
+
   /// The one-process plan of @p sql that GPU execution runs: the copy of DuckDB's plan that
   /// `sirius_optimizer_hook` captures after Sirius's logical rewrites, such as the subquery
   /// aggregate reuse.
@@ -266,8 +293,9 @@ struct workers {
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
-                                    std::uint64_t query             = 7,
-                                    std::uint64_t sort_sample_bytes = 0)
+                                    sirius::planner::parquet_footer_reader const& footers = {},
+                                    std::uint64_t query                                   = 7,
+                                    std::uint64_t sort_sample_bytes                       = 0)
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -276,7 +304,7 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
     threads.emplace_back([&, r] {
       try {
         sirius::planner::distribute_plan(
-          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, sort_sample_bytes);
+          plans[r], c.all[r].service, f.gpu(), query, c.lifecycle, sort_sample_bytes, footers);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -440,11 +468,12 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
                 .cross_worker_merge());
       auto const& filters =
         join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan();
-      CHECK(filters.policy().fixed_bloom_keys ==
-            sirius::planner::merged_bloom_keys(join->children.at(1)->estimated_cardinality,
-                                               filters.max_bloom_bytes_per_gpu(),
-                                               3,
-                                               filters.admitted_keys().size()));
+      // Each worker sizes its Blooms from its own build rows times the 3 workers, within the
+      // budget.
+      CHECK(filters.policy().bloom_rows_scale == 3);
+      CHECK(filters.policy().scaled_bloom_max_keys ==
+            sirius::planner::merged_bloom_key_cap(
+              filters.max_bloom_bytes_per_gpu(), 3, filters.admitted_keys().size()));
       CHECK(closed_by_build_finalize(*join));
     }
   }
@@ -453,7 +482,7 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
   {
     // The budget, 4x scan_task_batch_size, is 512 KiB: at 2 bytes a key and 4 Blooms a key on 3
     // workers, 2^16 keys, the floor. The build is estimated above 2^16 rows, so only a planner
-    // that applies the budget sizes the Bloom at the floor.
+    // that applies the budget caps the Bloom at the floor.
     REQUIRE_FALSE(f.con->Query("SET scan_task_batch_size = 131072")->HasError());
     workers c(3, f.gpu());
     auto plans = plan_on_every_worker(
@@ -464,7 +493,7 @@ TEST_CASE("distribute_plan has a merged join's build CONCAT close its publicatio
     auto const& filters = join->Cast<sirius::op::sirius_physical_hash_join>().dynamic_filter_plan();
     REQUIRE(filters.cross_worker_merge());
     REQUIRE(join->children.at(1)->estimated_cardinality > (std::size_t{1} << 16));
-    CHECK(filters.policy().fixed_bloom_keys == std::size_t{1} << 16);
+    CHECK(filters.policy().scaled_bloom_max_keys == std::size_t{1} << 16);
   }
 
   SECTION("a join whose smallest Blooms are over the Bloom budget merges no filters")
@@ -719,7 +748,7 @@ TEST_CASE("distribute_plan has a range-exchanged sort left at all input sample e
   };
   // As one process plans it, the sort waits for all its input.
   REQUIRE(sample_bytes() == 0);
-  REQUIRE(distribute(plans, c, f, 7, early_bytes) == std::vector<std::string>(2));
+  REQUIRE(distribute(plans, c, f, {}, 7, early_bytes) == std::vector<std::string>(2));
   // The workers weight their samples by this budget.
   CHECK(sample_bytes() == early_bytes);
 }
@@ -798,7 +827,7 @@ TEST_CASE("a worker whose rewrite fails aborts the query on every worker, and th
   }
   // The next query plans on both workers.
   auto plans = plan_on_every_worker(f, "SELECT k FROM big", 2);
-  CHECK(distribute(plans, c, f, 8) == std::vector<std::string>(2));
+  CHECK(distribute(plans, c, f, {}, 8) == std::vector<std::string>(2));
 }
 
 TEST_CASE("distribute_plan fails on every worker when the workers planned differently",
@@ -812,6 +841,58 @@ TEST_CASE("distribute_plan fails on every worker when the workers planned differ
   auto const errors = distribute(plans, c, f);
   for (auto const& error : errors) {
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+  }
+}
+
+TEST_CASE("distribute_plan drops failing partial groups when the footers prove them whole",
+          "[exchange][planner]")
+{
+  fixture f;
+  // 4 row groups of 10,000 rows. In `sorted` each holds its own key range; in `shuffled` every
+  // row group spans almost all keys.
+  f.add_table("sorted", "SELECT range AS k, range % 7 AS v FROM range(40000)", 10'000);
+  f.add_table(
+    "shuffled", "SELECT (range * 7919) % 40000 AS k, range % 7 AS v FROM range(40000)", 10'000);
+  auto const having = [](std::string const& table) {
+    return "SELECT k, count(*) FROM " + table + " GROUP BY k HAVING count(*) > 1";
+  };
+  auto const partial =
+    [](sirius_physical_operator& root) -> sirius::op::sirius_physical_grouped_aggregate& {
+    auto* grouped = find(root, T::HASH_GROUP_BY);
+    REQUIRE(grouped);
+    return grouped->Cast<sirius::op::sirius_physical_grouped_aggregate>();
+  };
+
+  SECTION("disjoint row-group key ranges: every worker's partial gets the HAVING")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f, f.footers()) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto const& groups = partial(*p).complete_groups;
+      REQUIRE(groups);
+      CHECK(groups->key == 0);
+      // Each row group's min and max: 0, 9999, 10000, ..., 39999.
+      CHECK(groups->row_group_bounds->size() == 8);
+    }
+  }
+
+  SECTION("overlapping row-group key ranges prove nothing")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("shuffled"), 2);
+    REQUIRE(distribute(plans, c, f, f.footers()) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("without a footer reader nothing is pushed")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    CHECK_FALSE(partial(*plans[0]).complete_groups);
   }
 }
 

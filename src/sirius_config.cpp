@@ -558,6 +558,13 @@ try {
   uring.slices_per_pass    = sm.uring.slices_per_pass.get();
   uring.range_batch_slices = sm.uring.range_batch_slices.get();
 
+  auto& gds                   = sm_cfg.gds;
+  gds.num_threads             = sm.gds.num_threads.get();
+  gds.task_size               = sm.gds.task_size.get().count();
+  gds.require                 = sm.gds.require.get();
+  gds.read_timeout            = sm.gds.read_timeout.get();
+  gds.slow_read_ms_per_mib    = sm.gds.slow_read_ms_per_mib.get();
+  gds.max_gb_per_s            = sm.gds.max_gb_per_s.get();
   auto const& f               = sm.cufile;
   auto& cufile                = sm_cfg.cufile;
   cufile.lanes                = f.lanes.get();
@@ -718,6 +725,10 @@ try {
   ops.enable_partial_aggregate_below_join   = op.enable_partial_aggregate_below_join.get();
   ops.enable_subquery_key_carry             = op.enable_subquery_key_carry.get();
   ops.enable_exists_from_aggregate          = op.enable_exists_from_aggregate.get();
+  ops.enable_complete_group_having          = op.enable_complete_group_having.get();
+  ops.enable_late_dimension_join            = op.enable_late_dimension_join.get();
+  ops.enable_narrowing_expression_pushdown  = op.enable_narrowing_expression_pushdown.get();
+  ops.stream_right_joins                    = op.stream_right_joins.get();
   ops.parquet_footer_statistics_max_remote_reads =
     op.parquet_footer_statistics_max_remote_reads.get();
   ops.parquet_footer_statistics_max_local_reads =
@@ -1337,6 +1348,18 @@ const std::vector<cucascade::memory::memory_space_config>& sirius_config::get_me
   const noexcept
 {
   return _memory_space_configs;
+}
+
+std::uint64_t sirius_config::smallest_gpu_downgrade_threshold() const
+{
+  std::uint64_t smallest = 0;
+  for (auto const& space : _memory_space_configs) {
+    auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space);
+    if (gpu == nullptr || gpu->memory_capacity == 0) { continue; }
+    std::uint64_t const threshold = gpu->downgrade_trigger_threshold();
+    smallest                      = smallest == 0 ? threshold : std::min(smallest, threshold);
+  }
+  return smallest;
 }
 
 const exec::thread_pool_config& sirius_config::get_gpu_pipeline_executor_config() const noexcept

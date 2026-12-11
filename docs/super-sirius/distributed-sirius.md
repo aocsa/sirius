@@ -19,7 +19,8 @@ Without `sirius_exchange_peers`, nothing here applies and queries run in one pro
 To set up the workers, the [gateway](distributed-gateway.md) and a client on several machines, see
 the [distributed quick start](distributed-quickstart.md). The gateway forwards each statement to
 every worker. It does not plan or schedule the query: see
-[Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator).
+[Gateway, not coordinator](distributed-gateway.md#gateway-not-coordinator). To have the workers
+read Parquet through GPUDirect Storage, see the [GDS runbook](gds-runbook.md).
 
 ## Contents
 
@@ -389,6 +390,14 @@ NULL build key makes an unmatched probe row's mark NULL rather than false, on wh
 row is. Each worker also sends one row of its build input to every worker, so a worker's share is empty
 only when the whole build is: a NULL probe key's mark is NULL against any non-empty build. That
 row matches nothing off its home worker, since every probe row with its key hashes there.
+A `RIGHT_SEMI` or `RIGHT_ANTI` join builds on its kept side, and streams its probe side instead of
+collecting it, when one worker's share of the kept side fits that worker's
+`max_build_probe_resident_bytes` budget: the estimate of the whole kept side divided by the workers.
+Where the kept side is one Parquet scan under a constant range on an integer or `DATE` column, its
+rows are the footers' row count times the range's share of the column's min to max, when that is
+below DuckDB's estimate (a fifth of the scan for any range). A scan with supplied
+`column_statistics` has its footers left unread, so there the row count is DuckDB's estimate of the
+unfiltered scan and the min and max are the supplied ones.
 A nested-loop join refuses the types that emit unmatched build rows (`RIGHT`, `OUTER`,
 `RIGHT_SEMI`, `RIGHT_ANTI`), since every worker holds the whole build.
 
@@ -442,18 +451,25 @@ alone would drop rows another worker's build matches. In distributed mode a publ
 carries a `cross_worker_filter_merge` (`bloom_all_gather_merge` in `src/op/distributed/`) and a
 publication policy every worker shares (`merged_bloom_policy`). Every worker then:
 
-1. builds a Bloom of one size for each key, from the plan's build estimate clamped to
-   [2^16, 2^30] keys and to the Bloom budget (4x `scan_task_batch_size`) over the copies a worker
-   holds, one more than the workers for each key. A budget under the Blooms at 2^16 keys plans
-   no merge, and the join publishes nothing;
+1. builds a Bloom for each key, sized for its own build rows times the number of workers (a
+   hash-exchanged build holds about one part in that many of the keys), within [2^16, 2^30]
+   keys and within one GPU's Bloom budget (while it merges, a worker holds its own Bloom, the copy
+   it sends and one from every other worker), as a power-of-two number of blocks. A budget under
+   the Blooms at 2^16 keys plans no merge, and the join publishes nothing;
 2. all-gathers it with a header (key rep, family, scale, size);
-3. ORs the others into its own, and publishes it.
+3. folds its own onto the smallest size any worker sent, ORs the others into it, and publishes it.
 
-A key whose filters cannot all be merged publishes nothing: a worker sent none, a header differs,
-or a worker missed the 2-minute wait. IN-lists and zone maps are not published in distributed mode.
+The plan's build estimate does not size the Bloom: TPC-H Q21 at SF10000 estimated 120 M keys for
+a build of about 1 B, and its merged Bloom kept 98% of `lineitem`. Workers with nearby row counts
+pick the same size; when a power of two lies between them, each run of blocks of a larger Bloom
+is ORed into one block of the smallest, which gives the smaller Bloom over the same keys.
+
+A key whose filters cannot all be merged publishes nothing: a worker sent none, a header's kind
+differs, a size does not fold onto the smallest, or a worker missed the 2-minute wait. IN-lists and
+zone maps are not published in distributed mode.
 
 A build split into several partitions accumulates its Bloom from every batch instead, and merges
-it the same way, at the same size, so a worker on either path merges with the others.
+it the same way, sized by the same rule, so a worker on either path merges with the others.
 `max_dynamic_filter_bloom_bytes_per_gpu` does not cut a distributed Bloom: the merged filter holds
 every worker's keys, and one cut far below them passes almost every probe row. Right semi and anti joins plan no
 BUILD_FILTER stage in distributed mode (`distribute_plan()` removes it), so they publish nothing.
@@ -466,7 +482,8 @@ waiting (`leave_all_gather`): a worker holding build rows holds its probe side u
 completes, and that probe side may be what the other worker's probe waits on.
 
 These rules are the publication policy that `merged_bloom_policy()` gives a merged join:
-`bloom_only` (no IN-lists), `fixed_bloom_keys` (every worker's Bloom has the same size, uncapped) and
+`bloom_only` (no IN-lists), `bloom_rows_scale` (each worker's Bloom is sized for its rows times the
+workers, uncapped) and
 `publish_when_empty_or_drained` (an empty build or drained targets still take part). With one
 worker, all three keep their defaults and the publisher behaves as on one GPU.
 
@@ -499,6 +516,7 @@ pixi run build-distributed
 | Variable | Default | Why |
 |---|---|---|
 | `UCX_TLS`, `UCX_NET_DEVICES` | `cuda_copy,cuda_ipc,tcp,self` on the interface of the worker's address | The transports tested on one host and on two. Left to itself, UCX also picks the host's InfiniBand ports, and on multi-rail GB200 hosts the workers then fail to connect ("Endpoint timeout"). `SIRIUS_UCX_RAILS=1` takes every UCX transport on the GPU rail NICs (`sirius_rail_devices` in `scripts/sirius_net.sh`: active RDMA ports in no bond, at the highest link speed). They carry UCX's notifications over RC, which the exchange over NVLink needs at full speed: 4 GPU pairs both ways moved 5.8 TB/s, against 4.9 to 5.2 with tcp on bond0 |
+| `UCX_RCACHE_ENABLE` | `n` unless `UCX_TLS` is `all` | Without the InfiniBand transports nothing drains the list where UCX 1.21's registration cache queues every freed GPU buffer, and each free walks that list under one lock: the join after TPC-H Q14's exchange took 12 s instead of under 1 s. With a `UCX_TLS` list of your own that has `rc`, `dc` or `ud` in it, export `UCX_RCACHE_ENABLE=y` |
 | `DUCKDB_AGENT_MODE` | 0 | DuckDB changes its output when an AI coding tool runs it; the workers and the scripts parse that output |
 
 ## Running TPC-H Q12 on 4 GPUs

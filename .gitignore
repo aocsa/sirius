@@ -74,5 +74,8 @@ plans/
 core
 core.*
 
+# sirius-cluster: `init` writes the user's hosts and addresses here
+.claude/skills/sirius-cluster/clusters/
+
 # rattler-build output
 /output/
