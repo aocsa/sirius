@@ -4,6 +4,8 @@ struct ExprProgram {
   char op;
   uint32_t index{};
   double literal{};
+  int64_t integer{};
+  std::string text;
   std::vector<ExprProgram> args;
   explicit ExprProgram(Frame& in, unsigned depth = 0) : op(in.read<char>())
   {
@@ -12,10 +14,13 @@ struct ExprProgram {
       case 'c': index = in.read(); break;
       case 'd': literal = in.read<int32_t>(); break;
       case 'f': literal = in.read<double>(); break;
+      case 's': text = in.text(); break;
+      case 'i': integer = in.read<int64_t>(); break;
       default:
-        check(std::string_view("&<>LG+-*").contains(op), "bad expression");
+        check(std::string_view("&<>LG+-*|=!?").contains(op), "bad expression");
         args.emplace_back(in, depth + 1);
         args.emplace_back(in, depth + 1);
+        if (op == '?') args.emplace_back(in, depth + 1);
     }
   }
   Expression bind(const PlanNode& rows) const
@@ -23,9 +28,15 @@ struct ExprProgram {
     if (op == 'c') return checked(rows.column(index));
     if (op == 'd') return checked(Expression::literal_date32(static_cast<int32_t>(literal)));
     if (op == 'f') return checked(Expression::literal_float64(literal));
+    if (op == 's') return checked(Expression::literal_string(text));
+    if (op == 'i') return checked(Expression::literal_int64(integer));
     auto left = args[0].bind(rows), right = args[1].bind(rows);
     switch (op) {
       case '&': return checked(left.and_(right));
+      case '|': return checked(left.or_(right));
+      case '=': return checked(left.compare(Comparison::equal, right));
+      case '!': return checked(left.compare(Comparison::not_equal, right));
+      case '?': return checked(left.case_(right, args[2].bind(rows)));
       case '*': return checked(left.mul(right));
       case '+': return checked(left.add(right));
       case '-': return checked(left.sub(right));

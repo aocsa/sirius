@@ -1,5 +1,6 @@
 // In-tree test host for the internal execution API. No SQL parser or stage files.
 #include "exchange/exchange_service.hpp"
+#include "metrics.hpp"
 #include "plan/execution.hpp"
 #include "plan/port_contract.hpp"
 #include "sirius_context.hpp"
@@ -7,6 +8,7 @@
 #include <catch.hpp>
 #include <duckdb.hpp>
 #include <sirius/plan/plan.hpp>
+#include <sys/resource.h>
 #include <utils/sirius_test_env.hpp>
 
 #include <bit>
@@ -47,7 +49,7 @@ class Frame {
     check(length >= 4 && length <= (1U << 20), "invalid frame length");
     bytes.resize(length);
     std::cin.read(bytes.data(), length);
-    check(std::cin.good() && (bytes.starts_with("WCT1") || bytes.starts_with("TPA1")),
+    check(std::cin.good() && (bytes.starts_with("WCT1") || bytes.starts_with("TPA1") || joins()),
           "bad worker frame");
     pos = 4;
   }
@@ -71,6 +73,7 @@ class Frame {
   }
   bool done() const { return pos == bytes.size(); }
   bool tpch() const { return bytes.starts_with("TPA1"); }
+  bool joins() const { return bytes.starts_with("TPA2"); }
 };
 
 struct Edge {
@@ -109,19 +112,22 @@ struct Work {
   std::string key_name, count_name;
   Work(Frame& in, uint32_t rank)
   {
-    if (in.tpch())
+    if (in.joins())
+      build_joins(in, rank);
+    else if (in.tpch())
       build_tpch(in, rank);
     else
       build_weather(in, rank);
     check(in.done(), "unexpected trailing instructions");
     for (const auto& p : plans)
       std::cout << checked(p.describe());
-    if (output && !in.tpch())
+    if (output && !in.tpch() && !in.joins())
       std::cout << "Output schema: " << key_name << " String?, " << count_name << " Int64\n";
     std::cout << "query=" << bindings.execution_id << " rank=" << rank << " stages=" << plans.size()
               << '\n';
   }
   void build_tpch(Frame& in, uint32_t rank);
+  void build_joins(Frame& in, uint32_t rank);
   void build_weather(Frame& in, uint32_t rank)
   {
     bindings.execution_id = in.text();
@@ -183,6 +189,7 @@ struct Work {
   }
 };
 
+#include "join_worker.inc"
 #include "tpch_worker.inc"
 
 void barrier(const char* event, char release)
@@ -216,17 +223,23 @@ TEST_CASE("Execute DataFusion stages", "[.][weather_bridge]")
   params.exchange_worker       = rank;
   params.exchange_host_staging = sirius::exchange::host_staging::always;
   work.bindings.service        = ctx->get_exchange_service(params);
-  work.bindings.group          = sirius::exec::group_membership{1, {1, std::chrono::minutes{1}}};
+  work.bindings.group          = sirius::exec::group_membership{1, {1, std::chrono::minutes{5}}};
+  BridgeMetrics metrics(*ctx);
   con.BeginTransaction();
   const auto mode = std::getenv("BRIDGE_PER_PLAN") ? sirius::plan::run_unit::per_plan
                                                    : sirius::plan::run_unit::fused;
   barrier("ENGINE_READY", 'R');
   {
+    using Clock = std::chrono::steady_clock;
+    auto start  = Clock::now();
     sirius::plan::execution run(*con.context, work.bindings, mode);
     for (auto const& p : work.plans)
       REQUIRE_FALSE(run.add(*p.c_plan()).has_value());
+    auto added = Clock::now();
     if (auto why = run.complete()) FAIL(why->node << ": " << why->reason);
+    auto built = Clock::now();
     run.wait();
+    auto waited = Clock::now();
     if (work.output) {
       auto result = run.take_result();
       REQUIRE(result != nullptr);
@@ -254,6 +267,17 @@ TEST_CASE("Execute DataFusion stages", "[.][weather_bridge]")
       }
       out.close();
     }
+    auto done = Clock::now();
+    metrics.finish();
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    auto us = [](auto dt) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(dt).count();
+    };
+    std::cout << "PHASE rank=" << rank << " add_us=" << us(added - start)
+              << " complete_us=" << us(built - added) << " wait_us=" << us(waited - built)
+              << " result_us=" << us(done - waited) << " total_us=" << us(done - start)
+              << " rss_kib=" << usage.ru_maxrss << '\n';
   }
   con.Rollback();
   // Do not tear down this process's exchange while another process is still reading.

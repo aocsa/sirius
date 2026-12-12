@@ -228,6 +228,15 @@ pub fn scan_inputs(
     source: &Stage,
     weather: bool,
 ) -> Result<Vec<Vec<Split>>> {
+    task_splits(leaf, root, source.task_count(), weather)
+}
+
+pub fn task_splits(
+    leaf: &Node,
+    root: &Path,
+    width: usize,
+    weather: bool,
+) -> Result<Vec<Vec<Split>>> {
     let tasks = leaf
         .downcast_ref::<DistributedLeafExec>()
         .ok_or_else(|| unsupported("expected distributed scan variants"))?;
@@ -236,7 +245,7 @@ pub fn scan_inputs(
         .iter()
         .map(|t| ranges(t, root, weather))
         .collect::<Result<Vec<_>>>()?;
-    if inputs.len() != source.task_count() {
+    if inputs.len() != width {
         return Err(unsupported("scan width mismatch"));
     }
     let mut files = BTreeMap::<&str, Vec<_>>::new();

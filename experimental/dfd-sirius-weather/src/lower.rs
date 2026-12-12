@@ -41,6 +41,62 @@ pub(crate) fn text(buf: &mut Vec<u8>, s: &str) -> Result<()> {
     Ok(())
 }
 
+/// A stack program per rank. Each exchange consumes a producer node and
+/// replaces it with a matching source, using one common edge definition.
+pub(crate) struct Graph {
+    pub frames: [Vec<u8>; 4],
+    next: usize,
+}
+
+impl Graph {
+    pub fn new(id: &str) -> Result<Self> {
+        let mut header = b"TPA2".to_vec();
+        text(&mut header, id)?;
+        let mut frames = std::array::from_fn(|_| header.clone());
+        for (rank, f) in frames.iter_mut().enumerate() {
+            word(f, rank)?;
+        }
+        Ok(Self { frames, next: 1 })
+    }
+    pub fn emit(&mut self, bytes: &[u8]) {
+        for f in &mut self.frames {
+            f.extend(bytes);
+        }
+    }
+    pub fn exchange(&mut self, scheme: u8, keys: &[usize]) -> Result<()> {
+        if (scheme == b'H') == keys.is_empty() || self.next >= 1000 {
+            return Err(DataFusionError::Plan("invalid join exchange".into()));
+        }
+        let mut op = vec![b'X', scheme];
+        word(&mut op, self.next)?;
+        word(&mut op, keys.len())?;
+        for &i in keys {
+            word(&mut op, i)?;
+        }
+        eprintln!(
+            "edge={} scheme={} keys={keys:?} senders=4 partitions={}",
+            self.next,
+            scheme as char,
+            if scheme == b'G' { 1 } else { 4 }
+        );
+        self.next += 1;
+        self.emit(&op);
+        Ok(())
+    }
+    pub fn write(self) -> Result<()> {
+        let mut all = vec![];
+        for frame in self.frames {
+            if frame.len() > 1 << 20 {
+                return Err(DataFusionError::Plan("rank program exceeds 1 MiB".into()));
+            }
+            word(&mut all, frame.len())?;
+            all.extend(frame);
+        }
+        io::stdout().lock().write_all(&all)?;
+        Ok(())
+    }
+}
+
 pub fn dispatch(stages: Stages) -> Result<()> {
     let world = stages.inputs.len();
     let hash = Edge {

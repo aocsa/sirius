@@ -12,7 +12,7 @@ use datafusion::{
         ExecutionPlan, Partitioning, PhysicalExpr,
         aggregates::{AggregateExec, AggregateMode},
         coalesce_partitions::CoalescePartitionsExec,
-        expressions::{BinaryExpr, Column, Literal},
+        expressions::{BinaryExpr, CaseExpr, Column, InListExpr, Literal},
         filter::FilterExec,
         projection::ProjectionExec,
         repartition::RepartitionExec,
@@ -68,7 +68,7 @@ fn identity(n: &Node) -> Result<&Node> {
 
 // An entry in slots is the prefix-encoded expression for one output slot of the
 // preceding projection. Inline it so column references belong to the filtered scan.
-fn expression(e: &Expr, slots: &[Vec<u8>]) -> Result<Vec<u8>> {
+pub(crate) fn expression(e: &Expr, slots: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut b = vec![];
     if let Some(c) = e.downcast_ref::<Column>() {
         return slots
@@ -77,6 +77,14 @@ fn expression(e: &Expr, slots: &[Vec<u8>]) -> Result<Vec<u8>> {
             .ok_or_else(|| err("bad column index"));
     } else if let Some(v) = e.downcast_ref::<Literal>() {
         match v.value() {
+            ScalarValue::Int64(Some(x)) => {
+                b.push(b'i');
+                b.extend(x.to_le_bytes())
+            }
+            ScalarValue::Utf8(Some(s)) | ScalarValue::Utf8View(Some(s)) => {
+                b.push(b's');
+                text(&mut b, s)?;
+            }
             ScalarValue::Float64(Some(x)) => {
                 b.push(b'f');
                 b.extend(x.to_le_bytes())
@@ -87,8 +95,38 @@ fn expression(e: &Expr, slots: &[Vec<u8>]) -> Result<Vec<u8>> {
             }
             other => return Err(err(format!("unsupported literal: {other:?}"))),
         }
+    } else if let Some(case) = e.downcast_ref::<CaseExpr>() {
+        let [(cond, yes)] = case.when_then_expr() else {
+            return Err(err("expected one WHEN"));
+        };
+        if case.expr().is_some() {
+            return Err(err("expected searched CASE"));
+        }
+        b.push(b'?');
+        for arg in [
+            cond,
+            yes,
+            case.else_expr().ok_or_else(|| err("missing ELSE"))?,
+        ] {
+            b.extend(expression(arg, slots)?);
+        }
+    } else if let Some(list) = e.downcast_ref::<InListExpr>() {
+        if list.negated() || !(1..=16).contains(&list.list().len()) {
+            return Err(err("unsupported IN"));
+        }
+        for (i, item) in list.list().iter().enumerate() {
+            if i + 1 < list.list().len() {
+                b.push(b'|')
+            }
+            b.push(b'=');
+            b.extend(expression(list.expr(), slots)?);
+            b.extend(expression(item, slots)?);
+        }
     } else if let Some(bin) = e.downcast_ref::<BinaryExpr>() {
         b.push(match bin.op() {
+            Operator::Or => b'|',
+            Operator::Eq => b'=',
+            Operator::NotEq => b'!',
             Operator::And => b'&',
             Operator::Lt => b'<',
             Operator::LtEq => b'L',

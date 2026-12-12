@@ -18,7 +18,7 @@ def frames(data):
     result = []
     while data:
         (size,) = struct.unpack_from("<I", data)
-        if not 4 <= size <= 1 << 20 or len(data) < size + 4 or data[4:8] not in (b"WCT1", b"TPA1"):
+        if not 4 <= size <= 1 << 20 or len(data) < size + 4 or data[4:8] not in (b"WCT1", b"TPA1", b"TPA2"):
             raise ValueError("bad frame from planner")
         result.append(data[:size + 4])
         data = data[size + 4:]
@@ -46,6 +46,7 @@ async def receive(proc, log, event):
 
 
 async def execute(worker, instructions, dest, mode):
+    launched = perf_counter()
     peers = endpoints()
     procs = []
     with ExitStack() as stack:
@@ -80,7 +81,7 @@ async def execute(worker, instructions, dest, mode):
                         p.stdin.write(ack)
             if not (dest / "result.tsv").is_file():
                 raise RuntimeError("missing result")
-            return elapsed
+            return elapsed, start-launched
         finally:
             for p in procs:
                 if p.returncode is None:
@@ -91,19 +92,19 @@ async def execute(worker, instructions, dest, mode):
             await asyncio.gather(*(p.communicate() for p in procs), return_exceptions=True)
 
 
-def run(build, dest, data_dir, factor, sql, mode, table):
+def run(build, dest, data_dir, factor, sql, mode, table, *, settings=None):
     dest.mkdir(parents=True)
     (dest / "query.sql").write_text(sql)
     cmd = [build / "target/debug/weather-planner", data_dir, str(factor), sql]
-    if table == "lineitem":
+    if table in ("lineitem","joins"):
         cmd.append(table)
     start = perf_counter()
     with (dest / "datafusion.plan").open("wb") as log:
-        data = sp.check_output(cmd, stderr=log, timeout=30)
+        data = sp.check_output(cmd, stderr=log, timeout=120,env={**os.environ,**(settings or {})})
     plan_s = perf_counter() - start
-    execution = asyncio.run(asyncio.wait_for(
-        execute(build / "weather-worker", frames(data), dest, mode), 100))
-    timing = dict(mode=mode, factor=factor, planning_ms=plan_s * 1000,
+    execution, startup = asyncio.run(asyncio.wait_for(
+        execute(build / "weather-worker", frames(data), dest, mode), 360))
+    timing = dict(mode=mode, factor=factor, planning_ms=plan_s * 1000,startup_ms=startup*1000,
                   execution_ms=execution * 1000, end_to_end_ms=(perf_counter()-start)*1000)
     (dest / "timings.json").write_text(json.dumps(timing, indent=2)+"\n")
     return timing
