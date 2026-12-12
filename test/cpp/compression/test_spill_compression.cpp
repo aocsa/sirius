@@ -1101,7 +1101,8 @@ TEST_CASE("spill IO: unsupported write capabilities reject before submission",
     if (via_host) {
       // Flushing an already compressed host batch must not require device writes.
       auto disk = input.to_disk();
-      CHECK(context->observed().calls == 0);
+      CHECK(context->observed().calls == 1);
+      CHECK(context->observed().device_slices == 0);
       return;
     }
     REQUIRE_THROWS_WITH(input.to_disk(), Catch::Matchers::ContainsSubstring("cannot write"));
