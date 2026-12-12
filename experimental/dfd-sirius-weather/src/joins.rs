@@ -56,6 +56,32 @@ fn index(cols: &[String], name: &str) -> Result<usize> {
         .position(|v| v == name)
         .ok_or_else(|| err(format!("missing {name} in {cols:?}")))
 }
+
+fn equijoin_keys(j: &HashJoinExec) -> Result<Vec<(String, String)>> {
+    if j.join_type() != &JoinType::Inner
+        || j.null_aware
+        || j.null_equality() != NullEquality::NullEqualsNothing
+        || j.filter().is_some()
+        || j.on().is_empty()
+    {
+        return Err(err("only non-null-safe inner equijoins are supported"));
+    }
+    let l = j.left().schema();
+    let r = j.right().schema();
+    let mut pairs = vec![];
+    for (a, b) in j.on() {
+        let (left, right) = (l.field(col(a)?), r.field(col(b)?));
+        if dtype(left.data_type())? != dtype(right.data_type())? {
+            return Err(err("incompatible key types"));
+        }
+        let pair = (left.name().clone(), right.name().clone());
+        if pairs.contains(&pair) {
+            return Err(err("duplicate join key pair"));
+        }
+        pairs.push(pair);
+    }
+    Ok(pairs)
+}
 fn slots(n: usize) -> Vec<Vec<u8>> {
     (0..n)
         .map(|i| {
@@ -181,22 +207,10 @@ impl Compiler<'_> {
     fn relation(&mut self, n: &Node, rf: Option<&str>) -> Result<Names> {
         let n = strip(n)?;
         if let Some(j) = n.downcast_ref::<HashJoinExec>() {
-            if rf.is_some()
-                || j.join_type() != &JoinType::Inner
-                || j.null_aware
-                || j.null_equality() != NullEquality::NullEqualsNothing
-                || j.filter().is_some()
-                || j.on().is_empty()
-            {
-                return Err(err("only non-null-safe inner equijoins are supported"));
+            if rf.is_some() {
+                return Err(err("runtime filters must target the probe scan"));
             }
-            let left = names(j.left());
-            let right = names(j.right());
-            let keys = j
-                .on()
-                .iter()
-                .map(|(a, b)| Ok((left[col(a)?].clone(), right[col(b)?].clone())))
-                .collect::<Result<Vec<_>>>()?;
+            let keys = equijoin_keys(j)?;
             let broadcast = match j.partition_mode() {
                 PartitionMode::CollectLeft => true,
                 PartitionMode::Partitioned => false,
@@ -274,18 +288,12 @@ impl Compiler<'_> {
     fn early_dimensions(&mut self, tree: &Node) -> Result<Names> {
         fn expect<'a>(n: &'a Node, pairs: &[(&str, &str)]) -> Result<&'a HashJoinExec> {
             let j = as_node::<HashJoinExec>(strip(n)?)?;
-            let l = names(j.left());
-            let r = names(j.right());
-            if j.join_type() != &JoinType::Inner
-                || j.null_aware
-                || j.filter().is_some()
-                || j.null_equality() != NullEquality::NullEqualsNothing
-                || j.on().len() != pairs.len()
-            {
+            let keys = equijoin_keys(j)?;
+            if keys.len() != pairs.len() {
                 return Err(err("cannot commute non-equivalent dimension join"));
             }
-            for (a, b) in j.on() {
-                if !pairs.contains(&(l[col(a)?].as_str(), r[col(b)?].as_str())) {
+            for (a, b) in keys {
+                if !pairs.contains(&(a.as_str(), b.as_str())) {
                     return Err(err("dimension key mismatch"));
                 }
             }

@@ -64,7 +64,12 @@ impl Graph {
         }
     }
     pub fn exchange(&mut self, scheme: u8, keys: &[usize]) -> Result<()> {
-        if (scheme == b'H') == keys.is_empty() || self.next >= 1000 {
+        let valid = match scheme {
+            b'H' => !keys.is_empty(),
+            b'B' | b'G' => keys.is_empty(),
+            _ => false,
+        };
+        if !valid || self.next >= 1000 {
             return Err(DataFusionError::Plan("invalid join exchange".into()));
         }
         let mut op = vec![b'X', scheme];
@@ -95,6 +100,23 @@ impl Graph {
         io::stdout().lock().write_all(&all)?;
         Ok(())
     }
+}
+
+#[test]
+fn reject_invalid_join_edges_before_dispatch() {
+    let mut graph = Graph::new("test").unwrap();
+    for (scheme, keys) in [
+        (b'H', vec![]),
+        (b'G', vec![0]),
+        (b'B', vec![1]),
+        (b'?', vec![]),
+    ] {
+        assert!(graph.exchange(scheme, &keys).is_err());
+    }
+    assert_eq!(graph.next, 1);
+    graph.exchange(b'H', &[0, 1]).unwrap();
+    graph.exchange(b'G', &[]).unwrap();
+    assert_eq!(graph.next, 3);
 }
 
 pub fn dispatch(stages: Stages) -> Result<()> {
