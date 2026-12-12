@@ -15,6 +15,7 @@ BASE = Path("/tmp/dist/tpch-joins")
 VARIANTS = {
     12: ["partitioned", "broadcast"],
     3: ["native", "both-hash", "customer-copy", "orders-copy", "regroup", "gather-all"],
+    5: ["native", "supplier-hash", "supplier-copy", "asia-hash", "asia-copy", "asia-wide", "asia-gather"],
 }
 
 

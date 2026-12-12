@@ -223,15 +223,7 @@ impl Compiler<'_> {
                 self.g.exchange(b'H', &build_keys)?;
             }
             eprintln!("join build/probe={keys:?} broadcast={copy} runtime_filter={filter}");
-            let mut join = vec![b'J'];
-            put_keys(&mut join, &probe_keys)?;
-            put_keys(&mut join, &build_keys)?;
-            word(&mut join, filter as usize)?;
-            if filter {
-                word(&mut join, if copy { 0 } else { 1001 })?;
-                join.extend(self.build_rows.to_le_bytes());
-            }
-            self.g.emit(&join);
+            self.join_op(&probe_keys, &build_keys, copy)?;
             // Sirius emits probe then build; DataFusion projects left then right.
             // TPC-H base names are disjoint; reject ambiguity before remapping.
             let mut actual = probe_names;
@@ -255,9 +247,98 @@ impl Compiler<'_> {
             Some("l") => "lineitem",
             Some("o") => "orders",
             Some("c") => "customer",
+            Some("s") => "supplier",
+            Some("n") => "nation",
+            Some("r") => "region",
             _ => return Err(err(format!("unexpected scan column {first}"))),
         };
         self.scan(n, table, rf)
+    }
+
+    fn join_op(&mut self, probe: &[usize], build: &[usize], copy: bool) -> Result<()> {
+        let mut join = vec![b'J'];
+        put_keys(&mut join, probe)?;
+        put_keys(&mut join, build)?;
+        word(&mut join, (self.wait != 0) as usize)?;
+        if self.wait != 0 {
+            word(&mut join, if copy { 0 } else { 1001 })?;
+            join.extend(self.build_rows.to_le_bytes());
+        }
+        self.g.emit(&join);
+        Ok(())
+    }
+
+    // Only commute the exact three inner joins whose predicates permit moving
+    // region and nation to the supplier side. Reject other shapes rather than
+    // discarding additional keys or residual predicates.
+    fn early_dimensions(&mut self, tree: &Node) -> Result<Names> {
+        fn expect<'a>(n: &'a Node, pairs: &[(&str, &str)]) -> Result<&'a HashJoinExec> {
+            let j = as_node::<HashJoinExec>(strip(n)?)?;
+            let l = names(j.left());
+            let r = names(j.right());
+            if j.join_type() != &JoinType::Inner
+                || j.null_aware
+                || j.filter().is_some()
+                || j.null_equality() != NullEquality::NullEqualsNothing
+                || j.on().len() != pairs.len()
+            {
+                return Err(err("cannot commute non-equivalent dimension join"));
+            }
+            for (a, b) in j.on() {
+                if !pairs.contains(&(l[col(a)?].as_str(), r[col(b)?].as_str())) {
+                    return Err(err("dimension key mismatch"));
+                }
+            }
+            Ok(j)
+        }
+        let region = expect(tree, &[("r_regionkey", "n_regionkey")])?;
+        let nation = expect(region.right(), &[("n_nationkey", "s_nationkey")])?;
+        let supplier = expect(
+            nation.right(),
+            &[("s_suppkey", "l_suppkey"), ("s_nationkey", "c_nationkey")],
+        )?;
+        let copy = self.strategy != "asia-hash";
+        let facts = self.relation(supplier.right(), None)?;
+        let probe = [index(&facts, "l_suppkey")?, index(&facts, "c_nationkey")?];
+        if !copy {
+            self.g.exchange(b'H', &probe)?
+        }
+        let supp = self.scan(supplier.left(), "supplier", None)?;
+        let mut nations = self.scan(nation.left(), "nation", None)?;
+        let regions = self.scan(region.left(), "region", None)?;
+        self.g.exchange(b'B', &[])?;
+        self.join_op(
+            &[index(&nations, "n_regionkey")?],
+            &[index(&regions, "r_regionkey")?],
+            true,
+        )?;
+        nations.extend(regions);
+        let dim = vec!["n_nationkey".to_string(), "n_name".to_string()];
+        self.g.emit(&reorder(&nations, &dim)?);
+        self.g.exchange(b'B', &[])?;
+        self.join_op(&[index(&supp, "s_nationkey")?], &[0], true)?;
+        let mut reduced = supp;
+        reduced.extend(dim);
+        let mut build = vec![
+            "s_suppkey".to_string(),
+            "s_nationkey".to_string(),
+            "n_name".to_string(),
+        ];
+        if self.strategy == "asia-wide" {
+            build = reduced.clone();
+        }
+        self.g.emit(&reorder(&reduced, &build)?);
+        let keys = [index(&build, "s_suppkey")?, index(&build, "s_nationkey")?];
+        if copy {
+            self.g.exchange(b'B', &[])?
+        } else {
+            self.g.exchange(b'H', &keys)?
+        }
+        self.join_op(&probe, &keys, copy)?;
+        let mut all = facts;
+        all.extend(build);
+        self.g.emit(&reorder(&all, &names(tree))?);
+        Ok(names(tree))
     }
 
     fn placement<'a>(
@@ -270,6 +351,17 @@ impl Compiler<'_> {
         let mut probe = j.right();
         let copy = match self.strategy.as_str() {
             "native" if self.wait == 0 => native,
+            "supplier-hash" | "supplier-copy" if self.wait == 0 => {
+                if keys
+                    .iter()
+                    .any(|(l, r)| l == "s_suppkey" && r == "l_suppkey")
+                {
+                    self.strategy == "supplier-copy"
+                } else {
+                    native
+                }
+            }
+            "asia-hash" | "asia-copy" | "asia-wide" | "asia-gather" if self.wait == 0 => native,
             "both-hash" | "customer-copy" | "orders-copy" | "regroup" | "gather-all"
                 if self.wait == 0 =>
             {
@@ -363,7 +455,19 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
             .parse()
             .unwrap_or(0),
     };
-    let cols = c.relation(partial.input(), None)?;
+    let cols = if c.strategy.starts_with("asia-") {
+        if wait != 0
+            || !matches!(
+                c.strategy.as_str(),
+                "asia-hash" | "asia-copy" | "asia-wide" | "asia-gather"
+            )
+        {
+            return Err(err("invalid early dimension rewrite"));
+        }
+        c.early_dimensions(partial.input())?
+    } else {
+        c.relation(partial.input(), None)?
+    };
     let input = slots(cols.len());
     let groups = partial.group_expr().expr();
     let mut names = vec![];
@@ -412,7 +516,11 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
     c.g.emit(&projection(&names, &projection_exprs)?);
     c.g.emit(&agg);
     let keys: Vec<_> = (0..groups.len()).collect();
-    if !local {
+    let gather_states = c.strategy == "asia-gather";
+    if gather_states {
+        c.g.exchange(b'G', &[])?;
+        c.g.frames[0].push(b'D');
+    } else if !local {
         c.g.exchange(b'H', &keys)?;
         c.g.emit(b"D");
     }
@@ -428,7 +536,12 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
         .iter()
         .map(|f| f.name().clone())
         .collect::<Names>();
-    c.g.emit(&projection(&labels, &out)?);
+    let projected = projection(&labels, &out)?;
+    if gather_states {
+        c.g.frames[0].extend(projected);
+    } else {
+        c.g.emit(&projected);
+    }
     let mut order = vec![b'T'];
     word(&mut order, head.fetch().unwrap_or(0))?;
     word(&mut order, head.expr().len())?;
@@ -440,7 +553,9 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
     if head.fetch().is_some() && c.strategy != "gather-all" {
         c.g.emit(&order);
     }
-    c.g.exchange(b'G', &[])?;
+    if !gather_states {
+        c.g.exchange(b'G', &[])?;
+    }
     c.g.frames[0].extend(order);
     c.g.frames[0].push(b'O');
     c.g.write()
