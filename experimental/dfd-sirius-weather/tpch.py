@@ -12,7 +12,10 @@ from join_stats import summarize
 from validate_datasets import check_manifest
 
 BASE = Path("/tmp/dist/tpch-joins")
-VARIANTS = {12: ["partitioned", "broadcast"]}
+VARIANTS = {
+    12: ["partitioned", "broadcast"],
+    3: ["native", "both-hash", "customer-copy", "orders-copy", "regroup", "gather-all"],
+}
 
 
 def join_trials(args):

@@ -254,6 +254,7 @@ impl Compiler<'_> {
         let table = match first.split('_').next() {
             Some("l") => "lineitem",
             Some("o") => "orders",
+            Some("c") => "customer",
             _ => return Err(err(format!("unexpected scan column {first}"))),
         };
         self.scan(n, table, rf)
@@ -269,6 +270,25 @@ impl Compiler<'_> {
         let mut probe = j.right();
         let copy = match self.strategy.as_str() {
             "native" if self.wait == 0 => native,
+            "both-hash" | "customer-copy" | "orders-copy" | "regroup" | "gather-all"
+                if self.wait == 0 =>
+            {
+                if keys.len() != 1 {
+                    return Err(err("expected one Q3 join key"));
+                }
+                // Keep orders on the build side of the last join. A broadcast
+                // of this intermediate loses group ownership, so we must regroup.
+                if matches!(keys[0].0.as_str(), "o_custkey" | "l_orderkey") {
+                    std::mem::swap(&mut build, &mut probe);
+                    let (a, b) = &mut keys[0];
+                    std::mem::swap(a, b);
+                }
+                match (keys[0].0.as_str(), keys[0].1.as_str()) {
+                    ("c_custkey", "o_custkey") => self.strategy != "both-hash",
+                    ("o_orderkey", "l_orderkey") => self.strategy == "orders-copy",
+                    _ => return Err(err("unexpected Q3 join key")),
+                }
+            }
             "partitioned" | "broadcast" => {
                 if keys.len() != 1 {
                     return Err(err("expected order-key join"));
@@ -293,8 +313,8 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
     as_node::<DistributedExec>(plan)?;
     let head = as_node::<SortPreservingMergeExec>(plan.children()[0])?;
     let final_stage = as_node::<NetworkCoalesceExec>(head.input())?.input_stage();
-    if final_stage.task_count() != 4 || head.fetch().is_some() {
-        return Err(err("unexpected final width or limit"));
+    if final_stage.task_count() != 4 {
+        return Err(err("unexpected final width"));
     }
     let aliases = as_node::<ProjectionExec>(
         final_stage
@@ -303,10 +323,24 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
     )?;
     let sort = as_node::<SortExec>(aliases.input())?;
     let final_agg = as_node::<AggregateExec>(sort.input())?;
-    let partial = as_node::<AggregateExec>(strip(final_agg.input())?)?;
-    if final_agg.mode() != &AggregateMode::FinalPartitioned
-        || partial.mode() != &AggregateMode::Partial
-        || !partial.group_expr().is_single()
+    let single = final_agg.mode() == &AggregateMode::SinglePartitioned;
+    let partial = if single {
+        if head.fetch() != Some(10) || sort.fetch() != head.fetch() {
+            return Err(err("expected local and global Top-10"));
+        }
+        final_agg
+    } else {
+        let a = as_node::<AggregateExec>(strip(final_agg.input())?)?;
+        if final_agg.mode() != &AggregateMode::FinalPartitioned
+            || a.mode() != &AggregateMode::Partial
+            || head.fetch().is_some()
+            || sort.fetch().is_some()
+        {
+            return Err(err("expected partial/final aggregation without limit"));
+        }
+        a
+    };
+    if !partial.group_expr().is_single()
         || partial.limit_options().is_some()
         || partial.filter_expr().iter().any(Option::is_some)
         || partial.aggr_expr().len() != final_agg.aggr_expr().len()
@@ -338,7 +372,23 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
         names.push(label.clone());
         projection_exprs.push(expression(k, &input)?);
     }
-    let mut agg = vec![b'A'];
+    let local = single && !matches!(c.strategy.as_str(), "orders-copy" | "regroup");
+    if local {
+        let join = as_node::<HashJoinExec>(strip(partial.input())?)?;
+        if !names.iter().any(|k| k == "l_orderkey")
+            || join.on().len() != 1
+            || join.partition_mode() != &PartitionMode::Partitioned
+            || ![&join.on()[0].0, &join.on()[0].1].iter().any(|e| {
+                e.downcast_ref::<Column>()
+                    .is_some_and(|v| v.name() == "l_orderkey")
+            })
+        {
+            return Err(err(
+                "cannot prove that each order group belongs to one rank",
+            ));
+        }
+    }
+    let mut agg = vec![if local { b'U' } else { b'A' }];
     word(&mut agg, groups.len())?;
     word(&mut agg, partial.aggr_expr().len())?;
     for (i, m) in partial.aggr_expr().iter().enumerate() {
@@ -362,8 +412,10 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
     c.g.emit(&projection(&names, &projection_exprs)?);
     c.g.emit(&agg);
     let keys: Vec<_> = (0..groups.len()).collect();
-    c.g.exchange(b'H', &keys)?;
-    c.g.emit(b"D");
+    if !local {
+        c.g.exchange(b'H', &keys)?;
+        c.g.emit(b"D");
+    }
     let refs = slots(names.len());
     let out = aliases
         .expr()
@@ -378,11 +430,15 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
         .collect::<Names>();
     c.g.emit(&projection(&labels, &out)?);
     let mut order = vec![b'T'];
-    word(&mut order, 0)?;
+    word(&mut order, head.fetch().unwrap_or(0))?;
     word(&mut order, head.expr().len())?;
     for k in head.expr().iter() {
         word(&mut order, col(&k.expr)?)?;
         order.extend([k.options.descending as u8, k.options.nulls_first as u8]);
+    }
+    // Only complete groups are eligible for local truncation.
+    if head.fetch().is_some() && c.strategy != "gather-all" {
+        c.g.emit(&order);
     }
     c.g.exchange(b'G', &[])?;
     c.g.frames[0].extend(order);
