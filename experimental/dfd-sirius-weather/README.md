@@ -1,8 +1,61 @@
 # DataFusion SQL → Sirius typed GPU stages
 
-This single-host prototype supports the weather count and the lineitem plans for TPC-H Q1 and Q6, not all SQL. DataFusion Distributed `59388009` plans once. Four separate Sirius `87e40c8c` processes execute the resulting fragments on GPUs 0–3. The SQL path never executes a DataFusion operator.
+This single-host prototype supports the weather count and selected physical plans for TPC-H Q1, Q3, Q5, Q6 and Q12, not all SQL. DataFusion Distributed `59388009` plans once. Four separate Sirius `87e40c8c` processes execute the resulting fragments on GPUs 0–3. The SQL path never executes a DataFusion operator.
 
-## TPC-H experiment
+## Join experiments
+
+The multi-table inputs are **local NVMe** directories `/tmp/tpch/sf{10,100,1000}/<table>/*.parquet`, not the older `lineitem`-only data. They use DuckDB 2.0.1 `dbgen` with DECIMAL columns exported as DOUBLE. `validate_datasets.py` checks the eight tables, including hashes, key relationships, dates and byte identity with the earlier SF1000 `lineitem` copy. Full validation needs the original RAM copy. The normal trial gate checks the inventory, file sizes and mtimes against the previously validated manifest.
+
+Run from this directory. Use the existing `/dev/shm/join-bridge.QoMgQSkA` build on this host or build a fresh one with the steps below. Use new output directories. No data regeneration is necessary.
+
+```bash
+export BRIDGE_BUILD=$(mktemp -d /dev/shm/join-bridge.XXXXXXXX)
+bash bridge.sh build
+base=/tmp/dist/tpch-joins
+out=$(mktemp -d /tmp/joins.XXXXXXXX)
+python3 -B -m unittest test_joins
+bash bridge.sh tpch "$base/fixtures" "$out/adversarial" --queries 12 3 5
+bash bridge.sh tpch /tmp/tpch/sf10 "$out/sf10" --queries 12 3 5
+bash bridge.sh tpch /tmp/tpch/sf100 "$out/sf100" --queries 12 3 5 --previous "$out/sf10"
+bash bridge.sh tpch /tmp/tpch/sf1000 "$out/sf1000-q12" --queries 12 \
+  --variants partitioned broadcast --filters off build --previous "$out/sf100"
+python3 -B join_report.py "$out/sf10" "$out/sf100" "$out/sf1000-q12" > "$out/report.jsonl"
+```
+
+When preparing a new environment, use the Sirius Pixi Python to run `validate_datasets.py`, `join_fixtures.py` and `join_reference.py` in that order. Outputs live in `/tmp/dist/tpch-joins/{validation,fixtures,refs}`. `join_reference.py` computes canonical SQL independently in DuckDB; do not reuse stale answers when changing inputs. The SF1000 Parquet answers are an additional check. `--previous` requires the matching smaller-scale variant to have passed without disk spill. A budget screen estimates replica memory using 96 bytes per candidate row and an 18 GiB per-rank limit; it is intentionally conservative, not an allocation guarantee.
+
+### How the bridge maps the plans
+
+`src/joins.rs` inspects both physical inputs and emits TPA2, a bounded postorder program for each rank. `join_worker.inc` constructs native plan objects. Each exchange creates a sink and a matching typed source, using the producer's schema. The final gather sends work only to rank zero. The adapter maps DataFusion's left build to Sirius's right build and restores projected slots by unique field names. Only tested inner equijoins with matching physical types are accepted. Rewrites are explicit experimental alternatives to the observed static joins. DataFusion's dynamic filters are disabled to avoid an untracked second filter implementation.
+
+- **Q12:** `partitioned` or `broadcast`, each with `off`, `never` or `build`. The filtered lineitem side builds; orders probes. Partitioned filters use an all-rank union on dedicated edge 1001 before pruning the orders scan. Fused preparation keeps filter endpoints in one fragment. The supervisor calculates the filtered build row count outside the timed window. `filters_pushed` measures publication, not rows pruned.
+- **Q3:** `native`, `both-hash`, `customer-copy`, `orders-copy`, `regroup`, `gather-all`. A partitioned order-key join permits local group completion. Copying the orders intermediate requires a new group shuffle. Local Top-10 is only applied to complete groups; the result task always enforces the global order and limit.
+- **Q5:** `native`, `supplier-hash`, `supplier-copy`, `asia-hash`, `asia-copy`, `asia-wide`, `asia-gather`. The ASIA variants reduce the supplier side using region and nation before joining the facts. Both supplier and nation keys remain mandatory. `asia-wide` retains an extra column and `asia-gather` merges partial sums at the head. Native placement may coincide with a forced variant; check the logs.
+
+### Measurement boundaries
+
+Each folder includes SQL, planned and native trees, per-rank logs, TSV results and independent checks in `verified.json`. `planning_ms` includes the planner process; `startup_ms` includes native plan construction and exchange initialization. `execution_ms` starts at the four-rank readiness barrier, includes submission, `wait()`, materialized result writing and rollback, and ends when all ranks finish. There is no separate streaming first-batch timer. End-to-end includes process shutdown; generation, reference computation and validation are excluded.
+
+The build instruments private copies of the pinned engine's exchange and downgrade translation units. Per-edge payload sums successful non-self sends once and reconciles receipts. This includes filter payload, **not NIC traffic**. GPU and pinned-host peaks are lifetime high-water marks of the largest individual allocator pool, distinct from the 100 ms NVML device samples when present. Spill counts logical downgrade bytes by destination, not physical disk I/O. A fresh-process screen is one observation per variant, not a statistically established speedup. OS page caches are not flushed. See [the full protocol](TPCH-JOIN-PLAN.md).
+
+### Recorded NVMe screening (2026-12-12)
+
+The [verified records](/tmp/dist/tpch-joins/verified.jsonl) contain 19 trials at SF10, 19 at SF100 plus two matched Q5 memory controls, and eight finalists at SF1000. These are single observations. All passed ordered DuckDB comparison, per-edge byte and batch reconciliation and four-rank completion. The SF1000 results also matched the supplied reference files. No accepted trial recorded a downgrade. Some runs logged NIXL metadata disconnects; the raw logs and `metadata_disconnects` counts are retained. These results do not establish transport reliability.
+
+At SF1000, with time in seconds and decimal GB:
+
+- Q12 partitioned, off → wait for build: execution 53.47 → 53.37, peer payload 23.32 → 1.59, peak GPU pool 10.14 → 3.38. Of the filtered payload, 0.748 GB was the global filter union. Broadcast off/build used 1.50 GB each and ran in 53.72/54.15 seconds.
+- Q3 native → customer broadcast: execution 75.65 → 76.87, peer payload 73.27 → 60.69. The reduced-orders broadcast was screened out by the conservative replica budget at SF1000.
+- Q5 native → early ASIA supplier broadcast: execution 82.19 → 81.33, peer payload 169.33 → 150.26, peak GPU pool 50.59 → 50.01. Both used the [80% GPU pool configuration](/tmp/dist/tpch-joins/q5-pool80.yaml). Set `SIRIUS_TEST_SHARED_CONFIG_OVERRIDE` to this file for **both** matched SF100 and SF1000 Q5 runs, with `--variants native asia-copy`. The other original screens used 40%.
+
+The [excluded 40% SF1000 Q5 trial](/tmp/dist/tpch-joins/sf1000-q5/q5-native-off) returned correct rows and matched 13,055 peer batches but reported 596,876 more received than sent bytes and 90.39 GB of logical host downgrades. Sirius measures the batch representation at each end. The mismatch's cause is not established. The stricter acceptance check was not relaxed. To regenerate the accepted report:
+
+```bash
+base=/tmp/dist/tpch-joins
+python3 -B join_report.py "$base"/{sf10,sf10-q3,sf10-q5,sf100-q12,sf100-q3,sf100-q5,sf100-q5-pool80,sf1000-q12,sf1000-q3,sf1000-q5-pool80}
+```
+
+## Single-table TPC-H experiment
 
 The ready TPC-H build is `/dev/shm/tpch-bridge.cp1j7W2Z`. The SF1 Parquet files and queries are saved under `/tmp/dist/tpch-bridge/sf1`. The original `weather-bridge` binary predates TPC-H support. From this folder, using the two upstream RAM builds:
 

@@ -66,7 +66,11 @@ def audit(folder, refs):
     record.update(samples(folder / "nvml.tsv"))
     record.update(
         source=str(folder),
+        metadata_disconnects=sum(log.count("nixl_p2p_metadata_backend.cpp") for log in logs),
         input_rows_per_s=sum(saved["table_rows"].values()) * 1000 / saved["execution_ms"],
+        # This is logical peer data, not disk or NIC throughput.
+        peer_bytes_per_s=metrics["peer_bytes"] * 1000 / saved["execution_ms"],
+        payload_per_input_row=metrics["peer_bytes"] / sum(saved["table_rows"].values()),
         filter_peer_bytes=metrics["per_edge"].get("1001", {}).get("sent_bytes", 0),
         filter_status=("off" if saved["policy"] == "off" else
                        "published" if saved["filters_pushed"] == 4 else "partial or unpublished"),

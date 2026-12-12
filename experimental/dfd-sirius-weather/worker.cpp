@@ -191,6 +191,7 @@ struct Work {
 
 #include "tpch_worker.inc"
 
+// The graph decoder reuses ExprProgram from the single-table decoder.
 #include "join_worker.inc"
 
 void barrier(const char* event, char release)
