@@ -7,6 +7,58 @@ from pathlib import Path
 import duckdb
 
 from run import run
+from join_reference import validate_result, TABLES
+from join_stats import summarize
+from validate_datasets import check_manifest
+
+BASE = Path("/tmp/dist/tpch-joins")
+VARIANTS = {12: ["partitioned", "broadcast"]}
+
+
+def join_trials(args):
+    root = args.dataset.resolve()
+    fixture = root == BASE / "fixtures"
+    refs = root / "refs" if fixture else BASE / "refs" / root.name
+    if not fixture:
+        manifest = check_manifest(root, BASE / "validation" / f"{root.name}.json")
+    args.dest.mkdir(parents=True)
+    for q in args.queries:
+        sql = (refs / f"q{q}.sql").read_text()
+        reference = refs / f"q{q}.json"
+        if not reference.is_file():
+            raise ValueError(f"missing reference: {reference}")
+        build_rows = 0
+        if q == 12:
+            # Untimed sizing for the global filter, not partial join results.
+            with duckdb.connect(config={"threads": 32}) as db:
+                db.read_parquet(str(root/"lineitem/*.parquet")).create_view("lineitem")
+                predicate = sql.split("o_orderkey = l_orderkey")[1].split("GROUP BY")[0]
+                build_rows = db.execute("SELECT count(*) FROM lineitem WHERE true "+predicate).fetchall()[0][0]
+        for strategy in args.variants or VARIANTS[q]:
+            if strategy not in VARIANTS[q]:
+                raise ValueError(f"unsupported Q{q} strategy {strategy}")
+            for policy in args.filters or (["off", "never", "build"] if q == 12 else ["off"]):
+                if q != 12 and policy != "off":
+                    raise ValueError("filters require Q12")
+                settings = dict(JOIN_STRATEGY=strategy, JOIN_FILTER=policy, JOIN_BUILD_ROWS=str(build_rows))
+                name = f"q{q}-{strategy}-{policy}"
+                dest = args.dest/name
+                print(root.name, name, flush=True)
+                run(args.build, dest, root, 1, sql, "fused", "joins", settings=settings)
+                rows = validate_result(dest/"result.tsv", reference)
+                stats = summarize(dest)
+                if not stats["peer_consistent"]:
+                    raise ValueError(f"{name}: unreconciled exchange traffic")
+                if policy == "off" and stats["filters_pushed"]:
+                    raise ValueError("unexpected runtime filter")
+                stats.update(query=q, scale=root.name, strategy=strategy, policy=policy,
+                             build_rows=build_rows, rows=rows, mode="fused")
+                if not fixture:
+                    stats["table_rows"] = {t: manifest["rows"][t] for t in TABLES[q]}
+                    stats["table_bytes"] = sum(f["size"] for f in manifest["files"]
+                                               if f["path"].split("/")[0] in TABLES[q])
+                (dest/"verified.json").write_text(json.dumps(stats, indent=2)+"\n")
+                print("verified", name, {k:stats[k] for k in ("execution_ms","gpu_peak_bytes","peer_bytes","filters_pushed","spill_bytes")},flush=True)
 
 
 def validate(tsv, expected):
@@ -26,10 +78,17 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("dest", type=Path)
-    parser.add_argument("--queries", nargs="+", type=int, choices=[1, 6], default=[6, 1])
+    parser.add_argument("--queries", nargs="+", type=int, choices=[1, 6, *VARIANTS], default=[6, 1])
+    parser.add_argument("--variants", nargs="+")
+    parser.add_argument("--filters", nargs="+",choices=["off","never","build"])
     parser.add_argument("--factors", nargs="+", type=float, default=[1, 1.5, 2])
-    parser.add_argument("--modes", nargs="+", choices=["fused", "per-plan"], default=["fused", "per-plan"])
+    parser.add_argument("--modes", nargs="+", choices=["fused", "per-plan"])
     args = parser.parse_args()
+    if any(q in VARIANTS for q in args.queries):
+        if not all(q in VARIANTS for q in args.queries) or args.modes not in (None, ["fused"]):
+            parser.error("run joins separately, in fused mode")
+        return join_trials(args)
+    args.modes = args.modes or ["fused","per-plan"]
     args.dest.mkdir(parents=True)
     db = duckdb.connect(config={"threads": 4})
     data = args.dataset / "lineitem"

@@ -189,8 +189,9 @@ struct Work {
   }
 };
 
-#include "join_worker.inc"
 #include "tpch_worker.inc"
+
+#include "join_worker.inc"
 
 void barrier(const char* event, char release)
 {

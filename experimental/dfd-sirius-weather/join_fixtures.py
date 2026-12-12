@@ -10,22 +10,22 @@ import pyarrow.parquet as pq
 
 SF10 = Path("/tmp/tpch/sf10")
 ROOT = Path("/tmp/dist/tpch-joins/fixtures")
-SHARDS = range(4)
+RANKS = (0, 3, 2, 1)  # DataFusion scan task owning each file's single row group
 # Compact constant columns and sequential filler IDs keep the Parquet tiny,
 # while projected row counts matter to DataFusion's broadcast decisions.
 ROWS = dict(region=64, nation=256, supplier=4096, customer=100_000,
             orders=400_000, lineitem=600_000)
+# The only changes to SF10's Arrow schemas are for the NULL counterexamples.
 NULLABLE = {"o_orderkey", "o_orderpriority", "l_orderkey", "l_shipmode"}
 D = date.fromisoformat
 
 
 def seeds():
-    parts = {name: [[] for _ in SHARDS] for name in ROWS}
-    for i, (region, nation) in enumerate([("ASIA", "INDIA"), ("EUROPE", "JAPAN"),
-                                          ("AFRICA", "FRANCE")], 1):
+    parts = {name: [[] for _ in RANKS] for name in ROWS}
+    for i, region in enumerate(["ASIA", "EUROPE", "AFRICA"], 1):
         parts["region"][i].append(dict(r_regionkey=i, r_name=region))
-        parts["nation"][i].append(dict(n_nationkey=i, n_name=nation,
-                                       n_regionkey=1 if i < 3 else 2))
+    for i, (nation, region) in enumerate([("INDIA", 1), ("JAPAN", 1), ("FRANCE", 2)], 1):
+        parts["nation"][i].append(dict(n_nationkey=i, n_name=nation, n_regionkey=region))
         parts["supplier"][i].append(dict(s_suppkey=i, s_nationkey=i))
         parts["customer"][i].append(dict(c_custkey=i, c_nationkey=i,
                                          c_mktsegment="BUILDING" if i == 1 else "AUTO"))
@@ -108,29 +108,42 @@ def make_table(name, schema, shard, rows):
     return pa.Table.from_arrays(columns, schema=schema)
 
 
+def check_layout(folder, rows):
+    files = sorted(folder.glob("*.parquet"))
+    assert len(files) == 4
+    # DataFusion cuts the concatenated files into 4 tasks x 4 local partitions.
+    # Sirius assigns each row group by start offset, not the midpoint or end.
+    width = (sum(path.stat().st_size for path in files) + 15) // 16
+    offset = 0
+    for path, rank in zip(files, RANKS):
+        meta = pq.ParquetFile(path).metadata
+        assert meta.num_row_groups == 1 and meta.num_rows == rows
+        first = meta.row_group(0).column(0)
+        assert first.dictionary_page_offset is None
+        assert (offset + first.data_page_offset) // width % 4 == rank, path
+        offset += path.stat().st_size
+
+
 def write_tables():
     for name, shards in seeds().items():
         source = pq.read_schema(next((SF10 / name).glob("*.parquet")))
         schema = pa.schema([f.with_nullable(True) if f.name in NULLABLE else f for f in source])
         folder = ROOT / name
         folder.mkdir(parents=True, exist_ok=True)
-        for shard, rows in enumerate(shards):
-            data = make_table(name, schema, shard, rows)
+        # Measure one unpadded file first. Equal-sized files would put nearly
+        # every row group on the same rank. Target a 7:6:6:13 file-size ratio
+        # with inert footer padding so starts land in ranges 0, 3, 6, 9.
+        for shard in (1, 2, 0, 3):
+            data = make_table(name, schema, shard, shards[shard])
             path = folder / f"part-{shard:03}.parquet"
-            # With 16 equal byte ranges assigned round-robin, equally sized
-            # files put every row-group start on (almost) the same rank.
-            # Pad footers in the ratio 7:6:6:13 so starts land in ranges
-            # 0, 3, 6, 9, owned by ranks 0, 3, 2, 1 respectively.
-            unit = dict(region=170, nation=220, supplier=340, customer=700,
-                        orders=2350, lineitem=6000)[name]
             with pq.ParquetWriter(path, schema, compression="zstd",
                                   use_dictionary=schema.names[1:],
                                   column_encoding={schema.names[0]: "DELTA_BINARY_PACKED"}) as writer:
                 writer.write_table(data, row_group_size=len(data))
-                writer.add_key_value_metadata({"split_pad": bytes(unit * (1, 0, 0, 7)[shard])})
-            meta = pq.ParquetFile(path).metadata
-            assert meta.num_row_groups == 1 and meta.num_rows == ROWS[name]
-        assert len(list(folder.glob("*.parquet"))) == 4
+                if shard in (0, 3):
+                    unit = (folder / "part-001.parquet").stat().st_size // 6
+                    writer.add_key_value_metadata({"split_pad": bytes(unit if shard == 0 else 7 * unit)})
+        check_layout(folder, ROWS[name])
 
 
 def verify(db, sql, answers):
@@ -148,16 +161,21 @@ def verify(db, sql, answers):
         FROM read_parquet('{ROOT}/lineitem/*.parquet', filename=true)
         GROUP BY filename ORDER BY filename
     """).fetchall()
-    assert [n for _, n in counts] == [4096, 72, 6, 0]
+    by_rank = {rank: n for rank, (_, n) in zip(RANKS, counts)}
+    assert by_rank == {0: 4096, 1: 0, 2: 6, 3: 72}
     for table, key, shard in [("orders", "o_orderkey", 3), ("lineitem", "l_orderkey", 0)]:
         hits = db.execute(f"""
             SELECT DISTINCT filename FROM read_parquet('{ROOT}/{table}/*.parquet', filename=true)
             WHERE {key}=1
         """).fetchall()
         assert hits == [(str(ROOT / table / f"part-{shard:03}.parquet"),)]
+    null_safe = sql[12].replace("o_orderkey = l_orderkey", "o_orderkey IS NOT DISTINCT FROM l_orderkey")
+    assert db.execute(null_safe).fetchall() == [("MAIL", 4097, 8), ("SHIP", 64, 4)]
+    inclusive = sql[12].replace("l_receiptdate < CAST", "l_receiptdate <= CAST")
+    assert db.execute(inclusive).fetchall() == [("MAIL", 4096, 9), ("SHIP", 64, 4)]
     wrong = db.execute(sql[5].replace("AND c_nationkey = s_nationkey", "")).fetchall()
     assert wrong == [("JAPAN", 64 * 6 + 30_000), ("INDIA", 4108 * 6)]
-    print("Q12 build counts:", counts)
+    print("Q12 build rows by rank:", by_rank)
     print("Q5 without nation equality:", wrong)
 
 

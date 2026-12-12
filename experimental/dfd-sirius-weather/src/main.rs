@@ -1,4 +1,5 @@
 mod extract;
+mod joins;
 mod lower;
 mod tpch;
 
@@ -28,13 +29,14 @@ async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let [_, dir, scale, sql, rest @ ..] = args.as_slice() else {
         return Err(DataFusionError::Plan(
-            "usage: weather-planner PARQUET_DIR FACTOR SQL [lineitem]".into(),
+            "usage: weather-planner PARQUET_DIR FACTOR SQL [lineitem|joins]".into(),
         ));
     };
     let root = Path::new(dir).canonicalize()?;
     let table = match rest {
         [] => "weather",
         [t] if t == "lineitem" => "lineitem",
+        [t] if t == "joins" => "joins",
         _ => return Err(DataFusionError::Plan("unknown dataset".into())),
     };
     let factor: f64 = scale
@@ -48,6 +50,11 @@ async fn main() -> Result<()> {
     let mut config = SessionConfig::new().with_target_partitions(4);
     config.options_mut().sql_parser.enable_ident_normalization = false;
     config.options_mut().execution.parquet.pushdown_filters = false;
+    if table == "joins" {
+        let opt = &mut config.options_mut().optimizer;
+        opt.enable_join_dynamic_filter_pushdown = false;
+        opt.enable_topk_dynamic_filter_pushdown = false;
+    }
     let state = SessionStateBuilder::new()
         .with_default_features()
         .with_config(config)
@@ -58,13 +65,30 @@ async fn main() -> Result<()> {
         .with_distributed_cardinality_effect_task_scale_factor(factor)?
         .build();
     let ctx = SessionContext::from(state);
-    ctx.register_parquet(
-        table,
-        root.to_str()
-            .ok_or_else(|| DataFusionError::Plan("non UTF-8 path".into()))?,
-        ParquetReadOptions::default(),
-    )
-    .await?;
+    let tables: &[&str] = if table == "joins" {
+        &[
+            "orders", "lineitem", "customer", "supplier", "nation", "region",
+        ]
+    } else {
+        &[table]
+    };
+    for &name in tables {
+        let dir = if table == "joins" {
+            root.join(name)
+        } else {
+            root.clone()
+        };
+        if table == "joins" && !dir.exists() {
+            continue;
+        }
+        ctx.register_parquet(
+            name,
+            dir.to_str()
+                .ok_or_else(|| DataFusionError::Plan("non UTF-8 path".into()))?,
+            ParquetReadOptions::default(),
+        )
+        .await?;
+    }
     let df = ctx
         .sql_with_options(
             sql,
@@ -79,6 +103,9 @@ async fn main() -> Result<()> {
         "SQL: {sql}\nranks=4 local_partitions=4 scan_budget=1 factor={factor} dynamic_task_count=false"
     );
     eprintln!("{}", display_plan_ascii(plan.as_ref(), false));
+    if table == "joins" {
+        return joins::dispatch(&plan, &root);
+    }
     if table == "lineitem" {
         return tpch::dispatch(&plan, &root);
     }
