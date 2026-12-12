@@ -1,0 +1,11 @@
+[package]
+name = "weather-planner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+datafusion = { version = "56", default-features = false, features = ["sql", "parquet"] }
+datafusion-distributed = { path = "../dfd/datafusion/distributed" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+url = "2"
