@@ -710,7 +710,6 @@ try {
   cufile.copy_poll_us         = static_cast<std::size_t>(f.copy_poll.get().count());
   cufile.devices              = f.devices.get();
 
-
   auto const& r = sm.rest;
   auto& rest    = sm_cfg.rest;
   if (auto const* scans = r.n_max_concurrent_scans.get_if()) {
@@ -1572,11 +1571,6 @@ std::uint64_t sirius_config::smallest_gpu_downgrade_threshold() const
   return smallest;
 }
 
-bool sirius_config::has_disk_io_config(int disk_id) const
-{
-  return _disk_io_configs.contains(disk_id);
-}
-
 disk_io_config sirius_config::get_disk_io_config(int disk_id) const
 {
   auto const it = _disk_io_configs.find(disk_id);
@@ -1603,7 +1597,7 @@ std::string_view to_string(disk_io_backend backend) noexcept
 
 disk_io_backend effective_disk_io_backend(const disk_io_config& config) noexcept
 {
-  return config.backend.value_or(disk_io_backend::AUTOMATIC);
+  return config.backend.value_or(disk_io_backend::URING);
 }
 
 cucascade::disk_io_context_options to_disk_io_context_options(const disk_io_config& config)

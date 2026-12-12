@@ -707,15 +707,14 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
     auto const io     = config.get_disk_io_config(0);
     CHECK(io == sirius::disk_io_config{});
     CHECK_FALSE(io.backend.has_value());
-    CHECK_FALSE(io.direct_io);
+    CHECK(io.direct_io);
     CHECK(io.reactors == 8);
 
     auto const options = sirius::to_disk_io_context_options(io);
-    CHECK_FALSE(options.io.uring.use_odirect);
+    CHECK(options.io.uring.use_odirect);
     CHECK(options.io.uring_n_reactors == 8);
-    CHECK(sirius::effective_disk_io_backend(io) == sirius::disk_io_backend::AUTOMATIC);
-    CHECK(options.backend == cucascade::disk_io_backend::automatic);
-    CHECK_FALSE(config.has_disk_io_config(0));
+    CHECK(sirius::effective_disk_io_backend(io) == sirius::disk_io_backend::URING);
+    CHECK(options.backend == cucascade::disk_io_backend::uring);
   }
   SECTION("sirius.memory.disk.io overrides every setting")
   {
@@ -727,7 +726,6 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
       downgrade_root_dirs: /tmp/sirius_disk_io_test
       io: {backend: uring, direct_io: true, reactors: 3}
 )");
-    CHECK(config.has_disk_io_config(3));
     auto const io     = config.get_disk_io_config(3);
     CHECK(io.backend == sirius::disk_io_backend::URING);
     CHECK(io.direct_io);
@@ -755,7 +753,7 @@ TEST_CASE("disk spill I/O settings are read per disk space", "[context_config][c
     CHECK(config.get_disk_io_config(0) == sirius::disk_io_config{});
     auto const io = config.get_disk_io_config(1);
     CHECK(io.backend == sirius::disk_io_backend::AUTOMATIC);
-    CHECK_FALSE(io.direct_io);
+    CHECK(io.direct_io);
     CHECK(io.reactors == 2);
     CHECK(sirius::to_disk_io_context_options(io).backend == cucascade::disk_io_backend::automatic);
   }

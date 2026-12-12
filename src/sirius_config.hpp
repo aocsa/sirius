@@ -84,7 +84,7 @@ constexpr uint64_t DEFAULT_MAX_BROADCAST_JOIN_SIZE        = 256ULL * 1024 * 1024
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_BYTES       = 256ULL * 1024 * 1024;
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUNDS_MAX_COMPARISONS = 4ULL * 1024 * 1024;
 constexpr uint64_t DEFAULT_ICEBERG_EQUALITY_KEY_BOUND_MAX_LENGTH       = 64;
-constexpr uint64_t DEFAULT_MAX_DISTRIBUTED_BROADCAST_BUILD_BYTES = 8ULL << 30;  // 8 GiB
+constexpr uint64_t DEFAULT_MAX_DISTRIBUTED_BROADCAST_BUILD_BYTES       = 8ULL << 30;  // 8 GiB
 
 /// Approximate cuco hash-table bytes per build row: 8-byte hash/index slots at 0.5 occupancy.
 /// Capacity rounding and auxiliary allocations are excluded; this is an admission estimate.
@@ -744,11 +744,12 @@ inline bool enum_to_string(disk_io_backend value, std::string& out)
 
 /// Spill-file I/O of one DISK memory space (`sirius.memory.disk.io`, `sirius.space.disk[].io`).
 struct disk_io_config {
-  /// Unset selects the default: the cuFile reactors when this build has them, else AUTOMATIC.
+  /// Unset selects io_uring, which has the buffered mode the defaults below ask for.
   std::optional<disk_io_backend> backend;
-  /// false: buffered I/O through the page cache. true: O_DIRECT, and GPUDirect Storage with the
-  /// cuFile reactors.
-  bool direct_io{false};
+  /// true: O_DIRECT, and GPUDirect Storage with the cuFile reactors. false: buffered I/O through
+  /// the page cache. Not the default: on GPFS, buffered io_uring failed transfers between a
+  /// spill file and GPU memory with EIO.
+  bool direct_io{true};
   /// Reactor threads serving the space's transfers; 0 keeps cuCascade's own count (4 io_uring
   /// reactors, a pinned group of cuFile reactors per GPU).
   std::size_t reactors{8};
@@ -940,8 +941,6 @@ struct sirius_config {
   /// Spill-file I/O settings of the DISK memory space @p disk_id; the defaults when the space
   /// has no `io` block.
   [[nodiscard]] disk_io_config get_disk_io_config(int disk_id) const;
-  /// Whether the configuration gives this disk space an `io` block.
-  [[nodiscard]] bool has_disk_io_config(int disk_id) const;
 
   [[nodiscard]] const creator::task_creator_config& get_task_creator_config() const noexcept;
 

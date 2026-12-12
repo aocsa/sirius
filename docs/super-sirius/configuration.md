@@ -314,24 +314,27 @@ warning is logged and the space spills through the shared io_uring context inste
 
 #### Spill-file I/O (`sirius.memory.disk.io`)
 
-Without an `io` block a disk space has no io context of its own: at its first spill it adopts
-cuCascade's shared one, cuFile on a mount that serves GPUDirect Storage when `allow_gds` is true,
-io_uring otherwise. With an `io` block the space gets the context the block describes, built when
-Sirius starts; spaces with equal blocks share one.
+Every disk space gets the io context these settings describe, built when Sirius starts; spaces
+with equal settings share one. Without an `io` block the defaults apply: O_DIRECT on eight
+io_uring reactors. `allow_gds` then has no effect; it applies to a space built through the C++ API
+without a context, which adopts cuCascade's shared one (GPUDirect Storage on a mount that serves
+it).
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `backend` | string | `automatic` | `cufile`: cuCascade's cuFile reactor (one per GPU; needs a working GPUDirect Storage stack). `uring`: its io_uring reactors. `automatic`: cuCascade chooses. |
-| `direct_io` | bool | false | io_uring only. `false`: buffered reads and writes through the page cache. `true`: O_DIRECT. cuFile has no buffered mode. |
+| `backend` | string | `uring` | `cufile`: cuCascade's cuFile reactor (one per GPU; needs a working GPUDirect Storage stack). `uring`: its io_uring reactors. `automatic`: cuCascade chooses. |
+| `direct_io` | bool | true | io_uring only. `true`: O_DIRECT. `false`: buffered reads and writes through the page cache. cuFile has no buffered mode. |
 | `reactors` | int | 8 | io_uring only: reactor threads that serve the space's transfers. `0` keeps cuCascade's own count. cuFile runs one reactor per GPU; its concurrency is `scan_manager.cufile.lanes`. |
 
-A compressed host batch is written to its spill file with buffered writes by the downgrade thread,
-whatever the context is.
+A compressed host batch is written to its spill file through the context too, its blocks spread
+over the reactors.
 
 Choosing a setting:
 
-- Leave the block out, or use `backend: uring` with `direct_io: false`, on network and parallel
-  file systems. Their direct writes are usually far slower than their buffered writes.
+- Leave the block out on network and parallel file systems. On GPFS (GB200, TPC-H Q9 at
+  SF100000) `direct_io: false` failed transfers between a spill file and GPU memory with
+  `Input/output error`, and `backend: cufile` or `automatic` stalled the node's reads when the
+  mount serves GPUDirect Storage.
 - `backend: cufile` is worth measuring on a local NVMe device with a working GPUDirect Storage
   stack.
 - `backend: uring` fails at startup where the process may not use io_uring (some container

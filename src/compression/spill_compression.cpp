@@ -41,15 +41,12 @@
 #include <cucascade/memory/memory_reservation.hpp>
 #include <cucascade/memory/memory_space.hpp>
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
-#include <fcntl.h>
 #include <log/logging.hpp>
 #include <memory/sirius_memory_reservation_manager.hpp>
-#include <unistd.h>
 #include <util/host_observation.hpp>
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -872,39 +869,8 @@ std::unique_ptr<cucascade::idata_representation> compress_gpu_to_disk(
   return result;
 }
 
-/// Writes @p slices to the existing file @p path with buffered writes on a descriptor of this
-/// call. Not a request to the disk space's I/O context: the host tier waits for each batch to
-/// reach its file, and the context's O_DIRECT host writes on one reactor empty a host tier at half
-/// the speed of the page cache on a parallel file system (0.8 against 1.8 GB/s per worker on GPFS).
-void write_host_slices(std::string const& path, std::span<cucascade::io::write_slice const> slices)
-{
-  int const fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
-  if (fd < 0) {
-    throw std::runtime_error("compressed spill: open of '" + path +
-                             "' failed: " + std::strerror(errno));
-  }
-  for (auto const& slice : slices) {
-    std::size_t done = 0;
-    while (done < slice.size()) {
-      auto const n = ::pwrite(
-        fd, slice.src + done, slice.size() - done, static_cast<off_t>(slice.offset() + done));
-      if (n < 0 && errno == EINTR) { continue; }
-      if (n <= 0) {
-        auto const why = n < 0 ? std::strerror(errno) : "no bytes written";
-        ::close(fd);
-        throw std::runtime_error("compressed spill: write of '" + path + "' failed: " + why);
-      }
-      done += static_cast<std::size_t>(n);
-    }
-  }
-  if (::close(fd) != 0) {
-    throw std::runtime_error("compressed spill: close of '" + path +
-                             "' failed: " + std::strerror(errno));
-  }
-}
-
 /// compressed_host to compressed_disk: write the header and pinned payload as an .hpln
-/// file with buffered writes, with no decode and no device work.
+/// file through the disk space's I/O context, with no decode and no device work.
 std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
   const cucascade::idata_representation& source,
   const cucascade::memory::memory_space* target_memory_space,
@@ -935,7 +901,10 @@ std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
     written += n;
   }
   spill_file file(*target_memory_space);
-  write_host_slices(file.path(), slices);
+  auto object = ctx->open_io_object_for_write(
+    file.path(), compression::detail::spill_open_options(header.size() + payload_bytes));
+  compression::detail::spill_request request{ctx->host_writev_async(*object, slices)};
+  compression::detail::check_spill_bytes(request.get(), header.size() + payload_bytes);
 
   auto result = std::make_unique<compressed_disk_representation>(
     *const_cast<cucascade::memory::memory_space*>(target_memory_space),

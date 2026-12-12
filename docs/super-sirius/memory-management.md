@@ -72,13 +72,13 @@ memory_capacity = 1TB;          // reservation / in-flight conversion bound, not
 ### DISK I/O and ownership
 
 Raw spills and compressed `.hpln` spills use the same per-space
-`std::shared_ptr<cucascade::io::ioctx>`. For a space with an `io` block, `SiriusContext` builds
-it at startup with `cucascade::make_disk_io_context()` from those settings
+`std::shared_ptr<cucascade::io::ioctx>`. `SiriusContext` builds it at startup with
+`cucascade::make_disk_io_context()` from the space's `io` settings, or their defaults
 ([configuration](configuration.md#spill-file-io-siriusmemorydiskio)) and hands it to the
 space; spaces with equal settings share one context. `direct_io` and `reactors` configure the
 io_uring backend only.
 
-A DISK space without an `io` block, or built through the C++ API without a context, adopts a
+A DISK space built through the C++ API without a context adopts a
 default on its first
 conversion (`cucascade::resolve_disk_io_context(space)`). That default is process-shared but
 cached only through a weak pointer: live spaces and in-flight conversions hold strong
@@ -253,7 +253,7 @@ With `compression.enable_spill_compression` on, `convertible_data_batch::convert
 |------|----|-----------|
 | `gpu_table_representation` | `compressed_host_representation` | encode on the device, stage the payload in pinned host blocks |
 | `gpu_table_representation` | `compressed_disk_representation` | encode on the device; one `mixed_writev_async` writes the host header and device payloads to `.hpln` through the target DISK space's ioctx |
-| `compressed_host_representation` | `compressed_disk_representation` | the header and pinned payload blocks are written to `.hpln` with buffered writes on a descriptor of the conversion, not through the ioctx (no decode or device work) |
+| `compressed_host_representation` | `compressed_disk_representation` | one `host_writev_async` writes the header and pinned payload blocks through the same per-space ioctx (no decode or device work) |
 | `compressed_disk_representation` | `gpu_table_representation` | open once through the source DISK space's ioctx; read the header with cache-unaware host I/O, then read the whole payload into one device buffer with a single vectored request, fill the leaf buffers from it device to device, free it and decode |
 
 The `.hpln` header/payload byte layout is unchanged, including unaligned boundaries; no

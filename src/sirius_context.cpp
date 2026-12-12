@@ -1152,9 +1152,11 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
   }
 
   // A spill directory that is missing or not writable fails every write to the disk tier
-  // while the run goes on without one; refuse to start instead. A disk space with an `io` block
-  // gets the io context those settings describe; spaces with equal settings share one context
-  // (one set of reactors). A space without one adopts cuCascade's shared context at first use.
+  // while the run goes on without one; refuse to start instead. Every disk space gets the io
+  // context its `io` settings describe; spaces with equal settings share one context (one set of
+  // reactors). Without an `io` block those are the defaults: O_DIRECT on eight io_uring
+  // reactors, not cuCascade's shared context, which is GPUDirect Storage on a mount that serves
+  // it: spills through GDS stalled a GB200 node's reads on GPFS for hours.
   auto memory_space_configs = config_.get_memory_space_configs();
   std::vector<std::pair<sirius::disk_io_config, std::shared_ptr<cucascade::io::ioctx>>>
     disk_io_contexts;
@@ -1162,7 +1164,7 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
     auto* disk = std::get_if<cucascade::memory::disk_memory_space_config>(&space);
     if (disk == nullptr) { continue; }
     sirius::validate_spill_directory(disk->mount_paths);
-    if (disk->io_context != nullptr || !config_.has_disk_io_config(disk->disk_id)) { continue; }
+    if (disk->io_context != nullptr) { continue; }
     auto const io = config_.get_disk_io_config(disk->disk_id);
     auto shared   = std::ranges::find(disk_io_contexts, io, [](auto const& e) { return e.first; });
     if (shared == disk_io_contexts.end()) {
@@ -1185,8 +1187,9 @@ void SiriusContext::initialize(const sirius::parsed_sirius_config& config)
 
   // cuFile's registered arenas live outside RMM for the life of the process. Take them
   // before the GPU pools claim the devices, rather than from what the pools leave free:
-  // for cuFile scans, and for spills to a DISK space that adopts cuCascade's shared cuFile
-  // context (it allows GDS on a GDS mount), which would otherwise take them at the first spill.
+  // for cuFile scans, and for spills to a DISK space without a context that adopts cuCascade's
+  // shared cuFile context (it allows GDS on a GDS mount), which would otherwise take them at the
+  // first spill. The loop above gives every space of the config a context.
   {
     std::vector<int> gpu_ids;
     std::vector<std::size_t> pool_bytes;
