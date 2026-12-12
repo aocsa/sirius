@@ -45,6 +45,26 @@ async def receive(proc, log, event):
         raise RuntimeError(f"{log.name}: worker exited {proc.returncode} before {event!r}")
 
 
+async def sample_devices(stop, dest):
+    """Device-wide samples complement the worker's allocator high-water marks."""
+    import pynvml as nv
+    nv.nvmlInit()
+    try:
+        devices = [nv.nvmlDeviceGetHandleByIndex(i) for i in range(WORLD)]
+        start = perf_counter()
+        with (dest / "nvml.tsv").open("w") as out:
+            print("ms\tgpu0_bytes\tgpu1_bytes\tgpu2_bytes\tgpu3_bytes",file=out)
+            while not stop.is_set():
+                used = [nv.nvmlDeviceGetMemoryInfo(d).used for d in devices]
+                print((perf_counter()-start)*1000,*used,sep="\t",file=out)
+                try:
+                    await asyncio.wait_for(stop.wait(), 0.1)
+                except TimeoutError:
+                    pass
+    finally:
+        nv.nvmlShutdown()
+
+
 async def execute(worker, instructions, dest, mode):
     launched = perf_counter()
     peers = endpoints()
@@ -62,7 +82,7 @@ async def execute(worker, instructions, dest, mode):
                     env.pop("BRIDGE_PER_PLAN", None)
                 proc = await asyncio.create_subprocess_exec(
                     worker, "[weather_bridge]", stdin=sp.PIPE, stdout=sp.PIPE,
-                    stderr=sp.STDOUT, env=env)
+                    stderr=sp.STDOUT, env=env, cwd=dest)
                 procs.append(proc)
                 proc.stdin.write(frame)
                 print(f"rank={rank} GPU={rank} pid={proc.pid}", flush=True)
@@ -92,6 +112,16 @@ async def execute(worker, instructions, dest, mode):
             await asyncio.gather(*(p.communicate() for p in procs), return_exceptions=True)
 
 
+async def measured(worker, instructions, dest, mode):
+    stop = asyncio.Event()
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(sample_devices(stop, dest))
+        try:
+            return await execute(worker, instructions, dest, mode)
+        finally:
+            stop.set()
+
+
 def run(build, dest, data_dir, factor, sql, mode, table, *, settings=None):
     dest.mkdir(parents=True)
     (dest / "query.sql").write_text(sql)
@@ -102,8 +132,9 @@ def run(build, dest, data_dir, factor, sql, mode, table, *, settings=None):
     with (dest / "datafusion.plan").open("wb") as log:
         data = sp.check_output(cmd, stderr=log, timeout=120,env={**os.environ,**(settings or {})})
     plan_s = perf_counter() - start
+    launch = measured if table=="joins" else execute
     execution, startup = asyncio.run(asyncio.wait_for(
-        execute(build / "weather-worker", frames(data), dest, mode), 360))
+        launch(build.resolve() / "weather-worker", frames(data), dest, mode), 360))
     timing = dict(mode=mode, factor=factor, planning_ms=plan_s * 1000,startup_ms=startup*1000,
                   execution_ms=execution * 1000, end_to_end_ms=(perf_counter()-start)*1000)
     (dest / "timings.json").write_text(json.dumps(timing, indent=2)+"\n")

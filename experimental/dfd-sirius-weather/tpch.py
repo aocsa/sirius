@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+from shutil import disk_usage
 
 import duckdb
 
@@ -17,6 +18,32 @@ VARIANTS = {
     3: ["native", "both-hash", "customer-copy", "orders-copy", "regroup", "gather-all"],
     5: ["native", "supplier-hash", "supplier-copy", "asia-hash", "asia-copy", "asia-wide", "asia-gather"],
 }
+
+
+def preflight(q, strategy, policy, root, rows, build_rows, previous):
+    """Guard experiments, not an optimizer cost model. Reserve half of the 40% GPU pool."""
+    if disk_usage("/dev/shm").free < 64 * 2**30 or disk_usage(root).free < 64 * 2**30:
+        raise RuntimeError("insufficient headroom for staging and spill")
+    if previous:
+        trial = previous / f"q{q}-{strategy}-{policy}" / "verified.json"
+        baseline = json.loads(trial.read_text())
+        if (baseline["query"], baseline["strategy"], baseline["policy"]) != (q, strategy, policy):
+            raise ValueError(f"unmatched lower-scale trial: {trial}")
+        if not baseline["peer_consistent"] or baseline["spill_disk_bytes"] != 0:
+            raise ValueError(f"inspect lower-scale traffic / disk spill before scaling: {trial}")
+    # A deliberately conservative 96 bytes per replicated row includes a hash
+    # index allowance. Use input cardinalities when no filtered count is known.
+    if q == 12:
+        replicated = build_rows if strategy == "broadcast" else 0
+    elif q == 3:
+        replicated = rows["customer"] if strategy not in ("native","both-hash") else 0
+        if strategy == "orders-copy":
+            replicated += rows["orders"]
+    else:
+        replicated = rows["region"] + rows["nation"] + rows["supplier"]
+    if replicated * 96 > 18 * 2**30:
+        raise RuntimeError(f"{strategy}: projected replica exceeds 18 GiB per rank")
+    return replicated * 96
 
 
 def join_trials(args):
@@ -36,7 +63,8 @@ def join_trials(args):
             # Untimed sizing for the global filter, not partial join results.
             with duckdb.connect(config={"threads": 32}) as db:
                 db.read_parquet(str(root/"lineitem/*.parquet")).create_view("lineitem")
-                predicate = sql.split("o_orderkey = l_orderkey")[1].split("GROUP BY")[0]
+                _, rest = sql.split("o_orderkey = l_orderkey")
+                predicate, _ = rest.split("GROUP BY")
                 build_rows = db.execute("SELECT count(*) FROM lineitem WHERE true "+predicate).fetchall()[0][0]
         for strategy in args.variants or VARIANTS[q]:
             if strategy not in VARIANTS[q]:
@@ -47,6 +75,8 @@ def join_trials(args):
                 settings = dict(JOIN_STRATEGY=strategy, JOIN_FILTER=policy, JOIN_BUILD_ROWS=str(build_rows))
                 name = f"q{q}-{strategy}-{policy}"
                 dest = args.dest/name
+                replica = 0 if fixture else preflight(q, strategy, policy, root, manifest["rows"],
+                                                      build_rows, args.previous)
                 print(root.name, name, flush=True)
                 run(args.build, dest, root, 1, sql, "fused", "joins", settings=settings)
                 rows = validate_result(dest/"result.tsv", reference)
@@ -56,11 +86,21 @@ def join_trials(args):
                 if policy == "off" and stats["filters_pushed"]:
                     raise ValueError("unexpected runtime filter")
                 stats.update(query=q, scale=root.name, strategy=strategy, policy=policy,
-                             build_rows=build_rows, rows=rows, mode="fused")
+                             build_rows=build_rows, rows=rows, mode="fused",
+                             replica_budget_estimate=replica)
+                if policy!="off":
+                    stats["filter_status"] = ("published" if stats["filters_pushed"] == 4
+                                              else "partial or unpublished")
                 if not fixture:
+                    check_manifest(root, BASE / "validation" / f"{root.name}.json")
                     stats["table_rows"] = {t: manifest["rows"][t] for t in TABLES[q]}
                     stats["table_bytes"] = sum(f["size"] for f in manifest["files"]
                                                if f["path"].split("/")[0] in TABLES[q])
+                    if root.name=="sf1000":
+                        answer = Path("/home/aocsa/tpch-rs-1000-expected")/f"q{q:02d}.parquet"
+                        if answer.exists():
+                            validate(dest/"result.tsv", duckdb.read_parquet(str(answer)).fetchall())
+                            stats["secondary_check"]=str(answer)
                 (dest/"verified.json").write_text(json.dumps(stats, indent=2)+"\n")
                 print("verified", name, {k:stats[k] for k in ("execution_ms","gpu_peak_bytes","peer_bytes","filters_pushed","spill_bytes")},flush=True)
 
@@ -84,6 +124,7 @@ def main():
     parser.add_argument("dest", type=Path)
     parser.add_argument("--queries", nargs="+", type=int, choices=[1, 6, *VARIANTS], default=[6, 1])
     parser.add_argument("--variants", nargs="+")
+    parser.add_argument("--previous", type=Path, help="Require a verified lower-scale run for each join arm")
     parser.add_argument("--filters", nargs="+",choices=["off","never","build"])
     parser.add_argument("--factors", nargs="+", type=float, default=[1, 1.5, 2])
     parser.add_argument("--modes", nargs="+", choices=["fused", "per-plan"])
