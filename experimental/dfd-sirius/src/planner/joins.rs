@@ -199,8 +199,6 @@ impl Compiler<'_> {
             } else {
                 self.g.exchange(Scheme::Hash, &build_keys, WORLD, &[])?;
             }
-            eprintln!("join build/probe={keys:?} broadcast={copy} runtime_filter={filter}");
-
             self.g.emit(Kind::Join(Join {
                 probe_keys,
                 build_keys,
@@ -208,6 +206,7 @@ impl Compiler<'_> {
                 merge_id: if filter { 1001 } else { 0 },
                 build_rows: self.filter_rows.unwrap_or(0),
             }));
+            // Sirius emits probe then build; DataFusion projects left then right.
             // TPC-H base names are disjoint; reject ambiguity before remapping.
             let mut actual = probe_names;
             actual.extend(build_names);
