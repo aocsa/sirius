@@ -70,3 +70,24 @@ async fn q6_gathers_only_scalar_sum_states() -> Result<()> {
     assert!(matches!(&ops[ops.len()-2],Kind::Aggregate(a) if a.groups.is_empty() && a.phase()==Phase::Final));
     Ok(())
 }
+
+async fn joins(query: u8, rows: u64) -> Result<Vec<Kind>> {
+    let sql=fs::read_to_string(data("DFD_JOIN_REFS")?.join(format!("sf10/q{query}.sql")))?;
+    let dataset=if query==12 {"q12"} else {"joins"};
+    lower(data("DFD_TPCH")?.join("sf10"),sql,dataset,rows).await
+}
+
+#[tokio::test]
+#[ignore = "requires DFD_TPCH and DFD_JOIN_REFS"]
+async fn q3_truncates_only_complete_groups_then_merges_top_ten() -> Result<()> {
+    let ops=joins(3,0).await?;
+    assert_eq!(ops.iter().filter(|op|matches!(op,Kind::Join(_))).count(),2);
+    assert!(ops.iter().any(|op|matches!(op,Kind::Aggregate(a) if a.phase()==Phase::Single)));
+    let [Kind::Sort(local),Kind::Exchange(e),Kind::Sort(global),Kind::Output(_)] = &ops[ops.len()-4..] else {
+        panic!("expected local and global Top-N around a gather");
+    };
+    assert_eq!(local.limit,10);
+    assert_eq!(local,global);
+    assert_eq!(e.scheme(),Scheme::Gather);
+    Ok(())
+}
