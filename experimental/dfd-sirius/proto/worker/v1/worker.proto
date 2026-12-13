@@ -1,0 +1,35 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+package sirius.worker.v1;
+import "worker/v1/plan.proto";
+
+service SiriusWorker {
+  rpc Initialize(Settings) returns (HealthStatus);
+  rpc Prepare(Submission) returns (Ack);
+  rpc Execute(Ticket) returns (stream Progress);
+  rpc Cancel(Ticket) returns (Ack);
+  rpc GetResult(Ticket) returns (stream Chunk);
+  rpc GetMetrics(Ticket) returns (Metrics);
+  rpc Health(Identity) returns (HealthStatus);
+  rpc Drain(Identity) returns (Ack);
+}
+message Identity { uint64 generation = 1; uint32 rank = 2; }
+message Ticket { Identity worker = 1; uint64 request = 2; }
+message Settings { Identity worker = 1; uint32 version = 2; repeated string peers = 3; }
+message Submission { Ticket ticket = 1; uint64 timeout_ms = 2; Program program = 3; }
+message Ack {}
+message HealthStatus { uint32 version = 1; uint32 pid = 2; bool ready = 3; uint64 current = 4; }
+message Progress { bool finished = 1; bool output = 2; }
+message Chunk { bytes data = 1; }
+message Metrics {
+  uint32 pid = 1;
+  uint64 engine_id = 2;
+  uint64 pool_id = 3;
+  uint64 exchange_id = 4;
+  uint64 allocated_bytes = 5;
+  uint64 active_queries = 6;
+  uint64 connections = 7;
+  uint64 rss_bytes = 8;
+  double native_ms = 9;
+  uint64 peer_bytes = 10;
+}

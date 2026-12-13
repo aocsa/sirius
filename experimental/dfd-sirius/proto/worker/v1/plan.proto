@@ -1,0 +1,65 @@
+// Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+package sirius.worker.v1;
+
+// A rank-local postorder program. Exchange closes the producer plan and
+// pushes its source only on a destination rank. No native handles on the wire.
+message Program { repeated Operator ops = 1; }
+message Operator {
+  oneof kind {
+    Scan scan = 1;
+    Expr filter = 2;
+    Projection project = 3;
+    Aggregate aggregate = 4;
+    Exchange exchange = 5;
+    Join join = 6;
+    RuntimeFilter probe = 7;
+    Sort sort = 8;
+    string output = 9;
+  }
+}
+enum Type { INVALID = 0; STRING = 1; INT32 = 2; INT64 = 3; DOUBLE = 4; DATE32 = 5; BOOL = 6; }
+message Field { string name = 1; Type dtype = 2; bool nullable = 3; }
+message Split { string path = 1; uint64 start = 2; uint64 length = 3; }
+message Scan { string table = 1; repeated Field fields = 2; repeated Split splits = 3; }
+message Expr {
+  // Prefix notation with arity checked during local reconstruction.
+  repeated Term terms = 1;
+}
+message Term {
+  oneof value {
+    uint32 column = 1;
+    sint64 integer = 2;
+    double real = 3;
+    string text = 4;
+    sint32 date = 5;
+    string op = 6;
+    bool boolean = 7;
+    sint32 int32_value = 8;
+  }
+}
+message Named { string name = 1; Expr expr = 2; }
+message Projection { repeated Named columns = 1; }
+enum Function { UNSPECIFIED = 0; COUNT_STAR = 1; SUM = 2; AVG = 3; }
+message Measure { string name = 1; Function function = 2; uint32 input = 3; Type dtype = 4; }
+enum Phase { UNKNOWN = 0; PARTIAL = 1; FINAL = 2; SINGLE = 3; }
+message Aggregate { repeated uint32 groups = 1; repeated Measure measures = 2; Phase phase = 3; }
+enum Scheme { NONE = 0; HASH = 1; BROADCAST = 2; GATHER = 3; }
+message Exchange {
+  uint32 edge = 1;
+  Scheme scheme = 2;
+  repeated uint32 keys = 3;
+  uint32 senders = 4;
+  repeated uint32 ranks = 5;
+  repeated Measure states = 6;
+}
+message Join {
+  repeated uint32 probe_keys = 1;
+  repeated uint32 build_keys = 2;
+  uint32 filter_id = 3;
+  uint32 merge_id = 4;
+  uint64 build_rows = 5;
+}
+message RuntimeFilter { uint32 id = 1; uint32 key = 2; bool wait = 3; }
+message Key { uint32 column = 1; bool descending = 2; bool nulls_first = 3; }
+message Sort { repeated Key keys = 1; uint32 limit = 2; }
