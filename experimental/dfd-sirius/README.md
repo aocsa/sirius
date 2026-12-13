@@ -181,3 +181,29 @@ results. TCP is for trusted loopback tests only. Remote deployment requires
 mutual TLS, authenticated rank identities and validated data-plane networking.
 There is no multi-host scheduler, concurrent admission, automatic replay,
 general-purpose SQL fallback or production readiness claim.
+
+## What changed in the measured run
+
+The [final series](RESULTS.md) used revision `0c02579` for the release soak
+and both transports. Across 12 configurations, warm was faster in 60 of 60
+pairs. These are repeated queries on a single host, not predictions for new
+queries or uncached data.
+
+- Weather over Unix sockets went from a median 3,924 ms to 15.6 ms. Warm
+  loopback TCP took 85.5 ms. Native waits were about 12 ms on both; TCP
+  result delivery alone took 41 ms versus 0.15 ms locally. The evidence
+  supports keeping Unix sockets as the local default, without identifying
+  the cause of the TCP delay.
+- Unfiltered SF100 Q12 went from 11,072 ms to 457 ms over Unix sockets.
+  Only about 3,938 ms of cold latency was startup. The slowest native wait
+  also fell from 7,057 ms to 379 ms. This run does not isolate which engine
+  or data caches made the second execution faster.
+- With the Q12 build filter, median peer payload fell from 2.332 GB to
+  0.159 GB (93.2%); warm latency was 434 ms. The five-trial ranges overlap.
+  These measurements do not establish a reliable filter latency win.
+- All 100 soak answers matched. Peak per-rank RSS growth over the warm-up
+  envelope was 15.92 MiB. Live pool allocations were zero at retirement.
+  Final logs still had 32 NIXL metadata disconnects with the same HTTP-like
+  prefix (4 soak, 12 TCP, 16 Unix-socket trials). No query failed or was
+  replayed in that series. The source of this traffic is unverified; isolate
+  the exchange endpoints and repeat before treating those diagnostics as resolved.
