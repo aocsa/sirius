@@ -35,3 +35,25 @@ async fn weather_reduces_four_to_two_to_one() -> Result<()> {
     assert_eq!(edges[1].scheme(), Scheme::Gather);
     Ok(())
 }
+
+async fn lineitem(query: u8) -> Result<Vec<Kind>> {
+    let root = data("DFD_SF1")?;
+    let sql = fs::read_to_string(root.join(format!("q{query}.sql")))?;
+    lower(root.join("lineitem"), sql, "lineitem", 0).await
+}
+
+#[tokio::test]
+#[ignore = "requires DFD_SF1"]
+async fn q1_carries_sum_and_count_per_average() -> Result<()> {
+    let ops = lineitem(1).await?;
+    let edge = exchanges(&ops)[0];
+    assert_eq!(edge.scheme(), Scheme::Hash);
+    assert_eq!(edge.keys, [0, 1]);
+    assert_eq!(edge.states.iter().filter(|s| s.function()==Function::Avg).count(), 3);
+    let final_inputs: Vec<_> = ops.iter().filter_map(|op| match op {
+        Kind::Aggregate(a) if a.phase()==Phase::Final => Some(&a.measures),
+        _ => None,
+    }).flatten().map(|m|m.input).collect();
+    assert_eq!(final_inputs, [2,3,4,5,6,8,10,12]);
+    Ok(())
+}
