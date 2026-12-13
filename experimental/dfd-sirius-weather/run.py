@@ -65,7 +65,7 @@ async def sample_devices(stop, dest):
         nv.nvmlShutdown()
 
 
-async def execute(worker, instructions, dest, mode):
+async def execute(worker, instructions, dest, mode, observer=None):
     launched = perf_counter()
     peers = endpoints()
     procs = []
@@ -93,9 +93,13 @@ async def execute(worker, instructions, dest, mode):
                     for p, log in zip(procs, logs):
                         group.create_task(receive(p, log, event))
                 if event == b"ENGINE_READY":
+                    if observer:
+                        observer.release(peers, procs)
                     start = perf_counter()
                 elif event == b"BRIDGE_DONE":
                     elapsed = perf_counter() - start
+                    if observer:
+                        observer.done()
                 for p in procs:
                     if ack:
                         p.stdin.write(ack)
@@ -112,17 +116,17 @@ async def execute(worker, instructions, dest, mode):
             await asyncio.gather(*(p.communicate() for p in procs), return_exceptions=True)
 
 
-async def measured(worker, instructions, dest, mode):
+async def measured(worker, instructions, dest, mode, observer=None):
     stop = asyncio.Event()
     async with asyncio.TaskGroup() as tasks:
         tasks.create_task(sample_devices(stop, dest))
         try:
-            return await execute(worker, instructions, dest, mode)
+            return await execute(worker, instructions, dest, mode, observer)
         finally:
             stop.set()
 
 
-def run(build, dest, data_dir, factor, sql, mode, table, *, settings=None):
+def run(build, dest, data_dir, factor, sql, mode, table, *, settings=None, observer=None, worker=None):
     dest.mkdir(parents=True)
     (dest / "query.sql").write_text(sql)
     cmd = [build / "target/debug/weather-planner", data_dir, str(factor), sql]
@@ -132,9 +136,11 @@ def run(build, dest, data_dir, factor, sql, mode, table, *, settings=None):
     with (dest / "datafusion.plan").open("wb") as log:
         data = sp.check_output(cmd, stderr=log, timeout=120,env={**os.environ,**(settings or {})})
     plan_s = perf_counter() - start
+    if observer:
+        observer.planned(data)
     launch = measured if table=="joins" else execute
     execution, startup = asyncio.run(asyncio.wait_for(
-        launch(build.resolve() / "weather-worker", frames(data), dest, mode), 360))
+        launch(worker or build.resolve() / "weather-worker", frames(data), dest, mode, observer), 360))
     timing = dict(mode=mode, factor=factor, planning_ms=plan_s * 1000,startup_ms=startup*1000,
                   execution_ms=execution * 1000, end_to_end_ms=(perf_counter()-start)*1000)
     (dest / "timings.json").write_text(json.dumps(timing, indent=2)+"\n")

@@ -1,6 +1,8 @@
 """Summarize one completed four-worker join. -1 means unavailable, never zero."""
 import json
 import math
+import csv
+from collections import Counter, defaultdict
 from pathlib import Path
 import re
 
@@ -134,3 +136,75 @@ def summarize(dest: Path) -> dict:
     )
     result["unknown_fields"] = [key for key, value in result.items() if value == -1]
     return result
+
+
+def overlap(spans, start, end):
+    """Partition one clock window by concurrent activity, not total thread time."""
+    changes = defaultdict(Counter)
+    changes[start]
+    changes[end]
+    for kind, begin, finish in spans:
+        begin, finish = max(begin, start), min(finish, end)
+        if finish > begin:
+            changes[begin][kind] += 1
+            changes[finish][kind] -= 1
+    active, totals = Counter(), Counter()
+    last = start
+    for stamp, change in sorted(changes.items()):
+        label = "+".join(sorted(k for k, v in active.items() if v)) or "other"
+        if stamp > last:
+            totals[label] += stamp - last
+        active.update(change)
+        last = stamp
+    return {key: ns/1e6 for key, ns in totals.items()}
+
+
+def timeline(dest):
+    """Last rank is an observable endpoint, not a claim about the whole DAG."""
+    windows = {}
+    for rank in range(4):
+        log = (dest/f"rank-{rank}.log").read_text()
+        window, = re.findall(r"^WINDOW (.*)$", log, re.M)
+        fields = {k:int(v) for k,v in re.findall(r"(\w+)=(\d+)", window)}
+        fields["ready_ns"] = int(re.search(r"^BARRIER ENGINE_READY ready_ns=(\d+)",log,re.M)[1])
+        fields["done_ns"] = int(re.search(r"^BARRIER BRIDGE_DONE ready_ns=(\d+)",log,re.M)[1])
+        if not (fields["ready_ns"] <= fields["start_ns"] <= fields["waited_ns"]
+                <= fields["output_ns"] <= fields["done_ns"]):
+            raise ValueError(f"{dest}: inconsistent clock on rank {rank}")
+        windows[rank] = fields
+    rank = max(windows, key=lambda r:windows[r]["done_ns"])
+    start, end = windows[rank]["start_ns"], windows[rank]["done_ns"]
+    spans = []
+    with (dest/f"rank-{rank}.io.tsv").open() as src:
+        for ev in csv.DictReader(src, delimiter="\t"):
+            if ev["kind"] in ("uring_direct","uring_buffered","pread","cufile") and int(ev["result"])>0:
+                spans.append(("read",int(ev["start_ns"]),int(ev["end_ns"])))
+            elif ev["kind"]=="wait":
+                spans.append(("io_wait",int(ev["start_ns"]),int(ev["end_ns"])))
+    with (dest/f"rank-{rank}.ops.tsv").open() as src:
+        for ev in csv.DictReader(src, delimiter="\t"):
+            name = ev["name"]
+            if name in ("GPU_SCAN","EXCHANGE_SOURCE","exchange_input_wait","ready_to_post","queue_full"):
+                continue
+            if name in ("EXCHANGE_SINK","pack_plan","pack_until_ready","transport_write","send_peer"):
+                kind = "exchange"
+            elif name.isupper():
+                kind = "compute"
+            else:
+                continue
+            spans.append((kind,int(ev["start_ns"]),int(ev["end_ns"])))
+    intervals = overlap(spans, start, end)
+    def union(kind, exclude=()):
+        return sum(ms for label,ms in intervals.items()
+                   if kind in label.split("+") and not set(label.split("+")).intersection(exclude))
+    return dict(last_rank=rank, windows=windows, disjoint_ms=intervals,
+                elapsed_ms=(end-start)/1e6,
+                ready_skew_ms=(max(v["ready_ns"] for v in windows.values()) -
+                               min(v["ready_ns"] for v in windows.values())) / 1e6,
+                completion_skew_ms=(end-min(v["done_ns"] for v in windows.values()))/1e6,
+                read_active_ms=union("read"), io_wait_ms=union("io_wait"),
+                wait_outside_compute_exchange_ms=union("io_wait",["compute","exchange"]),
+                exchange_ms=union("exchange"), exchange_outside_read_ms=union("exchange",["read"]),
+                compute_ms=union("compute"),
+                scope="Last-finishing rank only. Reader waits can overlap other scan work. "
+                      "Compute = non-scan, non-exchange operator intervals, not pure CUDA kernel time.")
