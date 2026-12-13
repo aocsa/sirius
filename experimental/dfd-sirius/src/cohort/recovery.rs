@@ -64,6 +64,20 @@ impl Cohort {
     }
     async fn reject_invalid(&self) -> Result<()> {
         let mut c = self.clients[0].clone();
+        if !self.control.starts_with("unix:") {
+            // Neither an idle TCP socket nor a replacement HTTP/2 connection
+            // counts as the coordinator's initialized channel.
+            drop(tokio::net::TcpStream::connect(&self.control).await?);
+            let mut other = timeout(CLEANUP, connect(self.control.clone())).await??;
+            assert_eq!(
+                other
+                    .health(rpc(self.identity(0), CLEANUP))
+                    .await
+                    .unwrap_err()
+                    .code(),
+                Code::FailedPrecondition
+            );
+        }
         let mut stale = self.identity(0);
         stale.generation -= 1;
         assert_eq!(

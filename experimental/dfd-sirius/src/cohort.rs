@@ -70,6 +70,8 @@ async fn connect(addr: String) -> Result<Client> {
 
 pub struct Cohort {
     _private: TempDir,
+    #[cfg(test)]
+    control: String,
     children: Vec<Child>,
     clients: Vec<Client>,
     generation: u64,
@@ -133,10 +135,14 @@ impl Cohort {
             children.push(cmd.spawn()?);
         }
         let channels = Instant::now();
+        #[cfg(test)]
+        let control = endpoints[0].clone();
         let clients = try_join_all(endpoints.into_iter().map(connect)).await?;
         let channels_ms = ms(channels);
         let mut this = Self {
             _private: private,
+            #[cfg(test)]
+            control,
             children,
             clients,
             generation,
@@ -294,15 +300,17 @@ impl Cohort {
             StreamReader::try_new(bytes.as_slice(), None)?.collect::<Result<Vec<_>, _>>()?;
         let result_ms = ms(result);
         let metric = Instant::now();
-        let stats=try_join_all(self.clients.iter().cloned().enumerate().map(|(rank,mut c)|async move {
-            let t=self.ticket(rank);
-            let m=c.get_metrics(rpc(t,budget)).await?.into_inner();
-            ensure!(m.active_queries==0 && m.connections==1,"rank {rank} did not retire or reconnected");
-            Ok::<_,anyhow::Error>((t.encoded_len()+m.encoded_len(),json!({
+        let stats = try_join_all(self.clients.iter().cloned().enumerate().map(|(rank,mut c)|async move {
+            let t = self.ticket(rank);
+            let m = c.get_metrics(rpc(t,budget)).await?.into_inner();
+            ensure!(m.active_queries == 0, "rank {rank}: {} active queries after retirement",m.active_queries);
+            ensure!(m.connections == 1, "rank {rank}: {} control connections",m.connections);
+            let worker = json!({
                 "pid":m.pid,"engine_id":m.engine_id,"pool_id":m.pool_id,"exchange_id":m.exchange_id,
                 "allocated_bytes":m.allocated_bytes,"rss_bytes":m.rss_bytes,"connections":m.connections,
                 "active_queries":m.active_queries,"native_ms":m.native_ms,"peer_bytes":m.peer_bytes
-            })))
+            });
+            Ok::<_,anyhow::Error>((t.encoded_len()+m.encoded_len(),worker))
         })).await?;
         control += stats.iter().map(|s| s.0).sum::<usize>();
         Ok((

@@ -23,6 +23,7 @@ use tokio_stream::{
     wrappers::{ReceiverStream, TcpListenerStream, UnixListenerStream},
 };
 use tonic::{Request, Response, Status, transport::Server};
+mod tcp;
 
 type Reply<T> = Result<Response<T>, Status>;
 type Sender<T> = mpsc::Sender<Result<T, Status>>;
@@ -68,6 +69,7 @@ struct Service {
     state: Arc<Mutex<State>>,
     commands: queue::SyncSender<Command>,
     connections: Arc<AtomicU64>,
+    tcp_channel: Arc<std::sync::OnceLock<tcp::ChannelId>>,
 }
 
 fn unavailable() -> Status {
@@ -75,6 +77,14 @@ fn unavailable() -> Status {
 }
 
 impl Service {
+    fn check_channel<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if self.tcp_channel.get() != request.extensions().get::<tcp::ChannelId>() {
+            return Err(Status::failed_precondition(
+                "not the initialized control channel",
+            ));
+        }
+        Ok(())
+    }
     fn identify(&self, id: Option<&Identity>) -> Result<(), Status> {
         if id != Some(&self.id) {
             return Err(Status::failed_precondition("wrong generation or rank"));
@@ -142,6 +152,7 @@ impl SiriusWorker for Service {
     type GetResultStream = Stream<Chunk>;
 
     async fn initialize(&self, req: Request<Settings>) -> Reply<HealthStatus> {
+        let channel = req.extensions().get::<tcp::ChannelId>().copied();
         let settings = req.into_inner();
         self.identify(settings.worker.as_ref())?;
         if settings.version != VERSION {
@@ -159,12 +170,19 @@ impl SiriusWorker for Service {
             ));
         }
         self.transition(0, Phase::New, Phase::Opening)?;
+        if let Some(id) = channel {
+            self.tcp_channel
+                .set(id)
+                .map_err(|_| Status::already_exists("already initialized"))?;
+            self.connections.fetch_add(1, Ordering::Relaxed);
+        }
         let (tx, rx) = oneshot::channel();
         self.send(Command::Open(settings.peers, tx))?;
         rx.await.map_err(|_| unavailable())??;
         Ok(Response::new(self.health_status()))
     }
     async fn prepare(&self, req: Request<Submission>) -> Reply<Ack> {
+        self.check_channel(&req)?;
         let sub = req.into_inner();
         let id = self.ticket(
             sub.ticket
@@ -207,6 +225,7 @@ impl SiriusWorker for Service {
         Ok(Response::new(Ack {}))
     }
     async fn execute(&self, req: Request<Ticket>) -> Reply<Self::ExecuteStream> {
+        self.check_channel(&req)?;
         let id = self.ticket(req.get_ref())?;
         self.transition(id, Phase::Prepared, Phase::Running)?;
         let (tx, rx) = mpsc::channel(2);
@@ -222,10 +241,12 @@ impl SiriusWorker for Service {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
     async fn cancel(&self, req: Request<Ticket>) -> Reply<Ack> {
+        self.check_channel(&req)?;
         self.abort(self.ticket(req.get_ref())?)?;
         Ok(Response::new(Ack {}))
     }
     async fn get_result(&self, req: Request<Ticket>) -> Reply<Self::GetResultStream> {
+        self.check_channel(&req)?;
         let id = self.ticket(req.get_ref())?;
         self.transition(id, Phase::Result, Phase::Sending)?;
         let (tx, rx) = mpsc::channel(2);
@@ -233,6 +254,7 @@ impl SiriusWorker for Service {
         Ok(Response::new(ReceiverStream::new(rx)))
     }
     async fn get_metrics(&self, req: Request<Ticket>) -> Reply<Metrics> {
+        self.check_channel(&req)?;
         let id = self.ticket(req.get_ref())?;
         let s = self.state.lock().unwrap();
         if id != s.last || s.phase != Phase::Idle {
@@ -245,10 +267,12 @@ impl SiriusWorker for Service {
         Ok(Response::new(metrics))
     }
     async fn health(&self, req: Request<Identity>) -> Reply<HealthStatus> {
+        self.check_channel(&req)?;
         self.identify(Some(req.get_ref()))?;
         Ok(Response::new(self.health_status()))
     }
     async fn drain(&self, req: Request<Identity>) -> Reply<Ack> {
+        self.check_channel(&req)?;
         self.identify(Some(req.get_ref()))?;
         let id = self.state.lock().unwrap().last;
         if id > 0 {
@@ -474,6 +498,7 @@ pub async fn serve(id: Identity, config: PathBuf, endpoint: &str) -> Result<()> 
         state: Default::default(),
         commands,
         connections: connections.clone(),
+        tcp_channel: Default::default(),
     };
     let (stop, mut done) = watch::channel(false);
     let runtime = tokio::runtime::Handle::current();
@@ -507,13 +532,8 @@ pub async fn serve(id: Identity, config: PathBuf, endpoint: &str) -> Result<()> 
     } else {
         let addr: SocketAddr = endpoint.parse()?;
         ensure!(addr.ip().is_loopback(), "remote control requires mTLS");
-        let incoming =
-            TcpListenerStream::new(tokio::net::TcpListener::bind(addr).await?).map(move |s| {
-                if s.is_ok() {
-                    connections.fetch_add(1, Ordering::Relaxed);
-                }
-                s
-            });
+        let incoming = TcpListenerStream::new(tokio::net::TcpListener::bind(addr).await?)
+            .map(|stream| stream.map(tcp::ControlSocket::from));
         server
             .serve_with_incoming_shutdown(incoming, shutdown)
             .await?;

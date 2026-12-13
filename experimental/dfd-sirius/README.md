@@ -138,7 +138,7 @@ check of the complete matrix and produces path-free evidence.
   network bandwidth is inferred from loopback.
 - `ranks` records PID, engine, pool and service serials in rank order;
   serials are meaningful only within a process. Each recorded rank must have
-  one accepted connection and no live queries. Memory is sampled on retirement:
+  one control connection and no live queries. Memory is sampled on retirement:
   process RSS and live GPU allocator bytes, **not** peak GPU memory or reserved
   pool capacity. Warm drift is relative to its primer. Soak drift is relative
   to each rank's high-water mark over the first nine queries, with a 512 MiB
@@ -161,6 +161,17 @@ versions, invalid/oversized submissions, stale generation and request IDs,
 empty results, duplicate starts, stalled and dropped readers, a killed rank,
 and a fresh generation. Both transports use the same handlers. Deliberate
 peer loss may emit transport diagnostics; clean trials must finish and drain.
+
+An initial TCP run stopped on the SF100 reuse guard. That build counted
+all accepted sockets, including connections which never spoke gRPC, and
+reported reconnection and active-query failures as a single error. Concurrent
+NIXL diagnostics contained the bytes `GET / HT` where a length was expected.
+That indicates unrelated HTTP traffic, not proof that the coordinator
+reconnected. TCP now assigns a server-local ID at accept and pins all work
+to the socket that successfully initialized the rank. The test opens an
+unrelated idle socket and a second real channel and checks that the latter
+cannot act as the initialized coordinator. This is a continuity check, not
+authentication. The incomplete run is excluded from the paired results.
 
 This is a fork experiment. Before deployment: review the new ABI and resource
 lifetimes, test more devices and longer stress runs, harden process supervision
