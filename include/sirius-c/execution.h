@@ -72,6 +72,7 @@ SIRIUS_EXPORT sirius_status sirius_result_export_arrow(sirius_result* result,
 SIRIUS_EXPORT void sirius_result_destroy(sirius_result* result) SIRIUS_C_NOEXCEPT;
 
 /** Process-local resource identities for verifying reuse (not addresses).
+ * peer_bytes counts cumulative payload sent to peers by retired queries.
  * All output pointers are required. */
 SIRIUS_EXPORT sirius_status sirius_session_metrics(sirius_session* session,
                                                    uint64_t* engine_id,
@@ -79,6 +80,7 @@ SIRIUS_EXPORT sirius_status sirius_session_metrics(sirius_session* session,
                                                    uint64_t* exchange_id,
                                                    uint64_t* allocated_bytes,
                                                    uint64_t* active_queries,
+                                                   uint64_t* peer_bytes,
                                                    sirius_error** error) SIRIUS_C_NOEXCEPT;
 #ifdef __cplusplus
 }

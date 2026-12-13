@@ -3,6 +3,7 @@
 use super::{ConfigHandle, Error, checked, factory, plan::Plan};
 use crate::c_api;
 use arrow_array::ffi_stream::{FFI_ArrowArrayStream, RecordBatchStreamReader};
+use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::marker::PhantomData;
@@ -65,6 +66,8 @@ pub struct SessionMetrics {
     pub allocated_bytes: u64,
     /// Number of active queries.
     pub active_queries: u64,
+    /// Cumulative payload sent to peers by retired queries.
+    pub peer_bytes: u64,
 }
 
 impl Session {
@@ -147,6 +150,7 @@ impl Session {
                 &mut metrics.exchange_id,
                 &mut metrics.allocated_bytes,
                 &mut metrics.active_queries,
+                &mut metrics.peer_bytes,
                 error,
             )
         })?;
@@ -185,12 +189,12 @@ impl Execution<'_> {
     }
 
     /// Start once and block until completion. A non-output rank gets `None`.
-    /// The reader owns the already materialized result, not a running query.
-    /// Its batches can outlive both the reader and the session.
+    /// The reader owns all materialized batches, not a running query. The
+    /// batches can outlive both the reader and the session.
     ///
     /// # Errors
     /// Returns the native error on execution or export failure, or an internal
-    /// error if Arrow cannot import the schema. Batch reads can fail separately.
+    /// error if Arrow cannot import the schema or any batch.
     pub fn wait(self) -> Result<Option<RecordBatchStreamReader>, Error> {
         let mut out = ptr::null_mut();
         // SAFETY: consuming self guarantees exclusive, one-shot use. The result
@@ -225,11 +229,25 @@ impl Materialized {
                 error,
             )
         })?;
-        RecordBatchStreamReader::try_new(stream).map_err(|error| Error {
+        owned_reader(stream)
+    }
+}
+
+fn owned_reader(stream: FFI_ArrowArrayStream) -> Result<RecordBatchStreamReader, Error> {
+    // The native stream can consult the connection, but Arrow's reader is Send.
+    // Drain and release that stream on the owner thread, before the session can
+    // run another query. Only the independently owned batch buffers escape.
+    RecordBatchStreamReader::try_new(stream)
+        .and_then(|reader| {
+            let schema = reader.schema();
+            let batches = reader.collect::<Result<Vec<_>, _>>()?;
+            let owned = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+            RecordBatchStreamReader::try_new(FFI_ArrowArrayStream::new(Box::new(owned)))
+        })
+        .map_err(|error| Error {
             status: c_api::SIRIUS_INTERNAL_ERROR,
             message: error.to_string(),
         })
-    }
 }
 
 impl Drop for Materialized {
@@ -271,6 +289,23 @@ impl Drop for CancelHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_preserves_empty_schema_and_detaches_batches() {
+        let batch = arrow_array::record_batch!(("id", Int64, [Some(1), None])).unwrap();
+        for batches in [vec![], vec![batch.clone(), batch.clone()]] {
+            let source =
+                RecordBatchIterator::new(batches.clone().into_iter().map(Ok), batch.schema());
+            let reader = owned_reader(FFI_ArrowArrayStream::new(Box::new(source))).unwrap();
+            assert_eq!(reader.schema(), batch.schema());
+            let actual = std::thread::spawn(move || reader.collect::<Result<Vec<_>, _>>())
+                .join()
+                .unwrap()
+                .unwrap();
+            assert_eq!(actual, batches);
+        }
+        assert!(owned_reader(FFI_ArrowArrayStream::empty()).is_err());
+    }
 
     #[test]
     fn timeouts_round_up_without_wrapping() {

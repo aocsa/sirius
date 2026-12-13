@@ -419,10 +419,12 @@ sirius_status sirius_session_metrics(sirius_session* session,
                                      uint64_t* exchange_id,
                                      uint64_t* allocated_bytes,
                                      uint64_t* active_queries,
+                                     uint64_t* peer_bytes,
                                      sirius_error** error) noexcept
 {
   return invoke(error, [&]() -> sirius_status {
-    if (!session || !engine_id || !pool_id || !exchange_id || !allocated_bytes || !active_queries) {
+    if (!session || !engine_id || !pool_id || !exchange_id || !allocated_bytes || !active_queries ||
+        !peer_bytes) {
       return fail(SIRIUS_INVALID_ARGUMENT, "Expected a session and all metrics outputs", error);
     }
     auto& state       = *session->state;
@@ -432,6 +434,7 @@ sirius_status sirius_session_metrics(sirius_session* session,
     *pool_id          = state.pool_id.observe(pool);
     *exchange_id = state.exchange_id.observe(distributed ? distributed->service().get() : nullptr);
     *allocated_bytes = pool->get_total_allocated_bytes();
+    *peer_bytes      = state.service ? state.service->retired_sent_bytes() : 0;
     *active_queries  = std::max(state.context->get_query_lifecycle_registry().size(),
                                 state.context->query_groups().live_groups());
     return SIRIUS_SUCCESS;

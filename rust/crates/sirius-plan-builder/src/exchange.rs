@@ -7,7 +7,7 @@ use super::{DataType, FilterMerge, PlanError, PlanNode, Schema, ffi, native};
 pub enum AggregateState {
     /// A non-null Int64 row count, with no input column.
     CountStar,
-    /// A non-null Int64 count of non-null values.
+    /// A non-null Int64 count of non-null Int64 or Float64 values.
     Count(DataType),
     /// A nullable Int64 or Float64 sum.
     Sum(DataType),
@@ -40,6 +40,36 @@ pub enum PartitionScheme<'a> {
 
 /// Local contract for one exchange edge. Sinks and sources copy their descriptors
 /// and validate them against the local schema. Construction does not compare peers.
+///
+/// # Examples
+///
+/// Gather partial row counts. `CountStar` ignores `column` when counting input
+/// rows, but the final aggregate needs the index of the count in the received schema.
+///
+/// ```
+/// # use sirius_plan_builder as sirius;
+/// use sirius::{AggregateFunction, AggregatePhase, AggregateState, DataType, Field,
+///              Measure, PartitionScheme, Plan, PlanNode, Port, ScanSplit, Schema};
+///
+/// let schema = Schema::new(&[Field { name: "id", data_type: DataType::Int64, nullable: false }])?;
+/// let splits = [ScanSplit::new("part.parquet", 0, 4096)];
+/// let scan = PlanNode::scan_parquet_splits("orders", &splits, &schema)?;
+/// let count = [Measure { function: AggregateFunction::CountStar, column: 0, name: "rows" }];
+/// let partial = scan.aggregate(AggregatePhase::Partial, &[], &count)?;
+/// let port = Port {
+///     edge_id: 1,
+///     scheme: PartitionScheme::Single,
+///     partition_count: 1,
+///     sender_count: 4,
+///     states: &[AggregateState::CountStar],
+/// };
+/// let sender = Plan::from_root(&partial.exchange_sink(&port)?)?;
+/// let source = PlanNode::exchange_source(&sender.root().schema(), &port, 0)?;
+/// let total = source.aggregate(AggregatePhase::Final, &[], &count)?;
+/// let receiver = Plan::from_root(&total.output("result")?)?;
+/// assert_eq!(receiver.root().schema().field(0)?.name, "rows");
+/// # Ok::<(), sirius::PlanError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Port<'a> {
     /// Edge number shared by all participating sinks and sources.

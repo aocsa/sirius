@@ -103,6 +103,15 @@ mod tests {
             panic!("accepted a peer with an embedded NUL");
         };
         assert!(error.message.contains("NUL"));
+        // Native rank validation runs before engine initialization. Check that
+        // the failed call releases the Rust guard and preserves the diagnostic.
+        for _ in 0..2 {
+            let Err(error) = Session::open(&config, 1, &[]) else {
+                panic!("accepted nonzero rank for local execution");
+            };
+            assert_eq!(error.status, sirius_sys::c_api::SIRIUS_INVALID_ARGUMENT);
+            assert!(error.message.contains("rank"));
+        }
     }
 
     #[test]
@@ -126,11 +135,19 @@ mod tests {
         drop(first);
         assert_eq!(session.metrics()?.active_queries, 0);
 
-        let second = session.prepare(2, timeout, &plans, &edges)?;
+        let cancelled = session.prepare(2, timeout, &plans, &edges)?;
+        let cancel = cancelled.cancellation()?;
+        std::thread::spawn(move || cancel.cancel())
+            .join()
+            .unwrap()?;
+        assert!(cancelled.wait().is_err());
+        assert_eq!(session.metrics()?.active_queries, 0);
+
+        let second = session.prepare(3, timeout, &plans, &edges)?;
         std::thread::spawn(move || stale.cancel()).join().unwrap()?;
         let reader = second.wait()?.expect("local result");
         let before = session.metrics()?;
-        let third = session.prepare(3, timeout, &plans, &edges)?;
+        let third = session.prepare(4, timeout, &plans, &edges)?;
         drop(plans);
         let another = third.wait()?.expect("local result");
         let after = session.metrics()?;

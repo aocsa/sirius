@@ -125,6 +125,12 @@ class exchange_service {
   void forget_range(distributed_query_id first, distributed_query_id last);
   /// Whether this worker has retired @p query.
   [[nodiscard]] bool has_retired(distributed_query_id query);
+  /// Cumulative peer payload without retaining individual query records.
+  [[nodiscard]] std::uint64_t retired_sent_bytes()
+  {
+    std::lock_guard lock{_mutex};
+    return _retired_sent_bytes;
+  }
 
  private:
   struct held {
@@ -159,6 +165,7 @@ class exchange_service {
     std::uint64_t received_batches{0};
   };
   std::map<distributed_query_id, traffic> _traffic;
+  std::uint64_t _retired_sent_bytes{0};
   /// Every query from 1 to this one has retired here, and so has each range in _retired_above.
   distributed_query_id _retired{0};
   /// Disjoint, non-adjacent ranges above _retired + 1: first query to last query, both retired.

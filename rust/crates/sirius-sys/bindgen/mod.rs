@@ -67,6 +67,7 @@ pub fn run(manifest: &Path) {
     );
     let contents = contents
         .replace("///<", "///")
+        .replace("by ranks[i]", "by `ranks[i]`")
         .replace("@code{.c}", "```c")
         .replace("@endcode", "```");
     if fs::read_to_string(&output).ok().as_deref() != Some(&contents) {

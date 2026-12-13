@@ -381,7 +381,7 @@ const _: () = {
         "Offset of field: sirius_filter_merge::build_rows",
     ][::core::mem::offset_of!(sirius_filter_merge, build_rows) - 8usize];
 };
-/// Partition i of this edge is owned by ranks[i].
+/// Partition i of this edge is owned by `ranks[i]`.
 #[repr(C)]
 pub struct sirius_edge_binding {
     pub edge: u32,
@@ -1384,6 +1384,7 @@ unsafe extern "C" {
     ) -> sirius_status;
     pub fn sirius_result_destroy(result: *mut sirius_result);
     /** Process-local resource identities for verifying reuse (not addresses).
+ peer_bytes counts cumulative payload sent to peers by retired queries.
  All output pointers are required.*/
     pub fn sirius_session_metrics(
         session: *mut sirius_session,
@@ -1392,6 +1393,7 @@ unsafe extern "C" {
         exchange_id: *mut u64,
         allocated_bytes: *mut u64,
         active_queries: *mut u64,
+        peer_bytes: *mut u64,
         error: *mut *mut sirius_error,
     ) -> sirius_status;
     /** Return the linked library's ABI revision, currently zero (unversioned).

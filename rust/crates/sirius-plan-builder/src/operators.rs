@@ -28,7 +28,7 @@ pub enum AggregatePhase {
 pub enum AggregateFunction {
     /// Count rows, including rows containing NULLs. Produces non-null Int64.
     CountStar = ffi::SIRIUS_AGGREGATE_COUNT_STAR,
-    /// Count non-null values in the input column. Produces non-null Int64.
+    /// Count non-null Int64 or Float64 values. Produces non-null Int64.
     Count = ffi::SIRIUS_AGGREGATE_COUNT,
     /// Sum an Int64 or Float64 column. Produces a nullable value of the same type.
     Sum = ffi::SIRIUS_AGGREGATE_SUM,
