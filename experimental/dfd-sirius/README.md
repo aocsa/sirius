@@ -1,5 +1,9 @@
 # Persistent DataFusion → Sirius workers
 
+For the [SF1000 tuned replay](sf1000/README.md), use `sf1000/replay.sh`.
+It builds both engines from this checkout, verifies or generates the Parquet
+inputs, and compares the same six SQL cases with a 100-second query budget.
+
 This experiment runs the existing weather and TPC-H cases on **one trusted Linux
 host with four GPUs**. The coordinator lowers the physical plan once per SQL request.
 Each rank executes through the public `sirius` Rust crate. No Python process,
@@ -12,7 +16,8 @@ require a worker, gRPC or a scheduler.
 ## A request from SQL to rows
 
 1. The coordinator starts the same executable four times, setting
-   `CUDA_VISIBLE_DEVICES` to a different ordinal before each child starts.
+   `CUDA_VISIBLE_DEVICES` to a different ordinal before each child starts
+   (`DFD_GPUS`, default `0,1,2,3`).
    It opens a private directory (0700) of Unix sockets, or separate loopback
    TCP endpoints with `--tcp`. It holds a single tonic channel per rank.
    `Initialize` verifies version, generation, rank and four ordered exchange

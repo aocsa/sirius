@@ -20,10 +20,10 @@ pub(super) struct Paths {
     /// Directory containing q1-duckdb.json and q6-duckdb.json.
     #[arg(long, env = "DFD_SF1_REFS")]
     sf1_refs: Option<PathBuf>,
-    /// Parent of the sf10/ and sf100/ TPC-H directories.
+    /// Parent of the sf10/, sf100/ and/or sf1000/ TPC-H directories.
     #[arg(long, env = "DFD_TPCH")]
     tpch: Option<PathBuf>,
-    /// Parent of sf{10,100}/qN.{sql,json} DuckDB references.
+    /// Parent of sf{10,100,1000}/qN.{sql,json} DuckDB references.
     #[arg(long, env = "DFD_JOIN_REFS")]
     join_refs: Option<PathBuf>,
 }
@@ -57,7 +57,7 @@ pub(super) struct Input {
 }
 
 impl Case {
-    pub fn load(self, paths: &Paths) -> Result<Input> {
+    pub fn load(self, paths: &Paths, matrix: bool) -> Result<Input> {
         use Case::*;
         let (dataset, scale, number, width) = match self {
             Weather => ("weather", None, 0, 2),
@@ -67,6 +67,15 @@ impl Case {
             Q5 => ("joins", Some(10), 5, 2),
             Q12 | Q12Filter => ("q12", Some(10), 12, 3),
             Q12Sf100 | Q12Sf100Filter => ("q12", Some(100), 12, 3),
+        };
+        let scale = if matrix {
+            ensure!(
+                matches!(self, Q1 | Q6 | Q3 | Q5 | Q12 | Q12Filter),
+                "not an SF1000 matrix case"
+            );
+            Some(1000)
+        } else {
+            scale
         };
         let (root, sql_file, reference) = match scale {
             None => (
@@ -91,8 +100,13 @@ impl Case {
                     .as_ref()
                     .context("provide --join-refs")?
                     .join(&dir);
+                let root = data.join(dir);
                 (
-                    data.join(dir),
+                    if dataset == "lineitem" {
+                        root.join("lineitem")
+                    } else {
+                        root
+                    },
                     Some(refs.join(format!("q{number}.sql"))),
                     Some(refs.join(format!("q{number}.json"))),
                 )

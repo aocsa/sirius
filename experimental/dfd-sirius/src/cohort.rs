@@ -28,7 +28,7 @@ use tonic::{
 type Client = SiriusWorkerClient<Channel>;
 #[cfg(test)]
 mod recovery;
-const SETUP: Duration = Duration::from_secs(90);
+const SETUP: Duration = Duration::from_secs(600);
 const CLEANUP: Duration = Duration::from_secs(5);
 
 fn rpc<T>(body: T, budget: Duration) -> Request<T> {
@@ -116,6 +116,7 @@ impl Cohort {
             })
             .collect::<Vec<_>>();
         let mut children = Vec::new();
+        let devices = crate::devices()?;
         drop(ports);
         for (rank, addr) in endpoints.iter().enumerate() {
             #[cfg(test)]
@@ -129,7 +130,7 @@ impl Cohort {
                 .arg(rank.to_string())
                 .arg(&config)
                 .arg(addr)
-                .env("CUDA_VISIBLE_DEVICES", rank.to_string())
+                .env("CUDA_VISIBLE_DEVICES", devices[rank].to_string())
                 .kill_on_drop(true)
                 .stdout(std::process::Stdio::null());
             children.push(cmd.spawn()?);
@@ -364,7 +365,7 @@ impl Cohort {
             }
             Ok::<_, anyhow::Error>(())
         };
-        let result = timeout(Duration::from_secs(30), cleanup)
+        let result = timeout(Duration::from_secs(120), cleanup)
             .await
             .context("drain timed out")
             .and_then(|r| r);

@@ -9,7 +9,11 @@ async fn main() -> Result<()> {
         && flag == "__rank"
     {
         ensure!(
-            std::env::var("CUDA_VISIBLE_DEVICES")? == *rank,
+            std::env::var("CUDA_VISIBLE_DEVICES")?
+                == dfd_sirius::devices()?
+                    .get(rank.parse::<usize>()?)
+                    .ok_or_else(|| anyhow::anyhow!("invalid rank"))?
+                    .to_string(),
             "GPU pin mismatch"
         );
         return server::serve(

@@ -1,0 +1,41 @@
+# Shared SF1000 worker configuration. Keep the derived scan size and default
+# cuCascade LRU policy. replay.py substitutes a private spill path per run.
+sirius:
+  topology:
+    num_gpus: 1
+  memory:
+    gpu:
+      usage_limit_fraction: 0.95
+      reservation_limit_fraction: 0.85
+      downgrade_trigger_fraction: 0.8
+      downgrade_stop_fraction: 0.6
+    host:
+      reservation_limit_fraction: 1.0
+      downgrade_trigger_fraction: 0.93
+      downgrade_stop_fraction: 0.83
+      block_size: 1048576
+      pool_size: 512
+      initial_number_pools: 240
+      capacity_bytes: 128849018880
+    disk:
+      disk_id: 0
+      capacity_bytes: 187904819200
+      downgrade_root_dirs: __REPLAY_SPILL__
+  executor:
+    scan_manager:
+      rest_n_reactors: 8
+      rest:
+        pin_to_irq_cpus: false
+        max_connections: 128
+    pipeline:
+      num_threads: 4
+    task_creator:
+      num_threads: 2
+    downgrade:
+      num_threads: 1
+      monitor_period: 10ms
+  operator_params:
+    max_sort_partition_bytes: 0
+    hash_partition_bytes: 8000000000
+    concat_batch_bytes: 3000000000
+    max_build_hash_table_bytes: 16000000000

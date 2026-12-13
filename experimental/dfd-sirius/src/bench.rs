@@ -25,14 +25,14 @@ const SOAK: usize = 100;
 #[serde(rename_all = "lowercase")]
 enum Mode {
     Single,
+    /// SF1000: verify an untimed Q6, then time each requested case on the same ranks.
+    Matrix,
     Pairs,
     Soak,
 }
 
 #[derive(Parser)]
-#[command(
-    about = "Validate a query, run five alternating pairs, or soak one cohort for 100 queries"
-)]
+#[command(about = "Validate a query, replay SF1000, run five pairs or soak one cohort")]
 struct Args {
     #[arg(long, value_enum, default_value = "single")]
     mode: Mode,
@@ -68,6 +68,7 @@ impl Args {
         let cases: &[Case] = if self.cases.is_empty() {
             match self.mode {
                 Mode::Single => &[Weather],
+                Mode::Matrix => &[Q3, Q5, Q6, Q1, Q12, Q12Filter],
                 Mode::Pairs if self.tcp => &[Weather, Q12Sf100, Q12Sf100Filter],
                 _ => Case::value_variants(),
             }
@@ -82,12 +83,16 @@ impl Args {
             self.mode != Mode::Soak || cases.len() >= 2,
             "soak requires a mix of cases"
         );
+        ensure!(
+            self.mode != Mode::Matrix || cases.contains(&Q6),
+            "matrix needs Q6 for priming"
+        );
         cases
             .iter()
             .enumerate()
             .map(|(i, case)| {
                 ensure!(!cases[..i].contains(case), "duplicate case {case:?}");
-                case.load(&self.paths)
+                case.load(&self.paths, self.mode == Mode::Matrix)
                     .with_context(|| format!("load {case:?}"))
             })
             .collect()
@@ -130,14 +135,20 @@ async fn generation(
     let result: Result<f64> = async {
         let requests = match arm {
             Arm::Cold => 1,
+            Arm::Warm if args.mode == Mode::Matrix => inputs.len() + 1,
             Arm::Warm => 2,
             Arm::Soak => SOAK,
         };
         let mut elapsed = 0.;
         for index in 0..requests {
-            let input = &inputs[index % inputs.len()];
+            let input = match (args.mode, index) {
+                (Mode::Matrix, 0) => inputs.iter().find(|i| i.case == Case::Q6).context("missing Q6 primer")?,
+                (Mode::Matrix, i) => &inputs[i - 1],
+                _ => &inputs[index % inputs.len()],
+            };
             let prime = matches!(arm, Arm::Warm) && index == 0;
             let warming = matches!(arm, Arm::Soak) && index < inputs.len();
+            let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64();
             let planning = Instant::now();
             let sql = input.sql()?;
             let programs = planner::plan(
@@ -164,6 +175,7 @@ async fn generation(
                 out,
                 json!({
                     "kind": if prime { "prime" } else { "trial" },
+                    "start": started,
                     "mode": args.mode, "transport": transport, "case": input.case,
                     "pair": pair, "arm": arm, "request": index + 1, "rows": rows,
                     "setup_ms": cohort.setup_ms, "channels_ms": cohort.channels_ms,
@@ -253,12 +265,15 @@ pub async fn run() -> Result<()> {
         &mut out,
         json!({
             "kind": "run", "mode": args.mode, "transport": args.transport(),
-            "config": args.config, "gpus": [0, 1, 2, 3], "inputs": inputs,
+            "config": args.config, "gpus": dfd_sirius::devices()?, "inputs": inputs,
             "cache_policy": "unmodified", "timeout_secs": args.timeout_secs,
             "max_drift_mib": args.max_drift_mib,
         }),
     )?;
     match args.mode {
+        Mode::Matrix => {
+            generation(&args, &inputs, Arm::Warm, None, &mut out).await?;
+        }
         Mode::Single => {
             generation(&args, &inputs, Arm::Cold, None, &mut out).await?;
         }
@@ -286,6 +301,47 @@ mod tests {
     use super::*;
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
     use std::sync::Arc;
+
+    #[test]
+    fn matrix_uses_sf1000_for_scans_and_joins() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let root = data.path().join("sf1000");
+        std::fs::create_dir_all(root.join("lineitem"))?;
+        let refs = concat!(env!("CARGO_MANIFEST_DIR"), "/sf1000/refs");
+        let mut args = Args::try_parse_from([
+            "bench",
+            "--config",
+            "config",
+            "--mode",
+            "matrix",
+            "--tpch",
+            data.path().to_str().unwrap(),
+            "--join-refs",
+            refs,
+        ])?;
+        let inputs = args.inputs()?;
+        use Case::*;
+        assert_eq!(
+            inputs.iter().map(|i| i.case).collect::<Vec<_>>(),
+            [Q3, Q5, Q6, Q1, Q12, Q12Filter]
+        );
+        for input in &inputs {
+            let expected = if matches!(input.case, Q1 | Q6) {
+                root.join("lineitem")
+            } else {
+                root.clone()
+            };
+            assert_eq!(input.root, expected);
+            assert!(!input.sql()?.trim().is_empty());
+        }
+        assert_eq!(inputs[5].build_rows, 31_162_904);
+        assert!(inputs[5].filter && !inputs[4].filter);
+        args.cases = vec![Q3, Q5];
+        assert!(args.inputs().is_err());
+        args.cases = vec![Q6, Q12Sf100];
+        assert!(args.inputs().is_err());
+        Ok(())
+    }
 
     #[test]
     fn weather_is_an_unordered_multiset_across_batches() -> Result<()> {
