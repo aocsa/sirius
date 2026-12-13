@@ -29,7 +29,7 @@ case "$1" in
     source ../env.sh
     pixi run --locked python "$here/tpch_data.py" "$@"
     ;;
-  run|tpch)
+  run|tpch|phase2)
     action=$1
     shift
     cd "$sirius"
@@ -43,12 +43,18 @@ case "$1" in
       exit 1
     fi
     export PYTHONDONTWRITEBYTECODE=1
-    pixi run --locked python "$here/$action.py" "$work" "$@"
+    if [[ $action == phase2 && -n ${BRIDGE_NSYS_OUTPUT:-} ]]; then
+      pixi run --locked nsys profile --sample=none --cpuctxsw=none --trace=cuda,nvtx \
+        --cuda-flush-interval=100 --flush-on-cudaprofilerstop=true \
+        --output="$BRIDGE_NSYS_OUTPUT" --export=sqlite python "$here/phase2.py" "$work" "$@"
+    else
+      pixi run --locked python "$here/$action.py" "$work" "$@"
+    fi
     ;;
   verify)
     cd "$sirius"
     source ../env.sh
     pixi run --locked python "$here/verify.py" "$work" "$2"
     ;;
-  *) echo "Expected build, run, tpch-data, tpch or verify" >&2; exit 2 ;;
+  *) echo "Expected build, run, tpch-data, tpch, phase2 or verify" >&2; exit 2 ;;
 esac

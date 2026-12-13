@@ -180,13 +180,25 @@ impl Compiler<'_> {
             op.extend([dtype(f.data_type())?, f.is_nullable() as u8]);
         }
         self.g.emit(&op);
-        for (buf, parts) in self.g.frames.iter_mut().zip(splits) {
+        let log_splits=env::var_os("BRIDGE_SPLITS").is_some();
+        for (rank,(buf, parts)) in self.g.frames.iter_mut().zip(splits).enumerate() {
             word(buf, parts.len())?;
             for part in parts {
+                if log_splits {
+                    eprintln!("split {rank} {} {} {} {}",table,
+                        Path::new(&part.path).file_name().unwrap().to_string_lossy(),
+                        part.start,part.end);
+                }
                 text(buf, &part.path)?;
                 buf.extend(part.start.to_le_bytes());
                 buf.extend((part.end - part.start).to_le_bytes());
             }
+        }
+        if env::var_os("BRIDGE_SCAN_CONTROL").is_some(){
+            // Preserve the exact physical projection and splits, with no SQL
+            // filter, join or shuffle. The worker reduces rows to one count.
+            self.g.emit(b"Z");
+            return Ok(input);
         }
         if let Some(key) = rf {
             let mut r = vec![b'R'];
@@ -463,6 +475,15 @@ pub fn dispatch(plan: &Node, root: &Path) -> Result<()> {
             .parse()
             .unwrap_or(0),
     };
+    if let Ok(table)=env::var("BRIDGE_SCAN_CONTROL") {
+        if c.strategy!="partitioned" || c.wait!=0 || !matches!(table.as_str(),"lineitem"|"orders"){
+            return Err(err("scan controls require the Q12 partitioned / off plan"))
+        }
+        let join=as_node::<HashJoinExec>(strip(partial.input())?)?;
+        let (lineitem,orders,_,_)=c.placement(join,equijoin_keys(join)?,false)?;
+        c.scan(if table=="lineitem"{lineitem}else{orders},&table,None)?;
+        return c.g.write();
+    }
     let cols = if c.strategy.starts_with("asia-") {
         if wait != 0
             || !matches!(

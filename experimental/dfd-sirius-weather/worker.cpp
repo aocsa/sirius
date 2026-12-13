@@ -4,6 +4,13 @@
 #include "plan/execution.hpp"
 #include "plan/port_contract.hpp"
 #include "sirius_context.hpp"
+#ifdef BRIDGE_PHASE2_HOOKS
+#include "phase2_io.hpp"
+#include "phase2_ledger.hpp"
+#include "phase2_nixl.hpp"
+#include "phase2_ops.hpp"
+#include <cuda_profiler_api.h>
+#endif
 
 #include <catch.hpp>
 #include <duckdb.hpp>
@@ -196,6 +203,10 @@ struct Work {
 
 void barrier(const char* event, char release)
 {
+  if (std::getenv("BRIDGE_PHASE2"))
+    std::cout << "BARRIER " << event << " ready_ns="
+              << std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count() << '\n';
   std::cout << event << std::endl;
   check(std::cin.get() == release, "coordinator aborted");
 }
@@ -270,6 +281,11 @@ TEST_CASE("Execute DataFusion stages", "[.][weather_bridge]")
       out.close();
     }
     auto done = Clock::now();
+    if (std::getenv("BRIDGE_PHASE2")) {
+      auto ns=[](auto t){return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();};
+      std::cout<<"WINDOW start_ns="<<ns(start)<<" added_ns="<<ns(added)
+               <<" complete_ns="<<ns(built)<<" waited_ns="<<ns(waited)<<" output_ns="<<ns(done)<<'\n';
+    }
     metrics.finish();
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
@@ -285,4 +301,15 @@ TEST_CASE("Execute DataFusion stages", "[.][weather_bridge]")
   // Do not tear down this process's exchange while another process is still reading.
   barrier("BRIDGE_DONE", 'X');
   ctx->shutdown_exchange();
+#ifdef BRIDGE_PHASE2_HOOKS
+  // The test host uses quick_exit. Flush CUPTI after the measurement barrier.
+  if (std::getenv("BRIDGE_NSYS_OUTPUT")) {
+    REQUIRE(cudaProfilerStop() == cudaSuccess);
+  }
+  // Flush buffered diagnostics only after all ranks have finished the timed window.
+  phase2_io::finish();
+  phase2_ops::finish();
+  phase2_ledger::finish();
+  phase2_nixl::finish();
+#endif
 }
