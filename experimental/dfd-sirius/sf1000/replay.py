@@ -99,6 +99,26 @@ def summary(path, cases):
     }
 
 
+def run_pairs(mode):
+    results = []
+    for r in [5] if mode == "fastest" else range(1, 6):
+        cases = orders[r - 1].split()
+        for engine in ["dfd", "native"] if r % 2 else ["native", "dfd"]:
+            label = f"m{r}-tuned-{engine}"
+            session(label, engine, cases)
+            row = dict(round=r, engine=engine, **summary(output / label, cases))
+            results.append(row)
+            log(row)
+            (output / "results.json").write_text(json.dumps(results, indent=2))
+    for e in ["native", "dfd"]:
+        totals = [r["suite_s"] for r in results if r["engine"] == e]
+        print(
+            e,
+            "median suite seconds" if len(totals) > 1 else "round 5 seconds",
+            statistics.median(totals),
+        )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["check", "fastest", "five"])
@@ -155,23 +175,7 @@ def main():
         )
     )
     verify_data()
-    results = []
-    for r in [5] if args.mode == "fastest" else range(1, 6):
-        cases = orders[r - 1].split()
-        for engine in ["dfd", "native"] if r % 2 else ["native", "dfd"]:
-            label = f"m{r}-tuned-{engine}"
-            session(label, engine, "tuned", cases)
-            row = dict(round=r, engine=engine, **summary(output / label, cases))
-            results.append(row)
-            log(row)
-            (output / "results.json").write_text(json.dumps(results, indent=2))
-    for e in ["native", "dfd"]:
-        totals = [r["suite_s"] for r in results if r["engine"] == e]
-        print(
-            e,
-            "median suite seconds" if len(totals) > 1 else "round 5 seconds",
-            statistics.median(totals),
-        )
+    run_pairs(args.mode)
 
 
 if __name__ == "__main__":
