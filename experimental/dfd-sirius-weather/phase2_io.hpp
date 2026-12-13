@@ -14,11 +14,13 @@
 
 namespace phase2_io {
 using ns = std::int64_t;
-inline bool enabled() noexcept {
+inline bool enabled() noexcept
+{
   static const bool on = std::getenv("BRIDGE_PHASE2") != nullptr;
   return on;
 }
-inline ns now() noexcept {
+inline ns now() noexcept
+{
   using namespace std::chrono;
   return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
 }
@@ -41,19 +43,27 @@ struct trace {
   std::deque<buffer> threads;
   std::atomic<bool> closed{false}, dropped{false};
 
-  buffer& attach() {
+  buffer& attach()
+  {
     std::lock_guard guard(mutex);
     return threads.emplace_back();
   }
 };
-inline trace& data() {
+inline trace& data()
+{
   static trace state;
   return state;
 }
 
-inline void record(const std::string& path, const char* kind, const char* detail,
-                   std::size_t offset = 0, std::size_t bytes = 0, std::int64_t result = 0,
-                   ns begin = 0, ns end = 0) noexcept {
+inline void record(const std::string& path,
+                   const char* kind,
+                   const char* detail,
+                   std::size_t offset  = 0,
+                   std::size_t bytes   = 0,
+                   std::int64_t result = 0,
+                   ns begin            = 0,
+                   ns end              = 0) noexcept
+{
   if (!enabled() || !path.ends_with(".parquet")) return;
   if (!end) end = now();
   try {
@@ -76,7 +86,8 @@ struct footer_scope {
   ~footer_scope() { footer = previous; }
 };
 inline const char* purpose() noexcept { return footer ? "metadata" : "demand"; }
-inline const char* group(const void* key, const char* set = nullptr) noexcept {
+inline const char* group(const void* key, const char* set = nullptr) noexcept
+{
   static std::mutex mutex;
   static std::unordered_map<const void*, const char*> tags;
   try {
@@ -94,20 +105,25 @@ inline const char* group(const void* key, const char* set = nullptr) noexcept {
 struct join {
   std::string path;
   const char* tag;
-  template<class T> explicit join(const T& obj)
-    : path(enabled() ? obj.object_path() : std::string{}), tag(purpose()) {}
+  template <class T>
+  explicit join(const T& obj) : path(enabled() ? obj.object_path() : std::string{}), tag(purpose())
+  {
+  }
 
-  template<class T> T get(std::future<T>& f) const {
+  template <class T>
+  T get(std::future<T>& f) const
+  {
     if (!enabled() || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
       return f.get();
     auto begin = now();
-    auto n = f.get();
+    auto n     = f.get();
     record(path, "wait", tag, 0, 0, 0, begin);
     return n;
   }
 };
 
-inline void finish() {
+inline void finish()
+{
   if (!enabled()) return;
   auto rank = std::getenv("SIRIUS_EXCHANGE_WORKER");
   if (!rank) throw std::runtime_error("missing SIRIUS_EXCHANGE_WORKER");
@@ -122,9 +138,8 @@ inline void finish() {
   for (auto& local : state.threads) {
     std::lock_guard lock(local.mutex);
     for (const auto& e : local.events) {
-      out << thread << '\t' << e.begin << '\t' << e.end << '\t' << e.kind << '\t'
-          << e.detail << '\t' << e.offset << '\t' << e.bytes << '\t' << e.result
-          << '\t' << e.path << '\n';
+      out << thread << '\t' << e.begin << '\t' << e.end << '\t' << e.kind << '\t' << e.detail
+          << '\t' << e.offset << '\t' << e.bytes << '\t' << e.result << '\t' << e.path << '\n';
     }
     ++thread;
   }

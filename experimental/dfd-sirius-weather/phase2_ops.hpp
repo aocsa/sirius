@@ -10,13 +10,14 @@
 #include <string_view>
 
 namespace phase2_ops {
-using tick = std::int64_t;
+using tick                = std::int64_t;
 inline const bool enabled = std::getenv("BRIDGE_PHASE2") != nullptr;
 inline tick now() noexcept
 {
   if (!enabled) return 0;
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
-           std::chrono::steady_clock::now().time_since_epoch()).count();
+           std::chrono::steady_clock::now().time_since_epoch())
+    .count();
 }
 
 // These hooks also run under engine locks and in noexcept callbacks. No allocations,
@@ -31,25 +32,31 @@ inline constexpr std::size_t capacity = 524288;
 inline event events[capacity]{};
 inline std::atomic<std::size_t> used{};
 
-inline void record(std::string_view name, tick begin, tick end,
-                   tick input = -1, tick output = -1,
-                   std::uint64_t id = 0, std::uint64_t task = 0) noexcept
+inline void record(std::string_view name,
+                   tick begin,
+                   tick end,
+                   tick input         = -1,
+                   tick output        = -1,
+                   std::uint64_t id   = 0,
+                   std::uint64_t task = 0) noexcept
 {
   if (!begin) return;
   auto i = used.fetch_add(1, std::memory_order_relaxed);
   if (i >= capacity) return;
-  auto& e = events[i];
-  e.begin = begin;
-  e.end = end;
-  e.input = input;
+  auto& e  = events[i];
+  e.begin  = begin;
+  e.end    = end;
+  e.input  = input;
   e.output = output;
-  e.id = id;
-  e.task = task;
+  e.id     = id;
+  e.task   = task;
   name.copy(e.name, sizeof(e.name) - 1);
   e.ready.store(true, std::memory_order_release);
 }
 
-inline void point(std::string_view name, std::uint64_t id, tick input = -1,
+inline void point(std::string_view name,
+                  std::uint64_t id,
+                  tick input  = -1,
                   tick output = -1) noexcept
 {
   auto t = now();
@@ -86,8 +93,8 @@ inline void finish()
     auto& e = events[i];
     if (!e.ready.load(std::memory_order_acquire))
       throw std::runtime_error("phase2 operator trace still active");
-    file << e.name << '\t' << e.begin << '\t' << e.end << '\t' << e.input << '\t'
-         << e.output << '\t' << e.id << '\t' << e.task << '\n';
+    file << e.name << '\t' << e.begin << '\t' << e.end << '\t' << e.input << '\t' << e.output
+         << '\t' << e.id << '\t' << e.task << '\n';
   }
   file.close();
 }

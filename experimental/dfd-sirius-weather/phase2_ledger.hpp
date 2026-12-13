@@ -13,7 +13,7 @@
 #include <string>
 
 namespace phase2_ledger {
-using U64 = std::uint64_t;
+using U64                 = std::uint64_t;
 inline const bool enabled = std::getenv("BRIDGE_LEDGER") != nullptr;
 
 // transport::send resolves optional numbers synchronously on the calling thread.
@@ -51,11 +51,11 @@ inline void layout(Key key, const sirius::exchange::batch_header& header, bool h
   std::lock_guard lock(mutex);
   auto& r = records[key];
   ++r.headers;
-  r.rows = header.rows;
-  r.logical = logical;
-  r.packed = header.stream_bytes;
+  r.rows         = header.rows;
+  r.logical      = logical;
+  r.packed       = header.stream_bytes;
   r.alignment_ok = aligned && cursor == header.stream_bytes;
-  r.tier = host ? "host" : "gpu";
+  r.tier         = host ? "host" : "gpu";
 }
 
 // Count actual posted writes / validated copy-ins, not frame capacities or
@@ -90,12 +90,12 @@ inline void finish()
          "\theaders\trows\ttier\tlogical\tpacked\talignment_ok\ttransfer\twrites\n";
   constexpr auto mask = (U64{1} << sirius::exchange::query_stream_bits) - 1;
   for (const auto& [k, r] : records) {
-    out << (k.send ? "send" : "receive") << '\t' << sirius::exchange::query_of(k.stream)
-        << '\t' << k.stream << '\t' << (k.stream & mask) << '\t' << k.sender << '\t'
-        << k.receiver << '\t' << (k.batch ? std::to_string(*k.batch) : "unresolved") << '\t'
-        << r.local_id << '\t' << r.counted << '\t' << r.bytes << '\t' << r.headers << '\t'
-        << r.rows << '\t' << r.tier << '\t' << r.logical << '\t' << r.packed << '\t'
-        << r.alignment_ok << '\t' << r.transfer << '\t' << r.writes << '\n';
+    out << (k.send ? "send" : "receive") << '\t' << sirius::exchange::query_of(k.stream) << '\t'
+        << k.stream << '\t' << (k.stream & mask) << '\t' << k.sender << '\t' << k.receiver << '\t'
+        << (k.batch ? std::to_string(*k.batch) : "unresolved") << '\t' << r.local_id << '\t'
+        << r.counted << '\t' << r.bytes << '\t' << r.headers << '\t' << r.rows << '\t' << r.tier
+        << '\t' << r.logical << '\t' << r.packed << '\t' << r.alignment_ok << '\t' << r.transfer
+        << '\t' << r.writes << '\n';
   }
   out.close();
 }

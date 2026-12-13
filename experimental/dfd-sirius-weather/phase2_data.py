@@ -10,7 +10,7 @@ import tempfile
 from tpch import BASE, filter_size
 from validate_datasets import DATA, check_manifest, check_replica, checksum
 
-OUT = Path("/tmp/dist/tpch-phase2")
+OUT = Path(os.environ.get("BRIDGE_PHASE2_DIR","/tmp/dist/tpch-phase2")).resolve()
 TIERS = {"ram": Path("/dev/shm"), "nfs": Path.home()}
 PREFIX = ".phase2-q12-"
 

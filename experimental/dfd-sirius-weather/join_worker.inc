@@ -56,13 +56,13 @@ void Work::build_joins(Frame& in, uint32_t rank)
       case 'Z': {
         check(stack.empty() && in.done() && plans.empty(), "scan control must be standalone");
         Measure count[] = {{AggregateFunction::count_star, 0, "rows_read"}};
-        auto partial = checked(input.aggregate(AggregatePhase::partial, {}, count));
+        auto partial    = checked(input.aggregate(AggregatePhase::partial, {}, count));
         Port edge{1, PartitionScheme::single, {}, {}, 1, 4, {{AggregateFunction::count_star}}};
         bindings.edge_ranks[1] = {0};
         plans.push_back(checked(Plan::from_root(checked(partial.exchange_sink(edge)))));
         if (rank == 0) {
           auto source = checked(PlanNode::exchange_source(partial.schema(), edge, 0));
-          auto rows = checked(source.aggregate(AggregatePhase::final, {}, count));
+          auto rows   = checked(source.aggregate(AggregatePhase::final, {}, count));
           plans.push_back(checked(Plan::from_root(checked(rows.output("result")))));
           validate_pair(plans.front(), plans.back());
           output = true;

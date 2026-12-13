@@ -2,6 +2,33 @@
 
 This single-host prototype supports the weather count and selected physical plans for TPC-H Q1, Q3, Q5, Q6 and Q12, not all SQL. DataFusion Distributed `59388009` plans once. Four separate Sirius `87e40c8c` processes execute the resulting fragments on GPUs 0–3. The SQL path never executes a DataFusion operator.
 
+## Phase 2 performance investigation
+
+See [the decision report](PHASE2.md) for measured throughput, paired latency, Q5 reconciliation and NIXL diagnostics. No changes to the upstream engine checkout or system settings are required. The opt-in worker build instruments private copies of the pinned sources and fails on mismatched hook sites.
+
+To reproduce on this host, first check quota and capacity for a private 29.74 GB replica on each of `/home/aocsa` and `/dev/shm`. Keep the existing NVMe data, manifests and references in place. Use fresh output roots; cleanup checks the two private directories' identities and removes only their recorded files.
+
+```bash
+export BRIDGE_BUILD=$(mktemp -d /dev/shm/phase2.XXXXXXXX)
+export BRIDGE_PHASE2_DIR=$(mktemp -d /tmp/dist/tpch-phase2.XXXXXXXX)
+py=/dev/shm/sirius-ab-v2.6x0QVtXo/src/.pixi/envs/default/bin/python
+mkdir "$BRIDGE_BUILD/baseline"
+BRIDGE_BUILD="$BRIDGE_BUILD/baseline" bash bridge.sh build
+BRIDGE_BUILD_PHASE2=1 bash bridge.sh build
+"$py" -B phase2_data.py prepare
+bash bridge.sh phase2 pilot
+bash bridge.sh phase2 storage
+python3 -B phase2_analysis.py "$BRIDGE_PHASE2_DIR" --groups pilot storage
+"$py" -B phase2_data.py cleanup
+bash bridge.sh phase2 confirm
+bash bridge.sh phase2 q5
+BRIDGE_NSYS_OUTPUT="$BRIDGE_PHASE2_DIR/trace-on" bash bridge.sh phase2 diagnostic --name trace-on --policy build
+BRIDGE_NSYS_OUTPUT="$BRIDGE_PHASE2_DIR/trace-off" bash bridge.sh phase2 diagnostic --name trace-off --policy off
+python3 -B phase2_analysis.py "$BRIDGE_PHASE2_DIR"
+```
+
+Inspect failures before continuing. The storage matrix alternates policies and rotates tiers; `--resume` skips previously verified trials only. The Q5 forensic run keeps `excluded.json` when byte counters differ, even if alignment fully explains the delta. Do not use an excluded trial to claim speedup. `phase2_analysis.py` rechecks saved trials without requiring the temporary datasets. For unit tests use `"$py" -B -m unittest test_phase2 test_joins`.
+
 ## Join experiments
 
 The multi-table inputs are **local NVMe** directories `/tmp/tpch/sf{10,100,1000}/<table>/*.parquet`, not the older `lineitem`-only data. They use DuckDB 2.0.1 `dbgen` with DECIMAL columns exported as DOUBLE. `validate_datasets.py` checks the eight tables, including hashes, key relationships, dates and byte identity with the earlier SF1000 `lineitem` copy. Full validation needs the original RAM copy. The normal trial gate checks the inventory, file sizes and mtimes against the previously validated manifest.

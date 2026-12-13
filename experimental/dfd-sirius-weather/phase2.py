@@ -3,7 +3,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import subprocess
 from time import monotonic_ns
 
 from join_reference import validate_result, TABLES
@@ -127,8 +126,8 @@ def campaign(args):
         for table in TABLES[12]:
             go(table,"sf10",scan=table)
     elif args.group == "storage":
-        # Client-cold screens where possible. A second screen serves as
-        # warm-up for the matched pairs, not as a measured repetition.
+        # Client-cold screens where possible. The separate warm-up below
+        # and both scan controls stay outside the paired statistics.
         for p in POLICIES:
             for tier in TIERS:
                 go(f"{tier}-screen-{p}",tier=tier,policy=p,screen=True)
