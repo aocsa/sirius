@@ -57,3 +57,16 @@ async fn q1_carries_sum_and_count_per_average() -> Result<()> {
     assert_eq!(final_inputs, [2,3,4,5,6,8,10,12]);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires DFD_SF1"]
+async fn q6_gathers_only_scalar_sum_states() -> Result<()> {
+    let ops = lineitem(6).await?;
+    let edges = exchanges(&ops);
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].scheme(), Scheme::Gather);
+    assert_eq!(edges[0].states.len(), 1);
+    assert_eq!(edges[0].states[0].function(), Function::Sum);
+    assert!(matches!(&ops[ops.len()-2],Kind::Aggregate(a) if a.groups.is_empty() && a.phase()==Phase::Final));
+    Ok(())
+}
