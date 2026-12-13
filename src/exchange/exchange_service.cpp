@@ -387,6 +387,7 @@ void exchange_service::forget_range(distributed_query_id first, distributed_quer
       t->second.sent_batches,
       static_cast<double>(t->second.received_bytes) / 1e9,
       t->second.received_batches);
+    _retired_sent_bytes += t->second.sent_bytes;
     t = _traffic.erase(t);
   }
   if (_transport) { _transport->forget(first, last); }

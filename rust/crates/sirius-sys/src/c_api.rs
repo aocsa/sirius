@@ -68,6 +68,42 @@ pub struct SiriusPlan {
 }
 pub use SiriusPlan as sirius_plan;
 
+macro_rules! opaque {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[repr(C)]
+        pub struct $name {
+            _private: [u8; 0],
+            _marker: PhantomData<(*mut u8, PhantomPinned)>,
+        }
+    };
+}
+
+opaque!(
+    /// Opaque engine session.
+    SiriusSession
+);
+opaque!(
+    /// Opaque prepared execution.
+    SiriusExecution
+);
+opaque!(
+    /// Opaque independently owned cancellation handle.
+    SiriusCancellation
+);
+opaque!(
+    /// Opaque materialized result.
+    SiriusResult
+);
+opaque!(
+    /// Forward declaration only. Supply real Arrow C Stream Interface storage.
+    ArrowArrayStream
+);
+pub use SiriusCancellation as sirius_cancellation;
+pub use SiriusExecution as sirius_execution;
+pub use SiriusResult as sirius_result;
+pub use SiriusSession as sirius_session;
+
 #[allow(non_camel_case_types)]
 mod generated {
     include!("generated.rs");
@@ -123,6 +159,12 @@ pub use generated::{
     sirius_plan_sort, sirius_plan_top_n, sirius_port, sirius_scan_split, sirius_schema_create,
     sirius_schema_field, sirius_schema_field_count, sirius_schema_release, sirius_schema_retain,
     sirius_sort_key, sirius_status,
+};
+pub use generated::{
+    sirius_cancellation_cancel, sirius_cancellation_destroy, sirius_edge_binding,
+    sirius_execution_cancellation, sirius_execution_destroy, sirius_execution_wait,
+    sirius_result_destroy, sirius_result_export_arrow, sirius_session_destroy,
+    sirius_session_metrics, sirius_session_open, sirius_session_prepare,
 };
 
 /// Return the linked library's C ABI revision.

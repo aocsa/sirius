@@ -17,7 +17,7 @@ use sirius_sys::handles::plan as native;
 /// # Ok::<(), sirius::PlanError>(())
 /// ```
 #[derive(Debug, Clone)]
-pub struct Plan(BuilderPlan);
+pub struct Plan(pub(crate) BuilderPlan);
 
 impl From<BuilderPlan> for Plan {
     fn from(plan: BuilderPlan) -> Self {

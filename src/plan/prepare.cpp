@@ -224,9 +224,7 @@ const char* node_name(const sirius_plan_node& node)
 using refusal = std::optional<unsupported>;
 
 refusal refuse(const sirius_plan_node& node, std::string reason)
-{
-  return unsupported{node_name(node), std::move(reason)};
-}
+{ return unsupported{node_name(node), std::move(reason)}; }
 
 /// The exchange's number for the execution that @p id names: the FNV-1a 64 hash of its bytes,
 /// reduced to the numbers a stream id keeps. std::hash can differ between two builds, and every
@@ -253,9 +251,7 @@ refusal check_edge(const sirius_plan_node& node, const ir::port& port)
 }
 
 const char* build_side_name(sirius_join_build_side side)
-{
-  return side == SIRIUS_JOIN_BUILD_AUTO ? "AUTO" : "LEFT";
-}
+{ return side == SIRIUS_JOIN_BUILD_AUTO ? "AUTO" : "LEFT"; }
 
 /// The engine's type of a plan's hash join.
 duckdb::JoinType engine_join_type(sirius_join_type type)
@@ -1667,8 +1663,12 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
       throw sirius::invalid_input_exception(
         "prepare: plans with ports need the id of their execution");
     }
-    result.spec.edges =
-      exec::exchange_edges{bindings.service, exchange_query(bindings.execution_id)};
+    if (bindings.exchange_number >= exchange::distributed_query_limit) {
+      throw sirius::invalid_input_exception("prepare: exchange query number is out of range");
+    }
+    auto query        = bindings.exchange_number != 0 ? bindings.exchange_number
+                                                      : exchange_query(bindings.execution_id);
+    result.spec.edges = exec::exchange_edges{bindings.service, query};
   }
   auto edges = result.spec.edges.value_or(exec::exchange_edges{});
   // The spec outlives the caller's plan handles.
@@ -1686,11 +1686,11 @@ std::variant<prepared, unsupported> prepare(std::span<const sirius_plan* const> 
       auto& shared   = build.shared.at(*id);
       auto types     = tree->types;
       auto cte       = duckdb::make_uniq<op::sirius_physical_cte>("edge " + std::to_string(*id),
-                                                            *id,
-                                                            std::move(types),
-                                                            std::move(shared.definition),
-                                                            std::move(tree),
-                                                            0);
+                                                                  *id,
+                                                                  std::move(types),
+                                                                  std::move(shared.definition),
+                                                                  std::move(tree),
+                                                                  0);
       cte->cte_scans = std::move(shared.scans);
       tree           = std::move(cte);
     }

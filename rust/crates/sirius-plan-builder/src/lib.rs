@@ -1,11 +1,11 @@
 #![warn(missing_docs)]
 #![doc(test(attr(forbid(unsafe_code))))]
-//! Construct and inspect immutable plans for Parquet scans and filters.
+//! Construct and inspect immutable physical plans, including distributed fragments.
 //!
-//! Supply the source schema, build expressions from a scan's columns, then finish
+//! Supply a source schema, build expressions from each operator's columns, then finish
 //! the plan with [`Plan::from_root`]. Construction requires no file or network access and no GPU.
-//! It checks types and input scopes. Opening the source and checking engine
-//! support belong to preparation.
+//! It checks types, input scopes and local operator contracts. Opening the source,
+//! matching ports across fragments and checking engine support belong to preparation.
 //!
 //! The public `sirius` crate re-exports these builder types. The examples use that
 //! import path. If you depend on this crate directly, use `sirius_plan_builder` instead.
@@ -15,6 +15,14 @@ use sirius_sys::{
     handles::{self, plan as native},
 };
 use std::path::Path;
+
+mod exchange;
+mod expressions;
+mod operators;
+
+pub use exchange::{AggregateState, FilterWait, PartitionScheme, Port};
+pub use native::{FilterMerge, ScanSplit, SortKey};
+pub use operators::{AggregateFunction, AggregatePhase, Measure, NamedExpression};
 
 /// An error from plan construction or inspection. Errors own their diagnostic text
 /// and can be sent or shared between threads. Match the variant to handle a category
@@ -108,8 +116,8 @@ impl From<handles::Error> for PlanError {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Schema(native::Schema);
-/// One physical operator with an output schema and its inputs. Build a scan first,
-/// then attach filters. Each node owns the inputs it needs. Clones share the same
+/// One physical operator with an output schema and its inputs. Start with a scan
+/// or an exchange source. Each node owns the inputs it needs. Clones share the same
 /// operator and can be used to construct plans concurrently across threads.
 ///
 /// # Examples
@@ -186,12 +194,24 @@ pub enum DataType {
     Boolean = ffi::SIRIUS_TYPE_BOOLEAN,
     /// A signed 64-bit integer.
     Int64 = ffi::SIRIUS_TYPE_INT64,
+    /// A signed 32-bit integer.
+    Int32 = ffi::SIRIUS_TYPE_INT32,
+    /// A double-precision floating-point number.
+    Float64 = ffi::SIRIUS_TYPE_FLOAT64,
+    /// A calendar date as days since 1970-01-01.
+    Date32 = ffi::SIRIUS_TYPE_DATE32,
+    /// A variable-length UTF-8 string.
+    String = ffi::SIRIUS_TYPE_STRING,
 }
 impl DataType {
     fn from_native(value: u32) -> Self {
         match value {
             ffi::SIRIUS_TYPE_BOOLEAN => Self::Boolean,
             ffi::SIRIUS_TYPE_INT64 => Self::Int64,
+            ffi::SIRIUS_TYPE_INT32 => Self::Int32,
+            ffi::SIRIUS_TYPE_FLOAT64 => Self::Float64,
+            ffi::SIRIUS_TYPE_DATE32 => Self::Date32,
+            ffi::SIRIUS_TYPE_STRING => Self::String,
             _ => unreachable!("unexpected type in a plan constructed by these bindings"),
         }
     }
@@ -335,6 +355,30 @@ pub enum PlanNodeKind {
     ParquetScan,
     /// A predicate applied to one input node.
     Filter,
+    /// A scan of byte ranges in local Parquet files.
+    ParquetSplitScan,
+    /// Named scalar expressions evaluated per input row.
+    Project,
+    /// A grouped or global aggregation.
+    Aggregate,
+    /// A terminal sending rows to an exchange.
+    ExchangeSink,
+    /// A leaf receiving an exchange partition.
+    ExchangeSource,
+    /// A terminal returning a named result.
+    Output,
+    /// An ordering of all input rows.
+    Sort,
+    /// A limited ordering of input rows.
+    TopN,
+    /// A hash join of two inputs.
+    HashJoin,
+    /// A nested-loop join of two inputs.
+    NestedLoopJoin,
+    /// A runtime filter producer.
+    RuntimeFilterSink,
+    /// A runtime filter consumer.
+    RuntimeFilterSource,
 }
 
 impl PlanNode {
@@ -478,10 +522,22 @@ impl PlanNode {
         match self.0.kind() {
             ffi::SIRIUS_NODE_PARQUET_SCAN => PlanNodeKind::ParquetScan,
             ffi::SIRIUS_NODE_FILTER => PlanNodeKind::Filter,
+            ffi::SIRIUS_NODE_PARQUET_SPLIT_SCAN => PlanNodeKind::ParquetSplitScan,
+            ffi::SIRIUS_NODE_PROJECT => PlanNodeKind::Project,
+            ffi::SIRIUS_NODE_AGGREGATE => PlanNodeKind::Aggregate,
+            ffi::SIRIUS_NODE_EXCHANGE_SINK => PlanNodeKind::ExchangeSink,
+            ffi::SIRIUS_NODE_EXCHANGE_SOURCE => PlanNodeKind::ExchangeSource,
+            ffi::SIRIUS_NODE_OUTPUT => PlanNodeKind::Output,
+            ffi::SIRIUS_NODE_SORT => PlanNodeKind::Sort,
+            ffi::SIRIUS_NODE_TOP_N => PlanNodeKind::TopN,
+            ffi::SIRIUS_NODE_HASH_JOIN => PlanNodeKind::HashJoin,
+            ffi::SIRIUS_NODE_NESTED_LOOP_JOIN => PlanNodeKind::NestedLoopJoin,
+            ffi::SIRIUS_NODE_RUNTIME_FILTER_SINK => PlanNodeKind::RuntimeFilterSink,
+            ffi::SIRIUS_NODE_RUNTIME_FILTER_SOURCE => PlanNodeKind::RuntimeFilterSource,
             _ => unreachable!("unexpected node in a plan constructed by these bindings"),
         }
     }
-    /// Return an owning reference to the input of a filter. A scan has no input.
+    /// Retain the input, or the left input of a join. Scans and exchange sources have none.
     /// The returned node can outlive this one.
     ///
     /// # Examples
@@ -526,8 +582,8 @@ impl PlanNode {
 }
 
 /// SQL comparison operator for [`Expression::compare`]. Both operands must have
-/// the same type. Boolean operands support equality and inequality. Signed integers
-/// support all six operators. Safe to send and share.
+/// the same type. Boolean operands support equality and inequality. Other types
+/// support all six operators, with strings ordered by bytes. Safe to send and share.
 ///
 /// # Examples
 ///
@@ -690,6 +746,11 @@ impl From<native::Plan> for Plan {
 }
 
 impl Plan {
+    /// Borrow the owning native plan handle without transferring or cloning it.
+    pub fn native_plan(&self) -> &native::Plan {
+        &self.0
+    }
+
     /// Transfer this owning native reference to the caller. The caller must release it
     /// with `sirius_plan_release` exactly once.
     #[doc(hidden)]

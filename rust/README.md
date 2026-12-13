@@ -5,7 +5,7 @@ Crates for driving [Sirius](https://github.com/sirius-db/sirius) from Rust.
 | Crate | Role |
 |-------|------|
 | [`sirius-sys`](crates/sirius-sys) | Raw C ABI declarations, owning handles, and native library linking. |
-| [`sirius`](crates/sirius) | Public Rust API for configuration and physical plan construction. |
+| [`sirius`](crates/sirius) | Configuration, physical plan construction and fused typed execution. |
 | [`sirius-plan-builder`](crates/sirius-plan-builder) | Safe bindings for constructing and inspecting physical plans. |
 | [`sirius-substrait`](crates/sirius-substrait) | Translates binary Substrait plans into Sirius physical plans. |
 | [`sirius-ffi`](crates/sirius-ffi) | Existing C++ FFI bridge, execution wrappers, and object-store bindings. |
@@ -25,6 +25,36 @@ Construction checks expression types and scopes without opening the file or init
 The C++ wrapper and the Rust builder call the same C plan functions, implemented in
 `src/c_api/plan.cpp`. The same native object files supply the shared library,
 the static support archive, and the standalone builder tests.
+
+## Typed execution
+
+The [embedded example](crates/sirius/examples/execute.rs) scans the same
+Parquet file twice with one engine, without a coordinator or IPC. From `rust/`,
+with a one-GPU configuration and a nullable `id: Int64` column:
+
+```sh
+export SIRIUS_BUILD_DIR=/path/to/install/lib
+export LD_LIBRARY_PATH="$SIRIUS_BUILD_DIR:${LD_LIBRARY_PATH:-}"
+CUDA_VISIBLE_DEVICES=0 cargo run --locked -p sirius --example execute -- data.parquet sirius.yaml
+```
+
+`Session::open` owns the engine, registered connection and optional fixed
+exchange. Use one owner thread and one session per process. To run distributed
+plans, open all ranks concurrently with the same ordered peer addresses. Pin
+each process to its GPU before startup. Only the host coordinates admission:
+prepare the local plans on **every** rank before calling `wait` concurrently.
+Assign the same increasing number from `1..2^44` to the query on every rank;
+do not reuse numbers after failure. An edge maps partition indices to ranks.
+
+`prepare` retains immutable plans and opens one transaction. Dropping an
+unfinished execution abandons it. `wait` consumes the execution, starts the
+fused fragment and blocks until completion. Use the independent cancellation
+handle from another thread, or set a finite timeout. An output rank returns
+an owned reader over a **materialized** Arrow result; other ranks return
+`None`. This API does not schedule retries or provide live streaming.
+After an uncertain peer failure, discard the group and start new processes.
+The [C contract](../include/sirius-c/execution.h) specifies the corresponding
+ownership and Arrow release rules.
 
 ## Substrait consumer
 
