@@ -91,3 +91,17 @@ async fn q3_truncates_only_complete_groups_then_merges_top_ten() -> Result<()> {
     assert_eq!(e.scheme(),Scheme::Gather);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires DFD_TPCH and DFD_JOIN_REFS"]
+async fn q5_broadcasts_three_build_sides_and_hashes_group_states() -> Result<()> {
+    let ops=joins(5,0).await?;
+    let edges=exchanges(&ops);
+    assert_eq!(ops.iter().filter(|op| matches!(op,Kind::Join(_))).count(),5);
+    assert_eq!(edges.iter().filter(|e|e.scheme()==Scheme::Broadcast).count(),3);
+    let group=edges[edges.len()-2];
+    assert_eq!(group.scheme(),Scheme::Hash);
+    assert_eq!(group.states[0].function(),Function::Sum);
+    assert_eq!(edges.last().unwrap().scheme(),Scheme::Gather);
+    Ok(())
+}
