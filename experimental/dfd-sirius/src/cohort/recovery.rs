@@ -156,7 +156,10 @@ impl Cohort {
                 .cloned()
                 .enumerate()
                 .map(|(rank, mut c)| async move {
-                    let mut stream = c.execute(rpc(cohort.ticket(rank), QUERY)).await?.into_inner();
+                    let mut stream = c
+                        .execute(rpc(cohort.ticket(rank), QUERY))
+                        .await?
+                        .into_inner();
                     assert!(!stream.message().await?.unwrap().finished);
                     assert!(stream.message().await?.unwrap().finished);
                     Ok::<_, anyhow::Error>(())
