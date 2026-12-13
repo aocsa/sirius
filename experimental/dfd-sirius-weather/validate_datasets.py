@@ -102,6 +102,33 @@ def check_manifest(root, manifest_path):
     return data
 
 
+def check_replica(root, source, pinned=None):
+    """Verify the restricted Q12 replica, never relax the source inventory."""
+    root = Path(root).resolve()
+    tables = {"lineitem", "orders"}
+    require(source["validated"] and source["sf"] == 100, "expected validated SF100")
+    require(root != Path(source["root"]).resolve(), "replica is source")
+    require({p.name for p in root.iterdir()} == tables, "unexpected replica tables")
+    result = {}
+    for table in sorted(tables):
+        folder = root / table
+        require(folder.is_dir() and not folder.is_symlink(), "invalid replica directory")
+        expected = {f["path"]: f for f in source["files"] if f["path"].startswith(table + "/")}
+        require({f"{table}/{p.name}" for p in folder.iterdir()} == expected.keys(),
+                f"incomplete replica {folder}")
+        for rel, entry in expected.items():
+            path = root / rel
+            require(path.is_file() and not path.is_symlink(), f"invalid file {rel}")
+            st = path.stat()
+            require(st.st_size == entry["size"], f"bad size {rel}")
+            result[rel] = [st.st_size, st.st_mtime_ns, st.st_ino]
+            if pinned is None:
+                require(checksum(path, False) == entry["sha256"], f"checksum mismatch {rel}")
+    if pinned is not None:
+        require(result == pinned, f"stale replica {root}")
+    return result
+
+
 def checksum(path, compare):
     digest = hashlib.sha256()
     with path.open("rb") as src, (

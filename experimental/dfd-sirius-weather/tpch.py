@@ -1,5 +1,6 @@
 """Cold four-process comparison. Only validated results enter the timing summary."""
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -18,6 +19,30 @@ VARIANTS = {
     3: ["native", "both-hash", "customer-copy", "orders-copy", "regroup", "gather-all"],
     5: ["native", "supplier-hash", "supplier-copy", "asia-hash", "asia-copy", "asia-wide", "asia-gather"],
 }
+
+
+def filter_size(root, sql, manifest, cache, *, require_pinned=False):
+    """Size Q12 once per predicate/data hash, never by scanning a timed replica."""
+    _, rest = sql.split("o_orderkey = l_orderkey")
+    predicate, _ = rest.split("GROUP BY")
+    signature = hashlib.sha256(json.dumps([predicate, [
+        (f["path"], f["sha256"]) for f in manifest["files"] if f["path"].startswith("lineitem/")
+    ]], sort_keys=True).encode()).hexdigest()
+    if cache is not None and cache.exists():
+        saved = json.loads(cache.read_text())
+        if saved["signature"] == signature and isinstance(saved["rows"], int) and saved["rows"] > 0:
+            return saved["rows"]
+        raise ValueError(f"stale Q12 sizing reference: {cache}")
+    if require_pinned:
+        raise ValueError("run the sizing step before timing")
+    with duckdb.connect(config={"threads": 32}) as db:
+        db.read_parquet(str(root/"lineitem/*.parquet")).create_view("lineitem")
+        rows = db.execute("SELECT count(*) FROM lineitem WHERE true "+predicate).fetchall()[0][0]
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with cache.open("x") as out:
+            json.dump(dict(signature=signature, predicate=predicate, rows=rows), out, indent=2)
+    return rows
 
 
 def preflight(q, strategy, policy, root, rows, build_rows, previous):
@@ -60,12 +85,8 @@ def join_trials(args):
             raise ValueError(f"missing reference: {reference}")
         build_rows = 0
         if q == 12:
-            # Untimed sizing for the global filter, not partial join results.
-            with duckdb.connect(config={"threads": 32}) as db:
-                db.read_parquet(str(root/"lineitem/*.parquet")).create_view("lineitem")
-                _, rest = sql.split("o_orderkey = l_orderkey")
-                predicate, _ = rest.split("GROUP BY")
-                build_rows = db.execute("SELECT count(*) FROM lineitem WHERE true "+predicate).fetchall()[0][0]
+            build_rows = filter_size(root, sql, {"files": []} if fixture else manifest,
+                                     None if fixture else BASE/"sizes"/f"{root.name}.json")
         for strategy in args.variants or VARIANTS[q]:
             if strategy not in VARIANTS[q]:
                 raise ValueError(f"unsupported Q{q} strategy {strategy}")
