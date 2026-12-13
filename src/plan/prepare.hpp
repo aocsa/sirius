@@ -40,6 +40,9 @@ struct execution_bindings {
   /// exec::fragment_spec::group). Its id is the host's. Unset: the fragment is admitted alone,
   /// and its owner ends the execution on the exchange (exchange::end_query()).
   std::optional<exec::group_membership> group;
+  /// A persistent host assigns the same increasing number on all ranks. Zero
+  /// preserves the legacy mapping for callers that only supply an opaque id.
+  std::uint64_t exchange_number = 0;
 };
 
 /// A node the engine cannot run, and why.

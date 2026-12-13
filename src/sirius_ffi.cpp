@@ -46,6 +46,7 @@
 #include "parquet_extension.hpp"              // duckdb::ParquetExtension
 #include "planner/substrait_scan_ranges.hpp"  // sirius::planner::scan_byte_ranges_state
 #include "planner/unsupported_optimizers.hpp"
+#include "registered_engine.hpp"
 #include "sirius/ffi.hpp"
 #include "sirius_config.hpp"   // sirius::sirius_config
 #include "sirius_context.hpp"  // duckdb::SiriusContext
@@ -307,68 +308,70 @@ void in_transaction(std::mutex& serial, duckdb::Connection& conn, Body&& body)
 
 }  // namespace
 
-// PIMPL: holds the engine + embedded DuckDB using DuckDB's own smart pointers
-// (duckdb::shared_ptr, so the SiriusContext can register as a ClientContextState).
-struct Context::Impl {
-  duckdb::shared_ptr<duckdb::SiriusContext> context;
-  duckdb::unique_ptr<duckdb::DuckDB> db;
-  duckdb::unique_ptr<duckdb::Connection> conn;
+struct Context::Impl : registered_engine {
   // Serializes transactions on `conn`; see in_transaction().
   std::mutex conn_mutex;
   // The published scope set. An execution captures the current set when its binding begins,
   // inside the connection transaction; object-store I/O routing is not implemented here. No
   // registry lock is held while conn_mutex is taken.
   sirius::object_store_scope::registry object_store;
-
-  void bring_up(const sirius::parsed_sirius_config& config)
-  {
-    install_log_sink_from_env();
-    context = duckdb::make_shared_ptr<duckdb::SiriusContext>();
-    context->initialize(config);
-
-    // Substrait lowering uses core functions and resolves local_files reads to parquet_scan.
-    db = duckdb::make_uniq<duckdb::DuckDB>(nullptr);
-    db->LoadStaticExtension<duckdb::CoreFunctionsExtension>();
-    db->LoadStaticExtension<duckdb::ParquetExtension>();
-    // Cache parquet footers across binds. The Substrait consumer builds the plan through the
-    // Relation API, which re-binds the whole subtree at every level, so a read of one file is
-    // bound once per operator above it; with the cache off each bind re-parses the footer and
-    // re-derives the column statistics (~0.5 s per bind for a 25 GB, 5k-row-group TPC-H SF100
-    // lineitem: Q21 spent 10 s lowering against 4.6 s executing). Set the option at the
-    // database level so every connection on this private DuckDB instance inherits it.
-    // This DuckDB instance is private to the engine, and the cache validates file mtimes.
-    duckdb::DBConfig::GetConfig(*db->instance)
-      .SetOptionByName("parquet_metadata_cache", duckdb::Value::BOOLEAN(true));
-    conn = duckdb::make_uniq<duckdb::Connection>(*db);
-    // Register the engine on the connection and disable DuckDB optimizer rewrites this
-    // no-fallback FFI path cannot safely execute.
-    auto& client = *conn->context;
-    client.registered_state->Insert(kSiriusStateKey, context);
-    // Per-connection Sirius state (guard depths, capture bookkeeping) for the
-    // embedded connection, mirroring OnConnectionOpened on the transparent path.
-    client.registered_state->Insert("sirius_connection_state",
-                                    duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
-
-    // Fragment bind path: register catalog + sirius_stream_source before any plan binds.
-    client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
-                                    duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
-    sirius::exec::register_stream_source_function(*db->instance);
-    duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
-      client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
-    auto& disabled = duckdb::DBConfig::GetConfig(client).options.disabled_optimizers;
-    disabled.insert(duckdb::OptimizerType::IN_CLAUSE);
-    disabled.insert(duckdb::OptimizerType::COMPRESSED_MATERIALIZATION);
-    disabled.insert(sirius::planner::unsupported_optimizers.begin(),
-                    sirius::planner::unsupported_optimizers.end());
-    // Keep this FFI-only restriction until its no-fallback execution path has
-    // dedicated GPU_VALUES coverage.
-    disabled.insert(duckdb::OptimizerType::STATISTICS_PROPAGATION);
-    disabled.insert(duckdb::OptimizerType::COLUMN_LIFETIME);
-    // Rewrites an ORDER BY ... LIMIT parquet scan into a semi-join on virtual
-    // file_index/file_row_number columns the GPU scan drops.
-    disabled.insert(duckdb::OptimizerType::LATE_MATERIALIZATION);
-  }
 };
+
+registered_engine::~registered_engine()
+{
+  // Materialized Arrow streams retain the DuckDB client for conversion, but
+  // must not keep the GPU engine or its peer listeners alive.
+  if (conn) { conn->context->registered_state->Remove(kSiriusStateKey); }
+}
+
+void registered_engine::bring_up(const sirius::parsed_sirius_config& config)
+{
+  install_log_sink_from_env();
+  context = duckdb::make_shared_ptr<duckdb::SiriusContext>();
+  context->initialize(config);
+
+  // Substrait lowering uses core functions and resolves local_files reads to parquet_scan.
+  db = duckdb::make_uniq<duckdb::DuckDB>(nullptr);
+  db->LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+  db->LoadStaticExtension<duckdb::ParquetExtension>();
+  // Cache parquet footers across binds. The Substrait consumer builds the plan through the
+  // Relation API, which re-binds the whole subtree at every level, so a read of one file is
+  // bound once per operator above it; with the cache off each bind re-parses the footer and
+  // re-derives the column statistics (~0.5 s per bind for a 25 GB, 5k-row-group TPC-H SF100
+  // lineitem: Q21 spent 10 s lowering against 4.6 s executing). Set the option at the
+  // database level so every connection on this private DuckDB instance inherits it.
+  // This DuckDB instance is private to the engine, and the cache validates file mtimes.
+  duckdb::DBConfig::GetConfig(*db->instance)
+    .SetOptionByName("parquet_metadata_cache", duckdb::Value::BOOLEAN(true));
+  conn = duckdb::make_uniq<duckdb::Connection>(*db);
+  // Register the engine on the connection and disable DuckDB optimizer rewrites this
+  // no-fallback FFI path cannot safely execute.
+  auto& client = *conn->context;
+  client.registered_state->Insert(kSiriusStateKey, context);
+  // Per-connection Sirius state (guard depths, capture bookkeeping) for the
+  // embedded connection, mirroring OnConnectionOpened on the transparent path.
+  client.registered_state->Insert("sirius_connection_state",
+                                  duckdb::make_shared_ptr<duckdb::SiriusConnectionState>());
+
+  // Fragment bind path: register catalog + sirius_stream_source before any plan binds.
+  client.registered_state->Insert(sirius::exec::stream_bind_catalog::kStateKey,
+                                  duckdb::make_shared_ptr<sirius::exec::stream_bind_catalog>());
+  sirius::exec::register_stream_source_function(*db->instance);
+  duckdb::Settings::Set<duckdb::EnableOptimizerSetting>(
+    client, duckdb::SetScope::LOCAL, duckdb::Value::BOOLEAN(true));
+  auto& disabled = duckdb::DBConfig::GetConfig(client).options.disabled_optimizers;
+  disabled.insert(duckdb::OptimizerType::IN_CLAUSE);
+  disabled.insert(duckdb::OptimizerType::COMPRESSED_MATERIALIZATION);
+  disabled.insert(sirius::planner::unsupported_optimizers.begin(),
+                  sirius::planner::unsupported_optimizers.end());
+  // Keep this FFI-only restriction until its no-fallback execution path has
+  // dedicated GPU_VALUES coverage.
+  disabled.insert(duckdb::OptimizerType::STATISTICS_PROPAGATION);
+  disabled.insert(duckdb::OptimizerType::COLUMN_LIFETIME);
+  // Rewrites an ORDER BY ... LIMIT parquet scan into a semi-join on virtual
+  // file_index/file_row_number columns the GPU scan drops.
+  disabled.insert(duckdb::OptimizerType::LATE_MATERIALIZATION);
+}
 
 Context::Context() : impl_(std::make_unique<Impl>())
 {

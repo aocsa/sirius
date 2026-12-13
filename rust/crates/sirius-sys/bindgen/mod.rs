@@ -24,8 +24,13 @@ pub fn run(manifest: &Path) {
         .allowlist_var("SIRIUS_.*")
         // Preserve the handwritten opaque handles' thread-safety and pinning markers.
         .blocklist_type("sirius_(context_config|context_config_builder|error|schema|expression|plan_node|plan)")
+        .blocklist_type("sirius_(session|execution|cancellation|result)")
+        .blocklist_type("ArrowArrayStream")
         .raw_line(
             "use super::{sirius_context_config, sirius_context_config_builder, sirius_error, sirius_schema, sirius_expression, sirius_plan_node, sirius_plan};",
+        )
+        .raw_line(
+            "use super::{sirius_session, sirius_execution, sirius_cancellation, sirius_result, ArrowArrayStream};",
         )
         .derive_copy(false)
         .derive_debug(false)

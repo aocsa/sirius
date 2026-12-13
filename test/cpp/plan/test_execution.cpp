@@ -165,15 +165,11 @@ std::vector<std::vector<duckdb::Value>> run_execution(
 }
 
 sirius::Plan sending(const sirius::PlanNode& rows, const sirius::Port& port)
-{
-  return sirius::Plan::from_root(rows.exchange_sink(port).value()).value();
-}
+{ return sirius::Plan::from_root(rows.exchange_sink(port).value()).value(); }
 
 /// The one partition of the edge of @p port, whose rows have @p schema.
 sirius::PlanNode reading(const sirius::Schema& schema, const sirius::Port& port)
-{
-  return sirius::PlanNode::exchange_source(schema, port, 0).value();
-}
+{ return sirius::PlanNode::exchange_source(schema, port, 0).value(); }
 
 /// The plans of query 1 on one process: the scan with the partial aggregates, hashed on the
 /// keys to the final aggregates, gathered to the sort that has the result.
@@ -370,6 +366,27 @@ TEST_CASE("an execution does not compare the ends of an edge that another proces
     CHECK_FALSE(reads.complete().has_value());
   }
   con.Rollback();
+}
+
+TEST_CASE("persistent ranks retire consecutive exchange numbers", "[plan][execution]")
+{
+  auto con = engine_connection();
+  loopback_workers ranks(1, gpu_of(con));
+  auto& service            = *ranks.all[0].service;
+  auto plans               = q6_plans({share_of(tpch().lineitem(), 0, 1)});
+  auto bindings            = bindings_of(ranks, "repeated opaque id", {1});
+  bindings.exchange_number = 1;
+  REQUIRE(query_of(plans, bindings) == 1);
+  for (uint64_t id = 1; id <= 8192; ++id) {
+    REQUIRE_FALSE(service.has_retired(id));
+    service.forget(id);
+    REQUIRE(service.has_retired(id));
+  }
+  bindings.exchange_number = 8193;
+  REQUIRE(query_of(plans, bindings) == 8193);
+  REQUIRE_FALSE(service.has_retired(8193));
+  bindings.exchange_number = uint64_t{1} << 44;
+  CHECK_THROWS_AS(query_of(plans, bindings), sirius::invalid_input_exception);
 }
 
 TEST_CASE("an execution ends on the exchange when its run is over", "[plan][execution]")
@@ -647,10 +664,10 @@ TEST_CASE("a runtime filter whose other end is in another plan is unsupported in
   using namespace sirius;
   // The join's plan builds filter 1 from the part keys it reads on edge 1, for the scan of
   // lineitem in the plan that sends on edge 2.
-  auto const parts = keys_of("part", tpch().part(), "p_partkey");
-  auto const lines = keys_of("lineitem", tpch().lineitem(), "l_partkey")
-                       .runtime_filter_source(1, 0, FilterWait::build)
-                       .value();
+  auto const parts  = keys_of("part", tpch().part(), "p_partkey");
+  auto const lines  = keys_of("lineitem", tpch().lineitem(), "l_partkey")
+                        .runtime_filter_source(1, 0, FilterWait::build)
+                        .value();
   std::size_t key[] = {0};
   std::vector<Plan> plans;
   plans.push_back(sending(parts, Port{1}));

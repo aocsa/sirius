@@ -1,11 +1,12 @@
 // Copyright 2026, Sirius Contributors. SPDX-License-Identifier: Apache-2.0
 #include "c_api/config_internal.hpp"
 #include "c_api/error_internal.hpp"
-#include "sirius_context.hpp"
+#include "registered_engine.hpp"
 
 #include <sirius-c/context/context.h>
 
 struct sirius_context {
+  sirius::ffi::engine_lease lease;
   duckdb::SiriusContext engine;
 };
 

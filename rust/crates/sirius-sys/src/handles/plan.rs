@@ -5,6 +5,23 @@ use super::{Error, checked, factory};
 use crate::c_api;
 use std::{ffi::CStr, ptr::NonNull};
 
+mod exchange;
+mod expressions;
+mod operators;
+
+pub use exchange::{FilterMerge, Port};
+pub use operators::{Measure, NamedExpression, ScanSplit, SortKey};
+
+fn descriptors<T>(items: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, Error> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(items.len()).map_err(|_| Error {
+        status: c_api::SIRIUS_ALLOCATION_FAILURE,
+        message: String::new(),
+    })?;
+    result.extend(items);
+    Ok(result)
+}
+
 immutable_handle!(
     /// An owning reference to an immutable ordered field schema. Safe to send and share.
     #[derive(Debug)]
@@ -55,19 +72,12 @@ pub struct Field<'a> {
 impl Schema {
     /// Copy borrowed descriptors into an owned schema.
     pub fn new<'a>(fields: impl ExactSizeIterator<Item = Field<'a>>) -> Result<Self, Error> {
-        let mut descriptors = Vec::new();
-        descriptors
-            .try_reserve_exact(fields.len())
-            .map_err(|_| Error {
-                status: c_api::SIRIUS_ALLOCATION_FAILURE,
-                message: String::new(),
-            })?;
-        descriptors.extend(fields.map(|f| c_api::sirius_field {
+        let descriptors = descriptors(fields.map(|f| c_api::sirius_field {
             name: f.name.as_ptr().cast(),
             name_size: f.name.len(),
             type_: f.data_type,
             nullable: f.nullable.into(),
-        }));
+        }))?;
         // SAFETY: descriptors and borrowed names remain readable throughout the call.
         factory(|out, err| unsafe {
             c_api::sirius_schema_create(descriptors.as_ptr(), descriptors.len(), out, err)

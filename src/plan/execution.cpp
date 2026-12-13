@@ -85,7 +85,10 @@ execution::~execution()
   // A fragment that never ran still reads its edges: it lets go of them before they end.
   _alone.clear();
   _fragment.reset();
-  close_ports();
+  try {
+    close_ports();
+  } catch (...) {  // NOLINT(bugprone-empty-catch) preserve the build failure on unwinding
+  }
 }
 
 void execution::close_ports()
