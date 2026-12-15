@@ -41,6 +41,17 @@ pixi run build/release/test/cpp/sirius_unittest "[path_utils]"
 pixi run build/release/test/cpp/sirius_unittest "strip_file_scheme folds dot, dot-dot and empty segments"
 ```
 
+## Performance benchmarks
+
+The [Python performance runner](performance/performance_test.py) supports
+TPC-H (the default), `--benchmark tpcds` and `--benchmark scale_bench`. See the
+[TPC-DS section](performance/README.md#tpc-ds) for TPC-DS data generation and
+saved DuckDB reference results, and the
+[scale_bench guide](performance/README.md#scale_bench) for named queries,
+existing Parquet input layout, `--temp-dir` preparation/cleanup, and fingerprint,
+row or Parquet result modes. The [run guide](performance/run.md) also covers
+the TPC-H-specific legacy shell and profiling workflows.
+
 ## TPC-Havoc queries
 
 [TPC-Havoc](https://github.com/BenchBox-dev/BenchBox/blob/develop/docs/benchmarks/tpc-havoc.md)
@@ -74,10 +85,11 @@ pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc]~[.]"               
 pixi run build/release/test/cpp/sirius_unittest "gpu_execution - TPC-Havoc Q05" -c Q05_V03  # one rewrite
 pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc][parquet]"                    # hidden runs
 pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc][ast_jit]"
+pixi run build/release/test/cpp/sirius_unittest "[TPC-Havoc][nvrtc_jit]"
 ```
 
 PR CI runs the native scan with the default `ast_interpret` evaluator. The parquet scan and the
-`ast_jit` evaluator run only when selected by tag.
+`ast_jit` and `nvrtc_jit` evaluators run only when selected by tag.
 
 Queries that don't pass yet are listed in `test/tpch_havoc/expectations.yaml`, grouped by root cause,
 each group with its outcome (`plan_rejected`, `runtime_failed`, `mismatch` or `skip`) and an open
