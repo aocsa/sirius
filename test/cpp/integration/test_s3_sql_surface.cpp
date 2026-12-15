@@ -2733,7 +2733,7 @@ TEST_CASE("transparent S3 glob scans 1001 parquet objects across LIST pages",
   auto env = load_s3_test_env();
   if (should_skip_s3_env(env)) { return; }
 
-  s3_sql_fixture fixture(*env);
+  s3_sql_fixture fixture(*env, large_sirius_memory_limits("none"));
   set_gpu_execution(fixture.con, true);
 
   auto const query =
