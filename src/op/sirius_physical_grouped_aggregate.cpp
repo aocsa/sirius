@@ -329,7 +329,7 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute_with_t
     _table_aggregate->disable("input batches carry no stable ids, or a deferral ends here");
   }
   std::vector<std::shared_ptr<::cucascade::data_batch>> results;
-  auto const carried = carried_inputs(aggregate_slots);
+  auto const carried = make_carried_block_layout(aggregate_slots);
   for (std::size_t i = 0; i < input_batches.size(); ++i) {
     auto const& input_batch = input_batches[i];
     auto* space             = input_batch.get_memory_space();
@@ -345,7 +345,8 @@ std::unique_ptr<operator_data> sirius_physical_grouped_aggregate::execute_with_t
         cudf_aggregates,
         cudf_aggregate_idx,
         cudf_aggregate_struct_col_indices,
-        carried,
+        carried.inputs,
+        carried.order,
         stream,
         *space,
         batch_telemetry(),

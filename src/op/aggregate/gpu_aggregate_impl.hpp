@@ -144,6 +144,7 @@ class gpu_aggregate_impl {
     const std::vector<int>& aggregate_idx,
     const std::vector<std::vector<int>>& aggregate_struct_col_indices,
     const std::vector<int>& carried_idx,
+    const carried_row_order& carried_order,
     ::cuda::stream_ref stream,
     cucascade::memory::memory_space& memory_space,
     const telemetry::batch_telemetry_info& telemetry_info                    = {},
