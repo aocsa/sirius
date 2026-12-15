@@ -36,6 +36,7 @@
 
 #include <cstdint>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -102,7 +103,7 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
                                     });
   bool const has_equality = legacy && !legacy->equality_groups_by_data_file.empty();
   // Groups nobody maps a data file to would be loaded and never applied.
-  if (legacy && !has_equality && !legacy->equality_delete_groups.empty()) {
+  if (legacy && !has_equality && !legacy->equality_replicas.empty()) {
     throw sirius::internal_exception(
       "[iceberg_gpu_ingestible] '" + _table_path +
       "': equality-delete groups were loaded without the data files they apply to");
@@ -135,7 +136,10 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
     // The lowering appended every key to the scan. A key the plan does not read would make its
     // group match nothing, so that is refused.
     auto const& plan = _core.plan();
-    for (auto const& group : legacy->equality_delete_groups) {
+    // Every replica holds the same groups; the first one names their keys.
+    std::span<EqualityDeleteGroup const> groups;
+    if (!legacy->equality_replicas.empty()) groups = legacy->equality_replicas.front().groups;
+    for (auto const& group : groups) {
       std::vector<cudf::size_type> positions;
       for (auto const primary : group.key_primary_indices) {
         auto const column =
@@ -153,9 +157,8 @@ iceberg_gpu_ingestible::iceberg_gpu_ingestible(std::unique_ptr<iceberg_ingestibl
       }
       _equality_key_positions.push_back(std::move(positions));
     }
-    SIRIUS_LOG_DEBUG("[iceberg_gpu_ingestible] '{}': {} equality-delete group(s)",
-                     _table_path,
-                     legacy->equality_delete_groups.size());
+    SIRIUS_LOG_DEBUG(
+      "[iceberg_gpu_ingestible] '{}': {} equality-delete group(s)", _table_path, groups.size());
   }
 
   iceberg_delete_sets resolved;
@@ -208,7 +211,7 @@ std::shared_ptr<iceberg_delete_set const> read_prepared_delete_set(
   auto const* dv         = descriptor.dv;
   if (!dv)
     return std::make_shared<iceberg_delete_set const>(
-      descriptor.path, scan_manager::charged_block{}, 0, 0, job.path_owner());
+      descriptor.path, scan_manager::charged_blocks{}, 0, 0, job.path_owner());
 
   std::shared_ptr<iceberg_delete_set const> set;
   auto allocator = job.allocator();
@@ -319,8 +322,8 @@ void attach_delete_set(parquet_file_scan_info& file,
   file.visibility_class = set->equality_groups;
   if (set->equality_groups) {
     // Probing holds the join indices and the compaction's gather map (4 B/row each), a BOOL8
-    // mask and the compacted copy beside the batch. Groups run one after another, and virtual
-    // scans already budget a filter copy.
+    // mask and the compacted copy beside the batch. Groups probe one after another into the
+    // same mask and the batch is compacted once, and virtual scans already budget a filter copy.
     for (auto& group : file.row_groups) {
       auto const copy =
         plan.has_user_virtual_columns() ? std::size_t{0} : group.decode_working_bytes;
@@ -347,7 +350,7 @@ void attach_delete_set(parquet_file_scan_info& file,
     file.disable_filter_pushdown = false;
     bool virtual_row = false, virtual_source = false;
     for (auto const& column : plan.virtual_columns) {
-      virtual_row |= column.kind == scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
+      virtual_row |= scan_plan::reads_row_position(column.kind);
       virtual_source |= column.kind != scan_plan::parquet_virtual_column_kind::FILE_ROW_NUMBER;
     }
     // Reader indices before/after filtering: 2 * (8 B row + 4 B source).
@@ -498,15 +501,8 @@ void iceberg_gpu_ingestible::build_delete_key_map(
   // The delete map is keyed on the path the manifest wrote; the scan reads the path DuckDB's
   // binder resolved. A key that fails to match finds no deletes and returns deleted rows while
   // looking healthy, so the correspondence is established once here and ambiguity declines the
-  // scan. Two paths name one file when one is a suffix of the other on a component boundary.
-  auto same_file = [](std::string_view a, std::string_view b) {
-    if (a == b) { return true; }
-    std::string_view longer  = a.size() >= b.size() ? a : b;
-    std::string_view shorter = a.size() >= b.size() ? b : a;
-    if (shorter.empty() || !longer.ends_with(shorter)) { return false; }
-    return longer[longer.size() - shorter.size() - 1] == '/';
-  };
-
+  // scan. Two paths name one file when one is a suffix of the other on a component boundary
+  // (names_data_file).
   auto basename = [](std::string_view path) {
     auto const slash = path.find_last_of('/');
     return slash == std::string_view::npos ? path : path.substr(slash + 1);
@@ -553,6 +549,8 @@ void iceberg_gpu_ingestible::build_delete_key_map(
   // only claimant (a bare v2 path vs a `file://` v3 one), so the guard below would not fire and
   // the other entry's deleted rows would come back.
   std::unordered_map<std::string, std::vector<std::string const*>> keys_by_scan_path;
+  std::unordered_set<std::string> const none;
+  auto const& exact_data_files = legacy ? legacy->exact_data_files : none;
 
   for (auto const* delete_key_ptr : manifest_keys) {
     auto const& delete_key = *delete_key_ptr;
@@ -562,7 +560,7 @@ void iceberg_gpu_ingestible::build_delete_key_map(
     if (auto const bucket = scanned_by_basename.find(basename(key_stripped));
         bucket != scanned_by_basename.end()) {
       for (auto const index : bucket->second) {
-        if (!same_file(key_stripped, stripped[index])) { continue; }
+        if (!names_data_file(key_stripped, stripped[index], exact_data_files)) { continue; }
         if (match != nullptr) {
           throw duckdb::NotImplementedException(
             "iceberg table '{}': delete file entry '{}' matches more than one scanned data file, "
@@ -612,7 +610,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
   const cucascade::memory::memory_space& mem_space,
   ::cuda::stream_ref stream,
   bool like_swar_fastpath,
-  std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+  std::shared_ptr<const sirius::expression_query_caches> expression_caches,
   expression_query_policy policy,
   scan_execution_context execution)
 {
@@ -685,7 +683,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
                                                   mem_space,
                                                   stream,
                                                   like_swar_fastpath,
-                                                  std::move(like_cache),
+                                                  std::move(expression_caches),
                                                   policy,
                                                   requirements,
                                                   std::move(visibility_owners),
@@ -712,7 +710,7 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
       apply_lineage_visibility(
         base.table,
         lineage,
-        [&](auto const& file) -> std::span<int64_t const> {
+        [&](auto const& file) -> block_span<int64_t const> {
           for (auto const& binding : pending)
             if (binding.file == delete_key_for(file)) return sets.at(binding.file)->positions;
           return {};
@@ -753,9 +751,9 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
         base.table = owning_table_view(apply_positional_visibility(
           base.table.release(stream, mr_ref),
           std::move(base.row_positions),
-          [&](std::string const& path) -> std::span<int64_t const> {
+          [&](std::string const& path) -> block_span<int64_t const> {
             auto it = pending_sets.find(path);
-            return it == pending_sets.end() ? std::span<int64_t const>{} : it->second->positions;
+            return it == pending_sets.end() ? block_span<int64_t const>{} : it->second->positions;
           },
           stream,
           mr_ref));
@@ -836,10 +834,13 @@ filtered_table iceberg_gpu_ingestible::materialize_metadata_to_table(
         throw sirius::internal_exception("[iceberg_gpu_ingestible] '" + _table_path +
                                          "': decoded table has no owned state to filter");
       auto const rows_before = table->num_rows();
-      for (auto const group : *equality_groups) {
-        equality_delete_filter filter(_equality_data, group, _equality_key_positions.at(group));
-        table = filter.apply(std::move(table), {}, stream, mr_ref);
-      }
+      std::vector<equality_delete_filter::probe> probes;
+      probes.reserve(equality_groups->size());
+      for (auto const group : *equality_groups)
+        probes.push_back({group, _equality_key_positions.at(group)});
+      table = equality_delete_filter(
+                _equality_data, rmm::cuda_device_id{mem_space.get_device_id()}, std::move(probes))
+                .apply(std::move(table), {}, stream, mr_ref);
       // Rows no longer line up with file positions or with any lineage the decoder returned.
       if (table->num_rows() != rows_before) {
         base.row_positions.reset();

@@ -109,7 +109,7 @@ class iceberg_gpu_ingestible : public gpu_ingestible {
     const cucascade::memory::memory_space& space,
     ::cuda::stream_ref stream,
     bool like                                                    = false,
-    std::shared_ptr<const sirius::like_multiliteral_cache> cache = nullptr,
+    std::shared_ptr<const sirius::expression_query_caches> cache = nullptr,
     std::unique_ptr<cudf::column>* survivors                     = nullptr,
     std::span<std::size_t const> elided                          = {},
     expression_query_policy policy                               = {}) override
@@ -123,13 +123,17 @@ class iceberg_gpu_ingestible : public gpu_ingestible {
   void attach_preparation_ledger(std::shared_ptr<scan_manager::preparation_ledger>) override;
   void stop_preparation() noexcept override;
   void finish_preparation() noexcept override;
+  void set_admitted_gpus(std::span<int const> gpu_ids) override
+  {
+    if (_equality_data) _equality_data->release_equality_replicas_outside(gpu_ids);
+  }
 
   filtered_table materialize_metadata_to_table(
     scan_info const& info,
     const cucascade::memory::memory_space& mem_space,
     ::cuda::stream_ref stream,
     bool like_swar_fastpath,
-    std::shared_ptr<const sirius::like_multiliteral_cache> like_cache,
+    std::shared_ptr<const sirius::expression_query_caches> expression_caches,
     expression_query_policy policy   = {},
     scan_execution_context execution = {}) override;
 
