@@ -33,7 +33,6 @@
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/table_filter.hpp"
-#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "expression/ast/from_duckdb.hpp"
 #include "expression/ast/node.hpp"
 #include "expression/ast/reference.hpp"
@@ -494,8 +493,9 @@ static bool narrow_to_range(duckdb::Expression const& condition,
 /// the range's share of the column's min to max. DuckDB estimates every such range at a
 /// fifth of the scan, whatever its width. Nullopt for any other side.
 ///
-/// The row count is the footers'. A scan whose caller supplied column_statistics has its footers
-/// left unread, so there the count is DuckDB's estimate of the unfiltered scan.
+/// Prefer the footer row count. With supplied column_statistics, the footer pass skips multi-file
+/// scans but can still count rows for a single file. If no footer count is available and the scan
+/// has column_statistics, use DuckDB's estimate of the unfiltered scan.
 static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext& context,
                                                            duckdb::LogicalOperator const& side)
 {
@@ -532,22 +532,24 @@ static std::optional<std::size_t> range_filtered_scan_rows(duckdb::ClientContext
     if (!filter.expr || !filter.column_indexes.empty()) { return std::nullopt; }
     auto const& type = get.returned_types[column];
     if (!type.IsIntegral() && type.id() != duckdb::LogicalTypeId::DATE) { return std::nullopt; }
-    // DuckDB answers with the supplied or footer-merged column_statistics, or with the
-    // statistics of the one file it opened. Statistics of another kind hold no numeric bounds.
+    // Supplied statistics take precedence. A copied single-file scan has lost DuckDB's
+    // open reader, but the verified footer endpoints travel with its row count.
     if (!get.function.statistics_extended) { return std::nullopt; }
     duckdb::TableFunctionGetStatisticsInput input(get.bind_data.get(), ids[index]);
     auto const statistics = get.function.statistics_extended(context, input);
-    if (!statistics || statistics->GetStatsType() != duckdb::StatisticsType::NUMERIC_STATS ||
-        !duckdb::NumericStats::HasMinMax(*statistics)) {
-      return std::nullopt;
+    std::optional<transparent::integer_bounds> bounds;
+    if (statistics) {
+      if (statistics->GetType() != type) { return std::nullopt; }
+      bounds = transparent::bounds_of(*statistics);
+    } else {
+      // The callback checks supplied statistics per column. Facts about a different
+      // column do not replace this one's endpoints.
+      bounds = transparent::parquet_scan_bounds(get, column);
     }
-    auto const min = transparent::integer_of(duckdb::NumericStats::Min(*statistics));
-    auto const max = transparent::integer_of(duckdb::NumericStats::Max(*statistics));
-    if (!min || !max || *max < *min) { return std::nullopt; }
-    auto low  = *min;
-    auto high = *max;
+    if (!bounds) { return std::nullopt; }
+    auto [low, high] = *bounds;
     if (!narrow_to_range(*filter.expr, type, low, high)) { return std::nullopt; }
-    rows = rows_in_value_range(*scan_rows, *min, *max, low, high);
+    rows = rows_in_value_range(*scan_rows, bounds->low, bounds->high, low, high);
   }
   return rows;
 }
