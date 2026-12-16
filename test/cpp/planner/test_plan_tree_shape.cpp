@@ -3568,6 +3568,27 @@ TEST_CASE_METHOD(plan_tree_shape_fixture,
     auto const [probe, build] = barriers(join);
     CHECK(probe == MemoryBarrierType::PARTIAL);
     CHECK(build == MemoryBarrierType::FULL);
+    // The probe is not measured when the build sizes the join, so the plan records its row
+    // width: two INTEGER columns.
+    CHECK(join->Cast<sirius::op::sirius_physical_hash_join>().planned_probe_row_bytes() == 8);
+  }
+
+  SECTION(
+    "RIGHT join on equalities with stream_right_joins off: the probe drives partition sizing "
+    "and arrives whole")
+  {
+    sirius::test::scoped_sirius_setting const probe_driven(*con, "stream_right_joins", false);
+    auto plan = generate_sirius_plan(
+      *con, "SELECT * FROM big_left l RIGHT JOIN small_right r ON l.id = r.rid", keep_shape);
+    INFO(tree_to_string(plan.get()));
+    auto* join = find_first(plan.get(), SiriusPhysicalOperatorType::HASH_JOIN);
+    REQUIRE(join != nullptr);
+    auto const& hash_join = join->Cast<sirius::op::sirius_physical_hash_join>();
+    REQUIRE(hash_join.is_right_family());
+    CHECK_FALSE(hash_join.right_may_stream());
+    auto const [probe, build] = barriers(join);
+    CHECK(probe == MemoryBarrierType::FULL);
+    CHECK(build == MemoryBarrierType::FULL);
   }
 
   SECTION(

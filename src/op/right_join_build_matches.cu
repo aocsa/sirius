@@ -1,5 +1,5 @@
 /*
- * Copyright 2025, Sirius Contributors.
+ * Copyright 2026, Sirius Contributors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,6 +21,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/atomic>
 #include <thrust/copy.h>
 #include <thrust/fill.h>
 #include <thrust/for_each.h>
@@ -37,7 +38,11 @@ struct mark_row {
   cudf::size_type num_rows;
   __device__ void operator()(cudf::size_type row) const
   {
-    if (row >= 0 && row < num_rows) { matched[row] = 1; }
+    if (row < 0 || row >= num_rows) { return; }
+    // Probe tasks of one partition mark the same row on different streams, and one probe batch can
+    // match it more than once: an atomic store, so that these equal writes are not a data race.
+    cuda::atomic_ref<std::uint8_t, cuda::thread_scope_device>{matched[row]}.store(
+      1, cuda::memory_order_relaxed);
   }
 };
 
@@ -73,8 +78,8 @@ struct fill_zero {
 }  // namespace
 
 void count_build_matches(rmm::device_uvector<std::int64_t>& counts,
-                         rmm::device_uvector<cudf::size_type> const& probe_rows,
-                         rmm::device_uvector<cudf::size_type> const& build_rows,
+                         cudf::device_span<cudf::size_type const> probe_rows,
+                         cudf::device_span<cudf::size_type const> build_rows,
                          cudf::bitmask_type const* counted_mask,
                          cudf::size_type counted_offset,
                          ::cuda::stream_ref stream)
@@ -104,7 +109,7 @@ void fill_unmatched_counts(rmm::device_uvector<std::int64_t>& counts,
 }
 
 void mark_build_matches(rmm::device_uvector<std::uint8_t>& matched,
-                        rmm::device_uvector<cudf::size_type> const& build_rows,
+                        cudf::device_span<cudf::size_type const> build_rows,
                         ::cuda::stream_ref stream)
 {
   thrust::for_each(rmm::exec_policy_nosync(stream),
