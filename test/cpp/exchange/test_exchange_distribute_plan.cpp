@@ -1368,7 +1368,8 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
   {
     workers c(2, f.gpu());
     auto plans = plan_on_every_worker(f, having("sorted"), 2);
-    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) == std::vector<std::string>(2));
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
     for (auto& p : plans) {
       auto const& groups = partial(*p).complete_groups;
       REQUIRE(groups);
@@ -1395,7 +1396,8 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
   {
     workers c(2, f.gpu());
     auto plans = plan_on_every_worker(f, having("shuffled"), 2);
-    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) == std::vector<std::string>(2));
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
     for (auto& p : plans) {
       CHECK_FALSE(partial(*p).complete_groups);
     }
