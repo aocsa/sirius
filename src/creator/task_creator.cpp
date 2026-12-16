@@ -32,11 +32,9 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -212,7 +210,7 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
   //   - Within a branch, source ranks the head (closest to the scan) lowest; sink reverses it.
   //   - A pipeline shared by several branches (a join/merge endpoint) takes the MIN priority of
   //     the branches that reach it, so it runs as soon as its earliest-needed branch wants it.
-  //   - SIRIUS_PRIORITY_DOWNSTREAM_FIRST=1 reverses the final ranking: pipelines closer to the
+  //   - task_creator_config::downstream_first reverses the final ranking: pipelines closer to the
   //     query's result run first, so data already produced is consumed (and its memory freed)
   //     before more is scanned. A shared endpoint then takes the MAX instead of the MIN.
   std::unordered_map<const pipeline::sirius_pipeline*, exec::queue_priority> priorities;
@@ -234,10 +232,7 @@ task_creator::compute_pipeline_priorities(const sirius::planner::query& query) c
 
   // Downstream-first reverses the final ranking, so a shared endpoint must then rank after every
   // branch that feeds it (the max), or it would land behind its own probe-side scan.
-  static const bool downstream_first = [] {
-    auto const* env = std::getenv("SIRIUS_PRIORITY_DOWNSTREAM_FIRST");
-    return env != nullptr && std::string_view{env} == "1";
-  }();
+  const bool downstream_first    = _config.downstream_first;
   const std::size_t num_branches = branches.size();
   for (std::size_t b = 0; b < num_branches; ++b) {
     const auto& chain               = branches[b];
@@ -849,10 +844,9 @@ void task_creator::manager_loop()
                 }
                 // Confine the task to the admitted subset. The picks above already choose among
                 // the admitted GPUs, so this is a backstop for a preference that still names an
-                // excluded one; the scheduler treats a preference as binding. An unpreferred task
-                // escapes too: the scheduler gives those to whichever executor asks first. Pin
-                // those as well, but only on a real subset, since a pin costs the scheduler's
-                // freedom to place them wherever frees up first.
+                // excluded one. The scheduler treats a preference as binding, but can send an
+                // unbound task to any ready executor. Pin those tasks too when the admitted
+                // subset excludes a GPU.
                 preferred_device_id = _admission_clamp.confine(
                   preferred_device_id, query_state->active_gpu_ids, query_state->full_gpu_count);
                 if (preferred_device_id.has_value()) {
