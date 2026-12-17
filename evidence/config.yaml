@@ -1,0 +1,16 @@
+sirius:
+  memory:
+    host: { capacity_bytes: 180Gi }
+    disk: { disk_id: 0, capacity_bytes: 1000000000000, downgrade_root_dirs: "@SPILL@", allow_gds: false }
+  executor:
+    scan_manager:
+      num_threads: 32
+      uring_n_reactors: 4
+      cache: { mode: none }
+  operator_params:
+    max_build_probe_resident_bytes: 64Gi
+    max_build_hash_table_bytes: 64Gi
+    enable_complete_group_having: true
+    enable_late_dimension_join: true
+    enable_narrowing_expression_pushdown: true
+  compression: { enable_spill_compression: true }

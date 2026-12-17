@@ -1,0 +1,1422 @@
+{
+  "available_pipeline_labels": {
+    "16-A1": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)",
+        "HASH_JOIN(37) -> PROJECTION(38) -> EXCHANGE_SINK(39)",
+        "EXCHANGE_SOURCE(40)",
+        "PARTITION(41)",
+        "CONCAT(42)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)",
+        "HASH_JOIN(37) -> PROJECTION(38) -> EXCHANGE_SINK(39)",
+        "EXCHANGE_SOURCE(40)"
+      ]
+    ],
+    "16-B1": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ]
+    ],
+    "16-B2": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ]
+    ],
+    "16-A2": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ]
+    ],
+    "13-A1": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)",
+        "HASH_JOIN(37) -> PROJECTION(38) -> EXCHANGE_SINK(39)",
+        "EXCHANGE_SOURCE(40)",
+        "PARTITION(41)",
+        "CONCAT(42)",
+        "GPU_SCAN(43) -> DYNAMIC_FILTER(44) -> EXCHANGE_SINK(45)",
+        "EXCHANGE_SOURCE(46)",
+        "PARTITION(47)",
+        "CONCAT(48)",
+        "HASH_JOIN(49) -> PROJECTION(50) -> HASH_GROUP_BY(51)",
+        "EXCHANGE_SINK(52)",
+        "EXCHANGE_SOURCE(53)",
+        "PARTITION(54)",
+        "MERGE_GROUP_BY(55)",
+        "PARTITION(56)",
+        "CONCAT(57)",
+        "HASH_JOIN(58) -> PROJECTION(59) -> HASH_GROUP_BY(60)",
+        "EXCHANGE_SINK(61)",
+        "EXCHANGE_SOURCE(62)",
+        "PARTITION(63)",
+        "MERGE_GROUP_BY(64) -> ORDER_BY(65) -> SORT_KEY_SAMPLE(66)",
+        "SORT_SAMPLE(67) -> EXCHANGE_SINK(68)",
+        "EXCHANGE_SOURCE(69) -> SORT_PARTITION(70)",
+        "MERGE_SORT(71)",
+        "EXCHANGE_SINK(72)",
+        "EXCHANGE_SOURCE(73) -> RESULT_COLLECTOR(74)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)",
+        "HASH_JOIN(37) -> PROJECTION(38) -> EXCHANGE_SINK(39)",
+        "EXCHANGE_SOURCE(40)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)",
+        "HASH_JOIN(37) -> PROJECTION(38) -> EXCHANGE_SINK(39)",
+        "EXCHANGE_SOURCE(40)",
+        "PARTITION(41)",
+        "CONCAT(42)",
+        "GPU_SCAN(43) -> DYNAMIC_FILTER(44) -> EXCHANGE_SINK(45)",
+        "EXCHANGE_SOURCE(46)",
+        "PARTITION(47)",
+        "CONCAT(48)",
+        "HASH_JOIN(49) -> PROJECTION(50) -> HASH_GROUP_BY(51)",
+        "EXCHANGE_SINK(52)",
+        "EXCHANGE_SOURCE(53)",
+        "PARTITION(54)",
+        "MERGE_GROUP_BY(55)",
+        "PARTITION(56)",
+        "CONCAT(57)",
+        "HASH_JOIN(58) -> PROJECTION(59) -> HASH_GROUP_BY(60)",
+        "EXCHANGE_SINK(61)",
+        "EXCHANGE_SOURCE(62)",
+        "PARTITION(63)",
+        "MERGE_GROUP_BY(64) -> ORDER_BY(65) -> SORT_KEY_SAMPLE(66)",
+        "SORT_SAMPLE(67) -> EXCHANGE_SINK(68)"
+      ]
+    ],
+    "13-B1": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)",
+        "CONCAT(36)",
+        "HASH_JOIN(37) -> PROJECTION(38) -> EXCHANGE_SINK(39)",
+        "EXCHANGE_SOURCE(40)",
+        "PARTITION(41)",
+        "CONCAT(42)",
+        "GPU_SCAN(43) -> DYNAMIC_FILTER(44) -> EXCHANGE_SINK(45)",
+        "EXCHANGE_SOURCE(46)",
+        "PARTITION(47)",
+        "CONCAT(48)",
+        "HASH_JOIN(49) -> PROJECTION(50) -> HASH_GROUP_BY(51)",
+        "EXCHANGE_SINK(52)",
+        "EXCHANGE_SOURCE(53)",
+        "PARTITION(54)",
+        "MERGE_GROUP_BY(55)",
+        "PARTITION(56)",
+        "CONCAT(57)",
+        "HASH_JOIN(58) -> PROJECTION(59) -> HASH_GROUP_BY(60)",
+        "EXCHANGE_SINK(61)",
+        "EXCHANGE_SOURCE(62)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ]
+    ],
+    "13-B2": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)"
+      ]
+    ],
+    "13-A2": [
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)",
+        "CONCAT(30)",
+        "GPU_SCAN(31) -> DYNAMIC_FILTER(32) -> EXCHANGE_SINK(33)",
+        "EXCHANGE_SOURCE(34)",
+        "PARTITION(35)"
+      ],
+      [
+        "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+        "EXCHANGE_SOURCE(2)",
+        "PARTITION(3)",
+        "CONCAT(4)",
+        "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+        "EXCHANGE_SOURCE(7)",
+        "PARTITION(8)",
+        "CONCAT(9)",
+        "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+        "EXCHANGE_SOURCE(12)",
+        "PARTITION(13)",
+        "CONCAT(14)",
+        "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+        "EXCHANGE_SOURCE(18)",
+        "PARTITION(19)",
+        "CONCAT(20)",
+        "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+        "EXCHANGE_SOURCE(23)",
+        "PARTITION(24)",
+        "CONCAT(25)",
+        "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+        "EXCHANGE_SOURCE(28)",
+        "PARTITION(29)"
+      ]
+    ]
+  },
+  "common_recorded_pipeline_prefix": [
+    "GPU_SCAN(0) -> EXCHANGE_SINK(1)",
+    "EXCHANGE_SOURCE(2)",
+    "PARTITION(3)",
+    "CONCAT(4)",
+    "GPU_SCAN(5) -> EXCHANGE_SINK(6)",
+    "EXCHANGE_SOURCE(7)",
+    "PARTITION(8)",
+    "CONCAT(9)",
+    "GPU_SCAN(10) -> EXCHANGE_SINK(11)",
+    "EXCHANGE_SOURCE(12)",
+    "PARTITION(13)",
+    "CONCAT(14)",
+    "GPU_SCAN(15) -> DYNAMIC_FILTER(16) -> EXCHANGE_SINK(17)",
+    "EXCHANGE_SOURCE(18)",
+    "PARTITION(19)",
+    "CONCAT(20)",
+    "HASH_JOIN(21) -> EXCHANGE_SINK(22)",
+    "EXCHANGE_SOURCE(23)",
+    "PARTITION(24)",
+    "CONCAT(25)",
+    "HASH_JOIN(26) -> EXCHANGE_SINK(27)",
+    "EXCHANGE_SOURCE(28)"
+  ],
+  "worker_planning_evidence": {
+    "16-A1": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "16-B1": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "16-B2": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "16-A2": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "13-A1": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "13-B1": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "13-B2": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ],
+    "13-A2": [
+      {
+        "worker": 0,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099769372 rows of 48 bytes on this worker; a build of 7204788929856 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 1,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 375 files holds 37500040500 rows of 12 bytes on this worker; a build of 450000486000 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099788370 rows of 48 bytes on this worker; a build of 7204789841760 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 2,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1501 files holds 150099620331 rows of 48 bytes on this worker; a build of 7204781775888 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 201 files holds 20099948544 rows of 24 bytes on this worker; a build of 482398765056 bytes or more makes the scan the held side."
+        ]
+      },
+      {
+        "worker": 3,
+        "dynamic_filters": [
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 3999999360 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 15999948960 rows).",
+          "with 1 dynamic-filter probe target(s) (1 scan-bound, 0 join-edge; evidence=filtered; build est 119986528808 rows)."
+        ],
+        "deferred": [
+          "an inner join's probe scan of 376 files holds 37599986464 rows of 12 bytes on this worker; a build of 451199837568 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 1500 files holds 150000810030 rows of 48 bytes on this worker; a build of 7200038881440 bytes or more makes the scan the held side.",
+          "an inner join's probe scan of 200 files holds 20000153600 rows of 24 bytes on this worker; a build of 480003686400 bytes or more makes the scan the held side."
+        ]
+      }
+    ]
+  }
+}

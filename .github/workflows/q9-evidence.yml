@@ -1,0 +1,27 @@
+name: Q9 benchmark evidence for Sirius PR 2978
+on:
+  push:
+    branches:
+      - benchmarks/pr-2978-q9-a7a3536b6
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'aocsa/sirius'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify checksums
+        working-directory: evidence
+        run: sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sirius-pr-2978-q9-sf100000-a7a3536b6
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
