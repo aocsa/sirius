@@ -1424,6 +1424,22 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     }
   }
 
+  SECTION("a FIRST before an ordinary aggregate, which the partial carries last, proves nothing")
+  {
+    // The partial's columns are k, count(*), first(v): HAVING's count(*) is not where the
+    // merge's output has it.
+    bool const first_last = GENERATE(false, true);
+    auto const aggregates = first_last ? "count(*), first(v)" : "first(v), count(*)";
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(
+      f, std::string("SELECT k, ") + aggregates + " FROM sorted GROUP BY k HAVING count(*) > 1", 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == first_last);
+    }
+  }
+
   SECTION("overlapping row-group key ranges prove nothing")
   {
     workers c(2, f.gpu());

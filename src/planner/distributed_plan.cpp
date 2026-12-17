@@ -893,6 +893,11 @@ struct complete_group_pass {
         grouped.types != merge.types) {
       return skip("partial and merged types differ");
     }
+    // The partial carries the FIRST values after the other aggregates, which the merge's output
+    // may have before them.
+    if (!grouped.partial_layout().matches_output(grouped.aggregate_slots)) {
+      return skip("partial and merged column orders differ");
+    }
     for (std::size_t k = 0; k < grouped.group_idx.size(); ++k) {
       auto const type = grouped.types[k].id();
       if (type != sirius::type_id::BIGINT && type != sirius::type_id::INTEGER) { continue; }
