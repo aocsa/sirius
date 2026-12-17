@@ -199,11 +199,14 @@ struct fixture {
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
-  plan lowered(std::string const& sql, bool allow_full_key_window_cuts = true)
+  plan lowered(std::string const& sql,
+               bool allow_full_key_window_cuts                  = true,
+               sirius::planner::plan_description* describe_into = nullptr)
   {
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
     physical_planner planner(*con->context);
     planner.allow_full_key_window_cuts = allow_full_key_window_cuts;
+    planner.describe_into              = describe_into;
     auto p                             = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
@@ -1412,6 +1415,36 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
             std::vector<std::string>(2));
     for (auto& p : plans) {
       CHECK(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("two splits of one file differ from two occurrences of the same file")
+  {
+    // With two occurrences each worker reads the whole file. Every key passes HAVING
+    // globally, but the count on each worker is only one.
+    bool const repeated = GENERATE(false, true);
+    auto const path     = f.shared.path("sorted");
+    auto const sql = having(repeated ? "read_parquet([" + path + ", " + path + "])" : "sorted");
+    workers c(2, f.gpu());
+    std::vector<plan> plans;
+    std::vector<sirius::planner::plan_scans> scans(2);
+    for (worker_t r = 0; r < 2; ++r) {
+      fixture worker;
+      REQUIRE_FALSE(
+        worker.con->Query("SET sirius_exchange_worker = " + std::to_string(r))->HasError());
+      REQUIRE_FALSE(
+        worker.con->Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
+      // Lower the real shard without connecting. The loopback services run the exchanges below.
+      sirius::planner::plan_description description;
+      plans.push_back(worker.lowered(sql, true, &description));
+      REQUIRE(description.scans.size() == 1);
+      REQUIRE(description.scans[0].files.size() == (repeated ? 2 : 1));
+      scans[r].made = std::move(description.scans);
+    }
+    REQUIRE(distribute(plans, c, f, 7, 0, &scans, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == !repeated);
     }
   }
 
