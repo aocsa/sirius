@@ -39,9 +39,12 @@ namespace sirius::op {
  *
  * After an exchange a worker's build holds only its share of the keys. Each worker builds a Bloom
  * per key, sized from its own rows (see merged_bloom_policy()), all-gathers it with a header (key
- * rep, family, scale, size), folds its own onto the smallest size any worker sent, and ORs the
- * others into it. A key whose filters cannot all be merged publishes nothing: a worker sent none, a
- * header's kind differs, a size does not fold onto the smallest, or a worker missed the timeout.
+ * rep, family, scale, size, whether its build gave it a key), folds its own onto the smallest size
+ * any worker with keys sent, and ORs the others into it. A worker whose build gave no key sends an
+ * empty Bloom, which sets no size and is not ORed, and ends with one of the merged size holding
+ * the others' keys. A key whose filters cannot all be merged publishes nothing: a worker sent none,
+ * a header's kind differs, a size does not fold onto the smallest, a contribution's words do not
+ * match its header, or a worker missed the timeout.
  */
 class bloom_all_gather_merge final : public cross_worker_filter_merge {
  public:
@@ -84,10 +87,10 @@ inline constexpr std::size_t merged_bloom_max_keys = std::size_t{1} << 30;
  * skipping an empty build or drained targets, since the other workers wait on this worker's part.
  *
  * Each worker sizes its Bloom for its own build rows times @p workers (a hash-exchanged build holds
- * about one part in @p workers of the keys), within [@p min_keys, @p max_keys], as a power-of-two
- * number of blocks, so that Blooms of different sizes fold onto the smallest. The planner's
- * estimate does not size it: TPC-H Q21 at SF10000 estimated 120 M keys for a build of about 1 B,
- * and its merged Bloom kept 98% of lineitem.
+ * about one part in @p workers of the keys), within [@p min_keys, @p max_keys], as @p max_keys
+ * halved zero or more times, so that Blooms of different sizes fold onto the smallest. The
+ * planner's estimate does not size it: TPC-H Q21 at SF10000 estimated 120 M keys for a build of
+ * about 1 B, and its merged Bloom kept 98% of lineitem.
  *
  * max_bloom_bytes_per_gpu does not cut the size either: the merged Bloom holds every worker's keys,
  * and Q05 at SF3000 on 2 GPUs, cut to 256 MiB, got ~1.5 bits per key, filtered almost nothing and
@@ -98,7 +101,7 @@ inline constexpr std::size_t merged_bloom_max_keys = std::size_t{1} << 30;
 [[nodiscard]] dynamic_filter_publication_policy merged_bloom_policy(
   dynamic_filter_publication_policy policy,
   std::size_t workers,
-  std::size_t min_keys = merged_bloom_min_keys,
-  std::size_t max_keys = merged_bloom_max_keys) noexcept;
+  std::size_t min_keys,
+  std::size_t max_keys) noexcept;
 
 }  // namespace sirius::op
