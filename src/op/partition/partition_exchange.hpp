@@ -77,18 +77,6 @@ class partition_exchange {
     return _scan_holds.load(std::memory_order_acquire);
   }
 
-  /// Declares @p input a deferred scan of @p bytes. Before conversion. The sizing input is
-  /// collected whole and the other input waits for it, so a sizing input larger than the other
-  /// is held for nothing: once it has received @p bytes, the layout is sized from the scan
-  /// instead, the scan starts, and the sizing input is partitioned as it arrives.
-  void defer_scan(sirius_physical_partition const& input, uint64_t bytes);
-
-  /// Whether the layout was sized from the deferred scan while the sizing input was incomplete.
-  [[nodiscard]] bool scan_holds() const noexcept
-  {
-    return _scan_holds.load(std::memory_order_acquire);
-  }
-
   /// Whether `input` is the sizing input, the one whose measurement resolves the shared layout.
   [[nodiscard]] bool is_sizing_input(sirius_physical_partition const& input) const
   {
