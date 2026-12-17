@@ -230,7 +230,6 @@ TEST_CASE_METHOD(late_join_fixture,
                  "a lookup table that only names GROUP BY keys is joined after the aggregate",
                  "[planner][join_dimension_after_aggregate]")
 {
-  SECTION("TPC-H Q9") { expect_moved(1, tpch_q9(), names_and_years); }
   SECTION("TPC-H Q9's shape") { expect_moved(1, by_nation_and_year(), names_and_years); }
   SECTION("min, max and a narrow sum")
   {
@@ -367,6 +366,32 @@ TEST_CASE_METHOD(late_join_fixture,
                "SELECT label, min(random() * 0) FROM facts JOIN labels ON k = id GROUP BY label "
                "ORDER BY label",
                3);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
+                 "a SUM that can overflow on a key the lookup join drops keeps its lookup join",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  // Key 2 has no label: the join drops its 750 values of 9e37, whose sum overflows 128 bits.
+  parquet_table(
+    "facts",
+    "SELECT (i % 4)::BIGINT AS k, CASE WHEN i % 4 = 2 THEN 9e37 ELSE 1 END::DECIMAL(38, "
+    "0) AS x, (i % 10)::DECIMAL(18, 2) AS y FROM range(3000) t(i)");
+  parquet_table("labels",
+                "SELECT i::BIGINT AS id, 'label' || i AS label FROM range(4) t(i) WHERE i <> 2");
+  expect_moved(
+    0, "SELECT label, sum(x) FROM facts JOIN labels ON k = id GROUP BY label ORDER BY label", 3);
+  expect_moved(0,
+               "SELECT label, sum(x::HUGEINT) FROM facts JOIN labels ON k = id GROUP BY label "
+               "ORDER BY label",
+               3);
+  // A DECIMAL(18) or integer input sums to 128 bits, which no subtotal can overflow.
+  expect_moved(1,
+               "SELECT label, sum(y), sum(k) FROM facts JOIN labels ON k = id GROUP BY label "
+               "ORDER BY label",
+               3);
+  // TPC-H Q9 over DECIMAL(15, 2) columns sums a DECIMAL(19, 4), a 128-bit input.
+  expect_moved(0, tpch_q9(), names_and_years);
 }
 
 TEST_CASE_METHOD(late_join_fixture,

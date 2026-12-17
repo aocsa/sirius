@@ -16,6 +16,8 @@
 
 #include "transparent/join_dimension_after_aggregate.hpp"
 
+#include "planner/aggregate_binding.hpp"
+
 #include <duckdb/common/constants.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/function/builtin_function_lookup.hpp>
@@ -373,6 +375,16 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
     if (name == "sum_no_overflow") { name = "sum"; }
     if ((name != "sum" && name != "min" && name != "max") || original.IsDistinct() ||
         original.GetFilter() || original.GetOrderBys()) {
+      return std::nullopt;
+    }
+    // The lower aggregate also sums the keys the late join drops, and a final group's keys
+    // separately. A subtotal of a 128-bit input can overflow where the original sum did not; a
+    // smaller integer or decimal input sums to 128 bits, which no subtotal overflows. Floating
+    // point is let through on purpose: summing by key is one more order of the additions the GPU
+    // already reorders by batch and by worker (sum_blocker's MULTIPLE_KEYS_PER_GROUP refuses it).
+    if (name == "sum" &&
+        planner::sum_blocker(original.GetChildren()[0]->GetReturnType(),
+                             planner::sum_grouping::SINGLE_KEY_PER_GROUP) != nullptr) {
       return std::nullopt;
     }
     auto const& type = original.GetReturnType();
