@@ -924,8 +924,7 @@ struct complete_group_pass {
         skip("group key not a stored column");
         continue;
       }
-      auto bounds =
-        row_group_bounds(info->resolved_file_paths, info->names[column.GetPrimaryIndex()]);
+      auto bounds = row_group_bounds(*info, info->names[column.GetPrimaryIndex()]);
       if (!bounds) { return; }
       auto filter              = std::make_shared<op::complete_group_having>();
       filter->predicate        = sirius::ast::clone(*having.expression);
@@ -938,12 +937,14 @@ struct complete_group_pass {
     skip("no integer group key");
   }
 
-  /// The sorted mins and maxes of @p column over the row groups of @p files, when on every worker
+  /// The sorted mins and maxes of @p column over the row groups of @p scan, when on every worker
   /// the row groups of every file of the scan meet at most at the ends of their key ranges.
-  std::optional<std::vector<std::int64_t>> row_group_bounds(std::vector<std::string> const& files,
-                                                            std::string const& column)
+  std::optional<std::vector<std::int64_t>> row_group_bounds(
+    op::scan::parquet_ingestible_table_info const& scan, std::string const& column)
   {
-    auto const began = std::chrono::steady_clock::now();
+    auto const& files   = scan.resolved_file_paths;
+    auto const& indices = scan.distributed_file_indices;
+    auto const began    = std::chrono::steady_clock::now();
     std::vector<std::optional<std::vector<key_range>>> ranges(files.size());
     std::atomic<std::size_t> next{0};
     auto const read = [&] {
@@ -963,8 +964,9 @@ struct complete_group_pass {
         reader = std::jthread(read);
       }
     }
-    // One row per file: its name's hash and its key range. A worker that cannot prove its files
-    // sends the empty range (1, 0).
+    // Every worker agreed on the file list before this pass. Deduplicate the footer of a
+    // split file by its position in that list. A repeated path is another input whose range
+    // must still participate in the overlap check. An unsharded scan has the full list.
     std::vector<std::array<std::int64_t, 3>> mine;
     std::vector<std::int64_t> bounds;
     for (std::size_t i = 0; i < files.size(); ++i) {
@@ -974,7 +976,7 @@ struct complete_group_pass {
         break;
       }
       if (ranges[i]->empty()) { continue; }
-      mine.push_back({static_cast<std::int64_t>(std::hash<std::string>{}(files[i])),
+      mine.push_back({static_cast<std::int64_t>(indices.empty() ? i : indices[i]),
                       ranges[i]->front().first,
                       ranges[i]->back().second});
       for (auto const& [lo, hi] : *ranges[i]) {
@@ -1600,11 +1602,13 @@ void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
   static std::vector<file_byte_range> const none;
   auto const& shard = worker < record.shards.size() ? record.shards[worker] : none;
   std::vector<std::string> paths;
+  std::vector<std::size_t> indices;
   std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> ranges;
   std::vector<std::uint64_t> bytes;
   std::uint64_t mine = 0;
   for (auto const& split : shard) {
     paths.push_back(record.files[split.file]);
+    indices.push_back(split.file);
     if (record.bytes.empty()) { continue; }  // a remote file, read whole
     ranges.push_back({{split.start, split.length}});
     bytes.push_back(record.bytes[split.file]);
@@ -1619,7 +1623,7 @@ void assign_files_to_worker(op::scan::parquet_ingestible_table_info& info,
     paths.size(),
     record.files.size(),
     scans && scans->given ? "equal to the plan's description" : "from its own listing");
-  info.set_splits(std::move(paths), std::move(ranges), std::move(bytes));
+  info.set_splits(std::move(paths), std::move(ranges), std::move(bytes), std::move(indices));
 }
 
 void check_distributed_scan(op::sirius_physical_table_scan const& scan,
