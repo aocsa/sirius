@@ -21,10 +21,13 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
 
+#include <cudf/io/parquet_schema.hpp>
+
 #include <duckdb/main/client_context_state.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -67,6 +70,15 @@ namespace sirius::planner {
 
 struct connector;
 class plan_scans;
+
+using parquet_footer_reader =
+  std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::string const& path)>;
+
+/// What instantiate_plan needs to defer a join's probe scan (partition_exchange::defer_scan).
+struct deferred_scan_policy {
+  parquet_footer_reader footers;  ///< Reads the scan's row counts. Empty turns deferral off.
+  std::uint64_t min_bytes = 0;    ///< The smallest scan, over all workers, that is deferred.
+};
 
 /// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
 /// the table's files). In the shard of a remote table, whose files have no sizes, a split is a
@@ -167,9 +179,12 @@ struct plan_description {
 
 /**
  * @brief Builds @p description into @p plan: this worker's exchanges, filter merges and sort
- * boundaries, on @p service, with the stream ids of @p query. It decides nothing.
+ * boundaries, on @p service, with the stream ids of @p query. It decides nothing that another
+ * worker must share.
  *
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param deferred Defers the probe scans of this worker's joins, by the rows of the files of its
+ *        own shard; empty defers none.
  * @throws sirius::invalid_input_exception if @p description was made for another plan: its
  *         fingerprint is not this plan's, or one of its records does not fit its place.
  */
@@ -178,7 +193,8 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       std::shared_ptr<exchange::exchange_service> service,
                       cucascade::memory::memory_space& gpu,
                       std::uint64_t query,
-                      exec::query_lifecycle_registry& lifecycle);
+                      exec::query_lifecycle_registry& lifecycle,
+                      deferred_scan_policy deferred = {});
 
 /**
  * @brief Fails @p query on every worker unless every worker built the same description.
@@ -205,6 +221,12 @@ void require_same_description(plan_description const& description,
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
  *
+ * A HAVING over a grouped aggregate whose group key a Parquet scan reads also drops, before the
+ * exchange, the partial groups already whole and failing it, when @p footers shows that no key
+ * strictly inside a row group's key range is in another row group (see complete_group_having).
+ * That is proved as the plan starts, with or without a given description: every worker sends the
+ * key ranges of the files of its shard in an all-gather, and blocks until every worker has.
+ *
  * Every worker must build the same plan: this blocks before it returns until every worker of
  * @p service has built one, comparing the bytes of their descriptions in an all-gather. So no
  * worker moves a row of the query before every worker is ready to run it.
@@ -224,6 +246,8 @@ void require_same_description(plan_description const& description,
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
+ * @param footers Reads a Parquet file's footer; may be empty.
+ * @param deferred As instantiate_plan's.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
@@ -236,7 +260,9 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      exec::query_lifecycle_registry& lifecycle,
                      std::uint64_t sort_sample_bytes = 0,
                      plan_scans* scans               = nullptr,
-                     plan_description const* given   = nullptr);
+                     plan_description const* given   = nullptr,
+                     parquet_footer_reader footers   = {},
+                     deferred_scan_policy deferred   = {});
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before
