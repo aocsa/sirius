@@ -716,7 +716,8 @@ Complex join keys are materialized into columns before this description is const
   ingress; measurements floor the projection. See
   [data management](data-management.md#runtime-data-size-estimation).
 - **Input groups:** a hash PARTITION of two or more partitions takes the batches waiting at its
-  port, up to `concat_batch_bytes` and at most 2 GiB, as one task (`claim_input_group()`), and
+  port, up to `concat_batch_bytes` (at most 2 GiB) or 128 MiB for each partition when that is
+  more, as one task (`claim_input_group()`), and
   their rows of one partition leave as one batch. A group of batches on a GPU also stays under
   an eighth of that GPU's memory limit, since its task holds about three times the group. An
   output starts another batch before its STRING columns reach cuDF's threshold for 64-bit
