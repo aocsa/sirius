@@ -1451,6 +1451,41 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     }
   }
 
+  SECTION("one worker without a footer reader keeps every worker out of the proof")
+  {
+    // Worker 1 has enable_complete_group_having off. Worker 0 must not wait for it in the
+    // all-gather of key ranges.
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    std::vector<std::string> errors(2);
+    std::vector<std::thread> threads;
+    for (worker_t r = 0; r < 2; ++r) {
+      threads.emplace_back([&, r] {
+        try {
+          sirius::planner::distribute_plan(
+            plans[r],
+            c.all[r].service,
+            f.gpu(),
+            7,
+            c.lifecycle,
+            0,
+            nullptr,
+            nullptr,
+            r == 0 ? f.footers() : sirius::planner::parquet_footer_reader{});
+        } catch (std::exception const& e) {
+          errors[r] = e.what();
+        }
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    REQUIRE(errors == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
   SECTION("without a footer reader nothing is pushed")
   {
     workers c(2, f.gpu());

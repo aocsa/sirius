@@ -780,21 +780,23 @@ struct rewriter {
 
 }  // namespace
 
-void require_same_description(plan_description const& description,
+bool require_same_description(plan_description const& description,
                               exchange::exchange_service& service,
                               cucascade::memory::memory_space& gpu,
-                              std::uint64_t query)
+                              std::uint64_t query,
+                              bool complete_groups)
 {
-  auto const hash   = static_cast<std::int64_t>(fnv(encode(description)));
+  std::array<std::int64_t, 2> const mine_values{static_cast<std::int64_t>(fnv(encode(description))),
+                                                complete_groups ? 1 : 0};
   auto const stream = gpu.acquire_stream();
   auto column       = cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT64},
-                                          1,
+                                          mine_values.size(),
                                           cudf::mask_state::UNALLOCATED,
                                           stream,
                                           gpu.get_default_allocator());
   RMM_CUDA_TRY(cudaMemcpyAsync(column->mutable_view().data<std::int64_t>(),
-                               &hash,
-                               sizeof(hash),
+                               mine_values.data(),
+                               sizeof(mine_values),
                                cudaMemcpyHostToDevice,
                                stream.get()));
   // The exchange sends from its own stream.
@@ -812,26 +814,33 @@ void require_same_description(plan_description const& description,
     mine,
     gpu,
     stream.get());
-  std::vector<std::int64_t> theirs(all.size());
+  std::vector<std::array<std::int64_t, 2>> theirs(all.size());
   // Held until the copies finish, so nothing spills the hashes meanwhile.
   std::vector<decltype(all.front()->to_read_only())> held;
   for (exchange::worker_t worker = 0; worker < all.size(); ++worker) {
     auto const& ro = held.emplace_back(all[worker]->to_read_only());
-    RMM_CUDA_TRY(cudaMemcpyAsync(&theirs[worker],
+    RMM_CUDA_TRY(cudaMemcpyAsync(theirs[worker].data(),
                                  get_cudf_table_view(ro).column(0).data<std::int64_t>(),
-                                 sizeof(std::int64_t),
+                                 sizeof(mine_values),
                                  cudaMemcpyDeviceToHost,
                                  stream.get()));
   }
   stream.sync();
+  bool every = true;
   for (exchange::worker_t worker = 0; worker < all.size(); ++worker) {
-    if (theirs[worker] != hash) {
+    if (theirs[worker][0] != mine_values[0]) {
       throw sirius::invalid_input_exception(
         "distributed execution: worker {} planned this query differently from worker {}",
         worker,
         service.worker());
     }
+    every = every && theirs[worker][1] != 0;
   }
+  if (complete_groups && !every) {
+    SIRIUS_LOG_WARN(
+      "[complete-group HAVING] not applied: enable_complete_group_having is off on another worker");
+  }
+  return every;
 }
 
 namespace {
@@ -1389,7 +1398,7 @@ std::optional<plan_description> prepare(duckdb::unique_ptr<op::sirius_physical_o
 /// Where the workers of a query talk before any row moves: they compare the descriptions that
 /// they built, their own or the given one. No worker runs before every worker has built one.
 /// Then every worker takes part in the proofs of @p plan's complete-group HAVINGs, unless
-/// @p footers is empty: turned off (operator_params.enable_complete_group_having).
+/// @p footers is empty on any worker: turned off (operator_params.enable_complete_group_having).
 void start(plan_description const& built,
            op::sirius_physical_operator const& plan,
            exchange::exchange_service& service,
@@ -1398,14 +1407,17 @@ void start(plan_description const& built,
            parquet_footer_reader footers)
 {
   auto const started = std::chrono::steady_clock::now();
-  require_same_description(built, service, gpu, query);
+  bool const complete_groups =
+    require_same_description(built, service, gpu, query, static_cast<bool>(footers));
   SIRIUS_LOG_INFO("distributed plan: query {} compared descriptions with {} workers in {} ms",
                   query,
                   service.world_size(),
                   std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - started)
                     .count());
-  if (footers) { complete_group_pass{std::move(footers), &service, &gpu, query}.visit(plan); }
+  if (complete_groups) {
+    complete_group_pass{std::move(footers), &service, &gpu, query}.visit(plan);
+  }
 }
 
 }  // namespace

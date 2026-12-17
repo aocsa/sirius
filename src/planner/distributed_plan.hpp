@@ -201,15 +201,21 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *
  * Every worker of @p service calls it before it runs the query, with the description that it
  * built: its own, or the one it was given. It blocks until every worker has called it, in an
- * all-gather of a hash of the descriptions' bytes on the query's last stream id.
+ * all-gather of a hash of the descriptions' bytes and of @p complete_groups on the query's last
+ * stream id.
  *
+ * @param complete_groups Whether this worker can take part in the proofs of the plan's
+ *        complete-group HAVINGs (operator_params.enable_complete_group_having).
+ * @return Whether every worker can. The proofs gather from every worker, so every worker takes
+ *         part or none does.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
  *         worker; the exchange's error if the query was aborted meanwhile.
  */
-void require_same_description(plan_description const& description,
+bool require_same_description(plan_description const& description,
                               exchange::exchange_service& service,
                               cucascade::memory::memory_space& gpu,
-                              std::uint64_t query);
+                              std::uint64_t query,
+                              bool complete_groups = false);
 
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
@@ -225,7 +231,8 @@ void require_same_description(plan_description const& description,
  * exchange, the partial groups already whole and failing it, when @p footers shows that no key
  * strictly inside a row group's key range is in another row group (see complete_group_having).
  * That is proved as the plan starts, with or without a given description: every worker sends the
- * key ranges of the files of its shard in an all-gather, and blocks until every worker has.
+ * key ranges of the files of its shard in an all-gather, and blocks until every worker has. No
+ * worker does unless every worker has @p footers; the workers agree on that with the descriptions.
  *
  * Every worker must build the same plan: this blocks before it returns until every worker of
  * @p service has built one, comparing the bytes of their descriptions in an all-gather. So no
