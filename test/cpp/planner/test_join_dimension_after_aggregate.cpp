@@ -195,13 +195,29 @@ struct late_join_fixture {
 /// nation with @p nation_join, by nation name and order year.
 std::string by_nation_and_year(
   std::string const& aggregates  = "sum(amount)",
-  std::string const& nation_join = "join nation on s_nationkey = n_nationkey")
+  std::string const& nation_join = "join nation on s_nationkey = n_nationkey",
+  std::string const& lineitem    = "lineitem")
 {
   return "select nation, o_year, " + aggregates +
          " from (select n_name as nation, extract(year from o_orderdate) as o_year, "
-         "l_extendedprice * (1 - l_discount) as amount, l_quantity, l_suppkey from lineitem join "
-         "orders on o_orderkey = l_orderkey join supplier on s_suppkey = l_suppkey " +
+         "l_extendedprice * (1 - l_discount) as amount, l_quantity, l_suppkey from " +
+         lineitem +
+         " join orders on o_orderkey = l_orderkey join supplier on s_suppkey = l_suppkey " +
          nation_join + ") group by nation, o_year order by nation, o_year";
+}
+
+/// TPC-H Q9 over @p lineitem and @p partsupp.
+std::string tpch_q9(std::string const& lineitem = "lineitem",
+                    std::string const& partsupp = "partsupp")
+{
+  return "select nation, o_year, sum(amount) as sum_profit from (select n_name as nation, "
+         "extract(year from o_orderdate) as o_year, l_extendedprice * (1 - l_discount) - "
+         "ps_supplycost * l_quantity as amount from part, supplier, " +
+         lineitem + ", " + partsupp +
+         ", orders, nation where s_suppkey = l_suppkey and ps_suppkey = l_suppkey and ps_partkey "
+         "= l_partkey and p_partkey = l_partkey and o_orderkey = l_orderkey and s_nationkey = "
+         "n_nationkey and p_name like '%green%') as profits group by nation, o_year order by "
+         "nation, o_year desc";
 }
 
 // Four names over two order years: suppliers 0 to 8 have nations 0 to 4, which carry the names
@@ -214,18 +230,7 @@ TEST_CASE_METHOD(late_join_fixture,
                  "a lookup table that only names GROUP BY keys is joined after the aggregate",
                  "[planner][join_dimension_after_aggregate]")
 {
-  SECTION("TPC-H Q9")
-  {
-    expect_moved(
-      1,
-      "select nation, o_year, sum(amount) as sum_profit from (select n_name as nation, "
-      "extract(year from o_orderdate) as o_year, l_extendedprice * (1 - l_discount) - "
-      "ps_supplycost * l_quantity as amount from part, supplier, lineitem, partsupp, orders, "
-      "nation where s_suppkey = l_suppkey and ps_suppkey = l_suppkey and ps_partkey = l_partkey "
-      "and p_partkey = l_partkey and o_orderkey = l_orderkey and s_nationkey = n_nationkey and "
-      "p_name like '%green%') as profits group by nation, o_year order by nation, o_year desc",
-      names_and_years);
-  }
+  SECTION("TPC-H Q9") { expect_moved(1, tpch_q9(), names_and_years); }
   SECTION("TPC-H Q9's shape") { expect_moved(1, by_nation_and_year(), names_and_years); }
   SECTION("min, max and a narrow sum")
   {
@@ -270,6 +275,33 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a lookup join below DOUBLE arithmetic, which DuckDB calls fallible, moves",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  // Halves and quarters keep every sum exact in any order of addition.
+  parquet_table("lineitem_double",
+                "SELECT (i % 500)::BIGINT AS l_orderkey, (i % 37)::BIGINT AS l_partkey, (i % "
+                "11)::BIGINT AS l_suppkey, ((i % 50) + 1)::DOUBLE AS l_quantity, ((i % 100) * "
+                "0.5)::DOUBLE AS l_extendedprice, ((i % 4) * 0.25)::DOUBLE AS l_discount FROM "
+                "range(4000) t(i)");
+  parquet_table("partsupp_double",
+                "SELECT ps_partkey, ps_suppkey, ps_supplycost::DOUBLE AS ps_supplycost FROM "
+                "partsupp");
+  SECTION("TPC-H Q9")
+  {
+    expect_moved(1, tpch_q9("lineitem_double", "partsupp_double"), names_and_years);
+  }
+  SECTION("a lookup table with repeated keys")
+  {
+    expect_moved(1,
+                 by_nation_and_year("sum(amount), min(l_quantity), max(amount)",
+                                    "join nation_twice on s_nationkey = n_nationkey",
+                                    "lineitem_double"),
+                 names_and_years + 2);
+  }
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "a lookup join that filters, feeds an expression or cannot be merged stays below "
                  "the aggregate",
                  "[planner][join_dimension_after_aggregate]")
@@ -304,16 +336,26 @@ TEST_CASE_METHOD(late_join_fixture,
                  "a late lookup preserves the rows on which fallible and volatile expressions run",
                  "[planner][join_dimension_after_aggregate]")
 {
-  // Key 2 lies inside the lookup range but has no match. Only the join removes its bad value.
+  // Key 2 lies inside the lookup range but has no match. Only the join removes its bad values.
   parquet_table("facts",
                 "SELECT (i % 4)::BIGINT AS k, CASE WHEN i % 4 = 2 THEN 'bad' ELSE '1' END AS v, "
-                "CASE WHEN i % 4 = 2 THEN 'bad' ELSE '2026-01-01' END AS d "
-                "FROM range(3000) t(i)");
+                "CASE WHEN i % 4 = 2 THEN 'bad' ELSE '2026-01-01' END AS d, CASE WHEN i % 4 = 2 "
+                "THEN 1e308 ELSE 1 END::DOUBLE AS x FROM range(3000) t(i)");
   parquet_table("labels",
                 "SELECT i::BIGINT AS id, 'label' || i AS label FROM range(4) t(i) WHERE i <> 2");
   expect_moved(0,
                "SELECT label, sum(CAST(v AS INTEGER)) FROM facts JOIN labels ON k = id GROUP BY "
                "label ORDER BY label",
+               3);
+  // DOUBLE arithmetic overflows to infinity on key 2 without throwing.
+  expect_moved(1,
+               "SELECT label, sum(x * 10) FROM facts JOIN labels ON k = id GROUP BY label ORDER "
+               "BY label",
+               3);
+  // A cast of that infinity to INTEGER throws.
+  expect_moved(0,
+               "SELECT label, sum(CAST(x * 10 AS INTEGER)) FROM facts JOIN labels ON k = id GROUP "
+               "BY label ORDER BY label",
                3);
   // A cast feeding year() can throw even though extracting the year of a DATE column is safe.
   expect_moved(0,

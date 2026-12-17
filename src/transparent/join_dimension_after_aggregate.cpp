@@ -157,6 +157,44 @@ bool extracts_year(Expression const& expression)
          args[0]->GetReturnType() == duckdb::LogicalType::DATE && column_ref(*args[0]).has_value();
 }
 
+bool is_floating(duckdb::LogicalType const& type)
+{
+  return type.id() == duckdb::LogicalTypeId::FLOAT || type.id() == duckdb::LogicalTypeId::DOUBLE;
+}
+
+// DuckDB marks its whole arithmetic function sets fallible. Its built-in +, - and * over FLOAT
+// or DOUBLE follow IEEE 754 and return an infinity or NaN instead of throwing (as in Q9 on
+// DOUBLE money columns). Division is left out.
+bool floating_arithmetic(Expression const& expression)
+{
+  if (expression.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION) { return false; }
+  auto const& call = expression.Cast<duckdb::BoundFunctionExpression>();
+  auto const& fn   = call.Function();
+  auto const& name = fn.GetName().GetIdentifierName();
+  auto const& args = call.GetChildren();
+  return (name == "+" || name == "-" || name == "*") &&
+         fn.GetCatalogName().GetIdentifierName() == SYSTEM_CATALOG &&
+         fn.GetSchemaName().GetIdentifierName() == DEFAULT_SCHEMA &&
+         is_floating(call.GetReturnType()) &&
+         std::all_of(args.begin(), args.end(), [](unique_ptr<Expression> const& arg) {
+           return is_floating(arg->GetReturnType());
+         });
+}
+
+/// Whether evaluating @p expression can throw: DuckDB's CanThrow, except for the functions above.
+bool can_throw(Expression const& expression)
+{
+  if (expression.GetExpressionClass() == duckdb::ExpressionClass::BOUND_FUNCTION &&
+      !extracts_year(expression) && !floating_arithmetic(expression)) {
+    return expression.CanThrow();
+  }
+  // DuckDB counts only functions as throwing; any other expression throws through its children.
+  bool found = false;
+  duckdb::ExpressionIterator::EnumerateChildren(
+    expression, [&](Expression const& child) { found = found || can_throw(child); });
+  return found;
+}
+
 // Moving the join can evaluate expressions on unmatched rows, or fewer times when the
 // lookup key repeats. Preserve both errors and the evaluation count of volatile expressions.
 bool needs_original_rows(LogicalOperator const& op)
@@ -164,8 +202,7 @@ bool needs_original_rows(LogicalOperator const& op)
   bool needed = false;
   duckdb::LogicalOperatorVisitor::EnumerateExpressions(
     op, [&](unique_ptr<Expression> const* expression) {
-      needed = needed || (*expression)->IsVolatile() ||
-               ((*expression)->CanThrow() && !extracts_year(**expression));
+      needed = needed || (*expression)->IsVolatile() || can_throw(**expression);
     });
   return needed;
 }
