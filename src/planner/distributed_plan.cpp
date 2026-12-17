@@ -77,14 +77,6 @@ enum class placement {
   worker0,  ///< On worker 0; what other workers hold is not part of the result.
 };
 
-/// A join's Bloom filters are sized for its estimated build rows, within these bounds and
-/// merged_bloom_keys()'s budget: the same size on every worker, since every worker plans the same
-/// estimate and, with like GPUs and settings, the same budget. Where the budgets differ the sizes
-/// do: workers that plan for themselves then fail the description check, and a worker that
-/// follows a description builds worker 0's size, or refuses one that its own budget does not
-/// hold. A budget under the smallest size merges no filters.
-constexpr std::size_t min_bloom_keys = std::size_t{1} << 16;
-constexpr std::size_t max_bloom_keys = std::size_t{1} << 30;
 /// A hash join whose estimated build has fewer rows publishes no merged Bloom filters.
 constexpr std::size_t min_merged_build_rows = std::size_t{1} << 14;
 /// A join's build side is broadcast, and its probe side stays where it is, when the whole build
@@ -301,18 +293,18 @@ struct rewriter {
       decided.filters = plan_description::join::filter_publication::cancelled;
       return decided;
     }
-    auto const keys       = join.dynamic_filter_plan().admitted_keys().size();
-    auto const bloom_keys = merged_bloom_keys(
-      build_rows, join.dynamic_filter_plan().max_bloom_bytes_per_gpu(), world, keys);
+    auto const keys = join.dynamic_filter_plan().admitted_keys().size();
+    auto const max_keys =
+      merged_bloom_key_cap(join.dynamic_filter_plan().max_bloom_bytes_per_gpu(), world, keys);
     // The filter is optional, so it does not take more than the budget. A worker with another
     // budget may decide otherwise: the descriptions then differ, and where the workers compare
     // them the query fails on every worker.
-    if (!bloom_keys) {
+    if (!max_keys) {
       decided.filters = plan_description::join::filter_publication::cancelled;
       return decided;
     }
     decided.filters        = plan_description::join::filter_publication::merged;
-    decided.bloom_keys     = *bloom_keys;
+    decided.bloom_keys     = *max_keys;
     decided.filter_streams = keys;
     return decided;
   }
@@ -345,13 +337,14 @@ struct rewriter {
         duckdb::JoinTypeToString(join.join_type),
         publishes ? "cannot wait for a merge" : "publishes none");
     }
-    if (decided.bloom_keys < min_bloom_keys || decided.bloom_keys > max_bloom_keys) {
+    if (decided.bloom_keys < op::merged_bloom_min_keys ||
+        decided.bloom_keys > op::merged_bloom_max_keys) {
       throw sirius::invalid_input_exception(
         "distributed execution: the plan's description sizes a join's merged Bloom filters for "
         "{} keys, and no worker sizes them outside {} to {}",
         decided.bloom_keys,
-        min_bloom_keys,
-        max_bloom_keys);
+        op::merged_bloom_min_keys,
+        op::merged_bloom_max_keys);
     }
     auto const keys = join.dynamic_filter_plan().admitted_keys().size();
     if (keys != decided.filter_streams) {
@@ -361,10 +354,10 @@ struct rewriter {
         decided.filter_streams,
         keys);
     }
-    // Worker 0 sized the filters from its own budget. This worker holds that size, or it
-    // refuses the description: it does not build another size.
+    // Worker 0 capped the filters from its own budget. This worker holds that cap, or it
+    // refuses the description: it does not build Blooms its own budget does not hold.
     auto const budget = join.dynamic_filter_plan().max_bloom_bytes_per_gpu();
-    auto const holds  = merged_bloom_keys(max_bloom_keys, budget, service->world_size(), keys);
+    auto const holds  = merged_bloom_key_cap(budget, service->world_size(), keys);
     if (!holds || decided.bloom_keys > *holds) {
       throw sirius::invalid_input_exception(
         "distributed execution: the plan's description sizes a join's merged Bloom filters for "
@@ -380,6 +373,7 @@ struct rewriter {
     next_stream += static_cast<std::uint32_t>(keys);
     install_filter_merge(join,
                          std::make_shared<op::bloom_all_gather_merge>(service, first, keys, *gpu),
+                         service->world_size(),
                          decided.bloom_keys);
   }
 
@@ -1226,24 +1220,26 @@ void check_distributed_scan(op::sirius_physical_table_scan const& scan,
   }
 }
 
-std::optional<std::size_t> merged_bloom_keys(std::size_t build_rows,
-                                             std::uint64_t budget_bytes,
-                                             std::size_t world,
-                                             std::size_t keys)
+std::optional<std::size_t> merged_bloom_key_cap(std::uint64_t budget_bytes,
+                                                std::size_t world,
+                                                std::size_t keys)
 {
   constexpr std::size_t bytes_per_key = op::bloom_target_bits_per_key / 8;
   auto const within_budget =
     static_cast<std::size_t>(budget_bytes / ((world + 1) * keys) / bytes_per_key);
-  if (within_budget < min_bloom_keys) { return std::nullopt; }
-  return std::clamp(build_rows, min_bloom_keys, std::min(within_budget, max_bloom_keys));
+  if (within_budget < op::merged_bloom_min_keys) { return std::nullopt; }
+  return std::min(within_budget, op::merged_bloom_max_keys);
 }
 
 void install_filter_merge(op::sirius_physical_hash_join& join,
                           std::shared_ptr<op::cross_worker_filter_merge> merge,
-                          std::size_t bloom_keys)
+                          std::size_t workers,
+                          std::size_t max_keys)
 {
   join.dynamic_filter_session().set_cross_worker_merge(
-    std::move(merge), op::merged_bloom_policy(join.dynamic_filter_plan().policy(), bloom_keys));
+    std::move(merge),
+    op::merged_bloom_policy(
+      join.dynamic_filter_plan().policy(), workers, op::merged_bloom_min_keys, max_keys));
   // finish_input() never waits: a publication not yet started leaves each key's merge, and one
   // already running completes on its own.
   join.children[1]->add_finalize_listener(
