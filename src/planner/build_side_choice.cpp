@@ -103,6 +103,34 @@ void remap(duckdb::LogicalOperator& op, std::vector<projection_map> const& maps)
   }
 }
 
+/// Whether the output of child @p child of @p op must keep its column order, when @p op's must
+/// (@p keeps): a join that swaps its sides puts its right side's columns first.
+bool child_keeps_order(duckdb::LogicalOperator const& op,
+                       std::size_t child,
+                       std::vector<projection_map> const& maps,
+                       bool keeps)
+{
+  switch (op.type) {
+    case duckdb::LogicalOperatorType::LOGICAL_PROJECTION:
+    case duckdb::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+      // They read their child's columns by binding.
+      return false;
+    case duckdb::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+      // A CTE read takes the definition's columns by position. Sirius's equal-join sharing makes
+      // CTEs whose definition is a join.
+      return child == 0 || keeps;
+    case duckdb::LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+    case duckdb::LogicalOperatorType::LOGICAL_UNION:
+    case duckdb::LogicalOperatorType::LOGICAL_EXCEPT:
+    case duckdb::LogicalOperatorType::LOGICAL_INTERSECT: return true;
+    default: break;
+  }
+  // remap() points a projection map at its columns' new positions.
+  return keeps && std::none_of(maps.begin(), maps.end(), [&](projection_map const& map) {
+           return map.child == child;
+         });
+}
+
 /// The bytes of one row @p op returns. A variable-size column counts as 16 bytes, the rule of
 /// push_narrowing_expressions.
 std::uint64_t row_bytes(duckdb::LogicalOperator& op)
@@ -123,22 +151,23 @@ bool at_least(std::uint64_t rows, std::uint64_t width, std::uint64_t bytes)
   return rows >= bytes / width + (bytes % width == 0 ? 0 : 1);
 }
 
-}  // namespace
-
-std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
-                                   duckdb::LogicalOperator& plan,
-                                   std::uint64_t min_build_bytes)
+/// swap_unfiltered_builds on @p plan, whose output keeps its column order if @p keeps_order.
+std::size_t swap_below(duckdb::ClientContext& context,
+                       duckdb::LogicalOperator& plan,
+                       std::uint64_t min_build_bytes,
+                       bool keeps_order)
 {
   // DuckDB's own swap runs before its last column lifetime pass, which rebuilds the projection
   // maps. This one runs after it: a swap below reorders the output of a child of @p plan, in which
   // @p plan's projection maps hold positions.
   auto const maps     = projection_maps(plan);
   std::size_t swapped = 0;
-  for (auto& child : plan.children) {
-    swapped += swap_unfiltered_builds(context, *child, min_build_bytes);
+  for (std::size_t i = 0; i < plan.children.size(); ++i) {
+    swapped += swap_below(
+      context, *plan.children[i], min_build_bytes, child_keeps_order(plan, i, maps, keeps_order));
   }
   if (swapped > 0) { remap(plan, maps); }
-  if (!swappable(plan)) { return swapped; }
+  if (keeps_order || !swappable(plan)) { return swapped; }
   auto& probe = *plan.children[0];
   auto& build = *plan.children[1];
   if (build_subtree_is_filtering(build) || build_relation_is_opaque(build) ||
@@ -160,6 +189,16 @@ std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
     ++swapped;
   }
   return swapped;
+}
+
+}  // namespace
+
+std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
+                                   duckdb::LogicalOperator& plan,
+                                   std::uint64_t min_build_bytes)
+{
+  // The plan's output is the query's result, whose columns are in order.
+  return swap_below(context, plan, min_build_bytes, true);
 }
 
 }  // namespace sirius::planner

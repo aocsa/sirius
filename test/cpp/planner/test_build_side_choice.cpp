@@ -39,7 +39,10 @@ namespace {
 
 /// What the fixture's optimizer extension does to the next plans DuckDB optimizes.
 struct swap_request : duckdb::OptimizerExtensionInfo {
-  bool enabled                  = false;
+  bool enabled = false;
+  /// Swap from the first join down, as if its output were the plan's, whose column order a
+  /// CTE read, a set operation or the query's result depends on.
+  bool from_first_join          = false;
   std::uint64_t min_build_bytes = 1;
   std::size_t swapped           = 0;
   std::string plan;
@@ -50,8 +53,13 @@ void rewrite(duckdb::OptimizerExtensionInput& input,
 {
   auto& request = static_cast<swap_request&>(*input.info);
   if (!request.enabled) { return; }
+  auto* from = plan.get();
+  while (request.from_first_join &&
+         from->type != duckdb::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    from = from->children[0].get();
+  }
   request.swapped =
-    sirius::planner::swap_unfiltered_builds(input.context, *plan, request.min_build_bytes);
+    sirius::planner::swap_unfiltered_builds(input.context, *from, request.min_build_bytes);
   request.plan = plan->ToString();
 }
 
@@ -175,6 +183,14 @@ TEST_CASE_METHOD(build_side_fixture,
                  "i_tag = t_id where i_name like '%green%' group by t_name, o_year order by "
                  "t_name, o_year",
                  6'000);
+}
+
+TEST_CASE_METHOD(build_side_fixture,
+                 "a join whose column order is read by position keeps its sides",
+                 "[build_side_choice]")
+{
+  request->from_first_join = true;
+  expect_swapped(0, items_by_year("where i_name like '%green%'"), 6'000);
 }
 
 TEST_CASE_METHOD(build_side_fixture,
