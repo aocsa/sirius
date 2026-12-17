@@ -122,10 +122,11 @@ class sirius_physical_exchange_sink : public sirius_physical_operator {
     return _range_layout;
   }
 
-  /// PARTIAL behind a partial aggregate, so its output is sent while the scans below it still
+  /// PIPELINE behind a partial aggregate, so its output is sent while the scans below it still
   /// run; the base rule otherwise. Behind the default FULL barrier a worker first held everything
   /// its partial aggregate made, which for a key with many groups is about the size of the
-  /// table, and spilled it before sending the first row.
+  /// table, and spilled it before sending the first row. Not PARTIAL: the spill order ranks a
+  /// PARTIAL input with its unfinished producer until the consumer has created a task.
   [[nodiscard]] MemoryBarrierType input_barrier_for(
     sirius_physical_operator const& producer) const override;
 

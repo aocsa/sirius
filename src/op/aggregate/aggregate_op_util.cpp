@@ -24,6 +24,7 @@
 #include "op/cudf_sort_order.hpp"
 #include "sirius/exception.hpp"
 
+#include <cudf/binaryop.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -695,27 +696,88 @@ std::unordered_set<int> decimal_sums_to_narrow(cudf::table_view const& table,
   return narrow;
 }
 
+namespace {
+
+/// What decimal128_magnitude_sum() counts its whole part in: 10^10, more than the rows one column
+/// holds.
+constexpr unsigned __int128 decimal128_magnitude_unit = 10'000'000'000ULL;
+
+/// sum(|v|) over the valid rows of a DECIMAL128 column: `units` x 10^10 + `rest`.
+struct decimal128_magnitude_total {
+  unsigned __int128 units = 0;
+  unsigned __int128 rest  = 0;
+};
+
+/// The exact sum(|v|) over the valid rows of @p column (DECIMAL128). Each value is divided by
+/// 10^10 before it is added and what the division left is added apart, so neither total of one
+/// column (fewer than 2^31 rows) leaves 128 bits.
+decimal128_magnitude_total decimal128_magnitude_sum(cudf::column_view const& column,
+                                                    ::cuda::stream_ref stream,
+                                                    rmm::device_async_resource_ref mr)
+{
+  auto const coarse_type = cudf::data_type{cudf::type_id::DECIMAL128, column.type().scale() + 10};
+  // v = whole + rest, whole a multiple of 10^10 and rest of v's sign: |v| = |whole| + |rest|.
+  auto const coarse = cudf::cast(column, coarse_type, stream, mr);
+  auto const whole  = cudf::cast(coarse->view(), column.type(), stream, mr);
+  auto const rest   = cudf::binary_operation(
+    column, whole->view(), cudf::binary_operator::SUB, column.type(), stream, mr);
+  auto const total = [&](cudf::column_view const& values) {
+    auto const magnitudes = cudf::unary_operation(values, cudf::unary_operator::ABS, stream, mr);
+    auto const sum        = cudf::reduce(magnitudes->view(),
+                                  *cudf::make_sum_aggregation<cudf::reduce_aggregation>(),
+                                  values.type(),
+                                  stream,
+                                  mr);
+    using scalar          = cudf::fixed_point_scalar<numeric::decimal128>;
+    return static_cast<unsigned __int128>(static_cast<scalar const&>(*sum).value(stream));
+  };
+  return {total(coarse->view()), total(rest->view())};
+}
+
+}  // namespace
+
 void require_decimal128_partial_sums_in_range(std::vector<cudf::column_view> const& partials,
                                               ::cuda::stream_ref stream,
                                               rmm::device_async_resource_ref mr)
 {
   constexpr auto limit = static_cast<unsigned __int128>(std::numeric_limits<__int128_t>::max());
+  auto const checked   = [](cudf::column_view const& column) {
+    return column.type().id() == cudf::type_id::DECIMAL128 && !column.is_empty() &&
+           column.null_count() != column.size();
+  };
   // The merged total, and every sum along the way, is at most the sum of rows x max |v| per column.
-  unsigned __int128 bound = 0;
-  for (auto const& column : partials) {
-    if (column.type().id() != cudf::type_id::DECIMAL128 || column.is_empty() ||
-        column.null_count() == column.size()) {
-      continue;
+  auto const fits_by_range = [&] {
+    unsigned __int128 bound = 0;
+    for (auto const& column : partials) {
+      if (!checked(column)) { continue; }
+      auto const range = sirius::compute_exact_numeric_range(column, stream, mr);
+      if (!range) { throw_decimal128_sum_overflow(); }
+      auto const max_abs =
+        std::max(decimal128_magnitude(range->minimum), decimal128_magnitude(range->maximum));
+      auto const rows = static_cast<unsigned __int128>(column.size());
+      if (decimal128_sum_may_overflow(rows, max_abs) || rows * max_abs > limit - bound) {
+        return false;
+      }
+      bound += rows * max_abs;
     }
-    auto const range = sirius::compute_exact_numeric_range(column, stream, mr);
-    if (!range) { throw_decimal128_sum_overflow(); }
-    auto const max_abs =
-      std::max(decimal128_magnitude(range->minimum), decimal128_magnitude(range->maximum));
-    auto const rows = static_cast<unsigned __int128>(column.size());
-    if (decimal128_sum_may_overflow(rows, max_abs) || rows * max_abs > limit - bound) {
+    return true;
+  };
+  if (fits_by_range()) { return; }
+  // rows x max |v| overstates a column whose values differ widely: the partials of several
+  // aggregate batches meet in one column behind a PARTITION that hashed them in one task. The sum
+  // of the magnitudes bounds the same sums, and a total of exactly 2^127 - 1 still passes.
+  decimal128_magnitude_total total;
+  for (auto const& column : partials) {
+    if (!checked(column)) { continue; }
+    auto const sum = decimal128_magnitude_sum(column, stream, mr);
+    total.rest += sum.rest;
+    total.units += sum.units + total.rest / decimal128_magnitude_unit;
+    total.rest %= decimal128_magnitude_unit;
+    if (total.units > limit / decimal128_magnitude_unit ||
+        (total.units == limit / decimal128_magnitude_unit &&
+         total.rest > limit % decimal128_magnitude_unit)) {
       throw_decimal128_sum_overflow();
     }
-    bound += rows * max_abs;
   }
 }
 

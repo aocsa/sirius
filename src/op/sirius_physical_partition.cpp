@@ -142,9 +142,6 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   auto const count           = static_cast<int>(routing->placement->num_partitions());
   auto const& input_batch_ro = input_batches[0];
   auto* space                = input_batch_ro.get_memory_space();
-  if (space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU) {
-    _gpu_limit_bytes.store(space->get_max_memory(), std::memory_order_relaxed);
-  }
 
   auto record_actual_bytes = [&] {
     // Only successful executions contribute to the final projection-error report. In particular,
@@ -206,16 +203,19 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
     auto& publisher = _compressed_materialization_observer->get_event_publisher();
     // Inspect columns only when someone observes this activity.
     if (publisher.has_subscribers(sirius::event::event_type::compressed_materialization)) {
-      auto const view = get_cudf_table_view(input_batch_ro);
-      auto const width =
-        std::min<std::size_t>(static_cast<std::size_t>(view.num_columns()), types.size());
       uint64_t narrow_columns = 0;
-      for (std::size_t column_idx = 0; column_idx < width; ++column_idx) {
-        auto const actual = view.column(static_cast<cudf::size_type>(column_idx)).type();
-        // An alternate carrier (a widened SUM partial) is wider, not narrow.
-        if (actual != sirius::require_cudf_type(types[column_idx]) &&
-            !is_alternate_physical_type(column_idx, actual)) {
-          ++narrow_columns;
+      // Every batch of the task's input: a group can hold native and narrow batches.
+      for (auto const& batch : input_batches) {
+        auto const view = get_cudf_table_view(batch);
+        auto const width =
+          std::min<std::size_t>(static_cast<std::size_t>(view.num_columns()), types.size());
+        for (std::size_t column_idx = 0; column_idx < width; ++column_idx) {
+          auto const actual = view.column(static_cast<cudf::size_type>(column_idx)).type();
+          // An alternate carrier (a widened SUM partial) is wider, not narrow.
+          if (actual != sirius::require_cudf_type(types[column_idx]) &&
+              !is_alternate_physical_type(column_idx, actual)) {
+            ++narrow_columns;
+          }
         }
       }
       if (narrow_columns > 0) {
@@ -233,8 +233,13 @@ std::unique_ptr<operator_data> sirius_physical_partition::execute(const operator
   // Contribute to the accumulated filter before scattering to partitions: each batch of a group
   // on its own, as the observer accounts for its input batch by batch.
   if (_input_observer) {
+    // The IDs are resolved once for the group. A null batch has no ID, and then an index no
+    // longer names the same batch in both lists: the observer gets no ID.
+    auto const ids     = input.original_batch_ids();
+    auto const aligned = ids.size() == input.get_data_batches().size();
     for (std::size_t i = 0; i < input_batches.size(); ++i) {
-      if (auto const id = _input_observer->before_transform(input, i, input_batches[i], stream)) {
+      auto const original = aligned ? std::optional{ids[i]} : std::nullopt;
+      if (auto const id = _input_observer->before_transform(original, input_batches[i], stream)) {
         publication_ids.push_back(*id);
       }
     }
@@ -491,10 +496,6 @@ std::optional<task_creation_hint> sirius_physical_partition::get_next_task_hint(
     }
     set_layout(*fixed);
   }
-  if (awaits_input_group()) {
-    return task_creation_hint{TaskCreationHint::WAITING_FOR_INPUT_DATA,
-                              &ports.begin()->second->src_pipeline->get_operators()[0].get()};
-  }
   return sirius_physical_operator::get_next_task_hint();
 }
 
@@ -510,51 +511,8 @@ std::unique_ptr<operator_data> sirius_physical_partition::get_next_task_input_da
     set_layout(*fixed);
   }
   if (_input_observer && !_input_observer->before_claim()) { return nullptr; }
-  if (awaits_input_group()) { return nullptr; }
   if (auto group = claim_input_group()) { return group; }
   return sirius_physical_operator::get_next_task_input_data();
-}
-
-bool sirius_physical_partition::awaits_input_group()
-{
-  if (ports.size() != 1) { return false; }
-  auto const routing = layout();
-  auto const budget  = operator_options().concat_batch_bytes;
-  if (!routing || routing->mode != partition_mode::hash ||
-      routing->placement->num_partitions() < 2 || budget == 0) {
-    return false;
-  }
-  // Where claim_input_group() gives no group, a task takes one batch as it arrives.
-  if (_spec.preserve_input_order && _spec.key_columns.size() == 1) { return false; }
-  auto* port = ports.begin()->second;
-  // Without an estimate only a PARTIAL port waits: a PIPELINE port takes each batch as it arrives.
-  if (!_enable_size_estimation && port->type != MemoryBarrierType::PARTIAL) { return false; }
-  if (!port->repo || port->repo->get_ordering() == cucascade::data_repository_ordering::ORDERED ||
-      port->type == MemoryBarrierType::FULL || !port->src_pipeline ||
-      port->src_pipeline->is_pipeline_finished()) {
-    return false;
-  }
-  auto const group_bytes = input_group_bytes(
-    budget, routing->placement->num_partitions(), _gpu_limit_bytes.load(std::memory_order_relaxed));
-  std::lock_guard guard(lock);
-  uint64_t waiting = 0;
-  for (auto const id : port->repo->get_batch_ids(0)) {
-    if (auto const batch = port->repo->get_data_batch_by_id(id, 0)) {
-      waiting = memory::saturating_add(
-        waiting, static_cast<uint64_t>(batch->get_last_known_uncompressed_size_in_bytes()));
-    }
-    if (waiting >= group_bytes) { return false; }
-  }
-  return true;
-}
-
-uint64_t sirius_physical_partition::input_group_bytes(uint64_t concat_batch_bytes,
-                                                      std::size_t partitions,
-                                                      uint64_t gpu_limit_bytes) noexcept
-{
-  auto const for_outputs =
-    memory::saturating_mul(static_cast<uint64_t>(partitions), kGroupOutputBatchBytes);
-  return std::max(concat_batch_bytes, std::min(for_outputs, gpu_limit_bytes / kGroupGpuShare));
 }
 
 std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
@@ -562,19 +520,19 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   auto const routing = layout();
   // A task that hashes one batch into n partitions leaves n batches, so many small inputs leave
   // n times as many smaller ones: an exchange cuts every batch of its producer into one piece per
-  // rank before they arrive here. The inputs of one task are instead taken up to
+  // worker before they arrive here. The inputs of one task are instead taken up to
   // concat_batch_bytes, and their rows of one partition leave as one batch.
-  auto group_bytes = operator_options().concat_batch_bytes;
+  // The cap aims to keep the characters of a group's STRING columns under the size where cuDF
+  // moves a strings column to 64-bit offsets. A batch's size can be an estimate (a projection's
+  // view), so hash_partition() checks the characters again. Neither bounds a dictionary carrier
+  // that concatenate_carriers() decodes: its strings can be larger than the group.
+  auto group_bytes =
+    std::min<uint64_t>(operator_options().concat_batch_bytes,
+                       static_cast<uint64_t>(std::numeric_limits<cudf::size_type>::max()));
   if (!routing || routing->mode != partition_mode::hash ||
       routing->placement->num_partitions() < 2 || group_bytes == 0 || ports.size() != 1) {
     return nullptr;
   }
-  // With many partitions that budget leaves batches too small to be compressed when they are
-  // spilled (see kGroupOutputBatchBytes): the group is sized for its outputs, within a share of
-  // the GPU. Before a batch was seen on a GPU the limit is not known and the budget stays.
-  group_bytes = input_group_bytes(group_bytes,
-                                  routing->placement->num_partitions(),
-                                  _gpu_limit_bytes.load(std::memory_order_relaxed));
   // A sorted single key keeps its row order within each partition (see partition_spec), which a
   // concatenation of several sorted batches would not.
   if (_spec.preserve_input_order && _spec.key_columns.size() == 1) { return nullptr; }
@@ -587,27 +545,63 @@ std::unique_ptr<operator_data> sirius_physical_partition::claim_input_group()
   std::vector<std::shared_ptr<cucascade::data_batch>> group;
   uint64_t bytes                                     = 0;
   cucascade::memory::memory_space const* group_space = nullptr;
-  for (auto const id : port->repo->get_batch_ids(0)) {
+  // The queue's IDs are copied when the last copy has been walked to its end, not once per task:
+  // a task stops at the first batch that does not fit, and the next task starts there.
+  bool copied = false;
+  // The first batch this task passed over, in _claim_ids.
+  std::optional<std::size_t> passed_over;
+  while (true) {
+    if (_claim_next == _claim_ids.size()) {
+      if (copied) { break; }
+      _claim_ids  = port->repo->get_batch_ids(0);
+      _claim_next = 0;
+      copied      = true;
+      passed_over.reset();
+      continue;
+    }
+    auto const id    = _claim_ids[_claim_next];
     auto const batch = port->repo->get_data_batch_by_id(id, 0);
-    if (!batch) { continue; }
+    if (!batch) {
+      ++_claim_next;
+      continue;
+    }
     // A group is of one memory space, so that its task copies no batch from another GPU: where
     // a batch is tells where its task runs. A batch whose lock is taken (a spill in flight) joins
     // no group now.
     cucascade::memory::memory_space const* space = nullptr;
-    if (auto const locked = batch->try_to_read_only()) { space = locked->get_memory_space(); }
-    if (!group.empty() && (space == nullptr || space != group_space)) { continue; }
-    // The decoded size, read without the batch's lock.
-    auto const batch_bytes = batch->get_last_known_uncompressed_size_in_bytes();
+    uint64_t batch_bytes                         = 0;
+    if (auto const locked = batch->try_to_read_only(); locked && locked->get_data()) {
+      space       = locked->get_memory_space();
+      batch_bytes = locked->get_data()->get_uncompressed_data_size_in_bytes();
+    }
+    if (!group.empty() && (space == nullptr || space != group_space)) {
+      if (!passed_over) { passed_over = _claim_next; }
+      ++_claim_next;
+      continue;
+    }
     // A batch that passes the budget alone is a task of its own, as before.
     if (!group.empty() && batch_bytes > group_bytes - std::min(bytes, group_bytes)) { break; }
+    ++_claim_next;
     if (auto claimed = port->repo->pop_data_batch_by_id(id, 0)) {
       group.push_back(std::move(claimed));
       group_space = space;
-      bytes       = memory::saturating_add(bytes, static_cast<uint64_t>(batch_bytes));
+      bytes       = memory::saturating_add(bytes, batch_bytes);
       // A first batch that could not be read is a task of its own.
       if (group_space == nullptr) { break; }
+      // A task holds its inputs, a reordered copy of each and its outputs at once, about three
+      // times its group, and a retry after an out-of-memory holds the same group again. A group
+      // on a GPU therefore stays under an eighth of what that GPU may use, by the sizes its
+      // batches report. A group of batches on the host tier is not capped: where its task will
+      // run is not known here.
+      if (group.size() == 1 && group_space->get_tier() == cucascade::memory::Tier::GPU &&
+          group_space->get_max_memory() > 0) {
+        group_bytes = std::min<uint64_t>(group_bytes, group_space->get_max_memory() / 8);
+      }
     }
   }
+  // A batch that was passed over is first in line for the next task: the walk goes back to it,
+  // and finds no batch for the IDs this task claimed after it.
+  if (passed_over) { _claim_next = *passed_over; }
   if (group.empty()) { return nullptr; }
   return std::make_unique<pipelineable_operator_data>(std::move(group));
 }
@@ -619,14 +613,6 @@ void sirius_physical_partition::on_input_batch_pushed(std::string_view port,
     if (auto arrived = batch.try_to_read_only(); arrived && arrived->get_data()) {
       _received_bytes.fetch_add(arrived->get_data()->get_uncompressed_data_size_in_bytes(),
                                 std::memory_order_relaxed);
-    }
-  }
-  if (_gpu_limit_bytes.load(std::memory_order_relaxed) == 0) {
-    if (auto arrived = batch.try_to_read_only()) {
-      auto const* space = arrived->get_memory_space();
-      if (space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU) {
-        _gpu_limit_bytes.store(space->get_max_memory(), std::memory_order_relaxed);
-      }
     }
   }
   if (_input_observer) { _input_observer->on_arrival(port, batch); }
