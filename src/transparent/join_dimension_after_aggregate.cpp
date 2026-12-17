@@ -16,12 +16,14 @@
 
 #include "transparent/join_dimension_after_aggregate.hpp"
 
+#include <duckdb/common/constants.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/function/builtin_function_lookup.hpp>
 #include <duckdb/function/function_binder.hpp>
 #include <duckdb/optimizer/column_binding_replacer.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_aggregate.hpp>
@@ -141,6 +143,33 @@ bool reads_any(LogicalOperator const& op, std::vector<carrier> const& carriers)
   return found;
 }
 
+// DuckDB marks the entire date-part function set fallible. Its built-in year over a plain
+// DATE column (as in Q9) only extracts the year. A computed input could itself throw.
+bool extracts_year(Expression const& expression)
+{
+  if (expression.GetExpressionClass() != duckdb::ExpressionClass::BOUND_FUNCTION) { return false; }
+  auto const& call = expression.Cast<duckdb::BoundFunctionExpression>();
+  auto const& fn   = call.Function();
+  auto const& args = call.GetChildren();
+  return fn.GetName().GetIdentifierName() == "year" &&
+         fn.GetCatalogName().GetIdentifierName() == SYSTEM_CATALOG &&
+         fn.GetSchemaName().GetIdentifierName() == DEFAULT_SCHEMA && args.size() == 1 &&
+         args[0]->GetReturnType() == duckdb::LogicalType::DATE && column_ref(*args[0]).has_value();
+}
+
+// Moving the join can evaluate expressions on unmatched rows, or fewer times when the
+// lookup key repeats. Preserve both errors and the evaluation count of volatile expressions.
+bool needs_original_rows(LogicalOperator const& op)
+{
+  bool needed = false;
+  duckdb::LogicalOperatorVisitor::EnumerateExpressions(
+    op, [&](unique_ptr<Expression> const* expression) {
+      needed = needed || (*expression)->IsVolatile() ||
+               ((*expression)->CanThrow() && !extracts_year(**expression));
+    });
+  return needed;
+}
+
 std::uint64_t width_of(duckdb::LogicalType const& type)
 {
   auto const physical = type.InternalType();
@@ -205,6 +234,7 @@ std::optional<late_join> match_lookup(aggregate_site const& site,
   }
   for (auto it = path.rbegin(); it != path.rend(); ++it) {
     auto const& op = **it;
+    if (needs_original_rows(op)) { return std::nullopt; }
     if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
       if (reads_any(op, carriers)) { return std::nullopt; }
       continue;
@@ -336,6 +366,7 @@ std::optional<late_join> find_late_join(duckdb::ClientContext& context,
       aggregate.estimated_cardinality > max_late_join_rows || !child->has_estimated_cardinality) {
     return std::nullopt;
   }
+  if (needs_original_rows(aggregate)) { return std::nullopt; }
   auto merged = merging_aggregates(context, aggregate);
   if (!merged) { return std::nullopt; }
   std::vector<LogicalOperator*> path;

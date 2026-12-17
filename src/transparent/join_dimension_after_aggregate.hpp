@@ -45,7 +45,8 @@ inline constexpr duckdb::idx_t max_late_join_rows = 1'000'000;
 /// looked-up columns determine the key: two lookup rows with different keys can carry the same
 /// name. It needs every aggregate to merge with itself, so only `sum`, `min` and `max` qualify. A
 /// row whose foreign key is NULL or has no lookup row is dropped by the late join as the lookup
-/// join dropped it.
+/// join dropped it. Leave the join in place if the extra rows or changed multiplicity could
+/// expose a throwing expression or change the number of evaluations of a volatile expression.
 ///
 /// The late join and the second aggregate are extra work, worth it only when the looked-up
 /// columns are large against GPU memory, which is what makes a join below the aggregate spill. A

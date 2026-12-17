@@ -301,6 +301,33 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a late lookup preserves the rows on which fallible and volatile expressions run",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  // Key 2 lies inside the lookup range but has no match. Only the join removes its bad value.
+  parquet_table("facts",
+                "SELECT (i % 4)::BIGINT AS k, CASE WHEN i % 4 = 2 THEN 'bad' ELSE '1' END AS v, "
+                "CASE WHEN i % 4 = 2 THEN 'bad' ELSE '2026-01-01' END AS d "
+                "FROM range(3000) t(i)");
+  parquet_table("labels",
+                "SELECT i::BIGINT AS id, 'label' || i AS label FROM range(4) t(i) WHERE i <> 2");
+  expect_moved(0,
+               "SELECT label, sum(CAST(v AS INTEGER)) FROM facts JOIN labels ON k = id GROUP BY "
+               "label ORDER BY label",
+               3);
+  // A cast feeding year() can throw even though extracting the year of a DATE column is safe.
+  expect_moved(0,
+               "SELECT label, year(CAST(d AS DATE)) AS y, sum(k) FROM facts JOIN labels ON k = id "
+               "GROUP BY label, y ORDER BY label",
+               3);
+  // Keep the result reproducible while checking that a volatile input prevents the move.
+  expect_moved(0,
+               "SELECT label, min(random() * 0) FROM facts JOIN labels ON k = id GROUP BY label "
+               "ORDER BY label",
+               3);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "an aggregate estimated above the bound keeps its lookup join",
                  "[planner][join_dimension_after_aggregate]")
 {
