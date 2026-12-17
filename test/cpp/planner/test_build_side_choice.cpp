@@ -127,6 +127,7 @@ struct build_side_fixture {
     auto rewritten           = con.Query(sql);
     request->enabled         = false;
     INFO(request->plan);
+    INFO(rewritten->GetError());
     REQUIRE_FALSE(rewritten->HasError());
     CHECK(request->swapped == swapped);
     CHECK(original->RowCount() > 0);
@@ -152,6 +153,28 @@ TEST_CASE_METHOD(build_side_fixture,
   // The orders are estimated at 1000 rows of 12 bytes.
   expect_swapped(1, green, 1);
   expect_swapped(1, green, 6'000);
+}
+
+TEST_CASE_METHOD(build_side_fixture,
+                 "a join above a swapped join still takes the columns it took",
+                 "[build_side_choice]")
+{
+  parquet_table("tags", "SELECT i::BIGINT AS t_id, 'tag' || i AS t_name FROM range(10) t(i)");
+  parquet_table("tagged_items",
+                "SELECT i_orderkey, i_name, (i_orderkey % 10)::BIGINT AS i_tag, c1, c2 FROM items");
+  // In the written join order, the tags join is above the orders join and drops i_tag, which
+  // nothing above it reads: its projection map holds positions in the orders join's output. The
+  // orders are estimated at 12,000 bytes and the tags at 240.
+  run(
+    "SET disabled_optimizers = 'in_clause,compressed_materialization,"
+    "partial_aggregate_pushdown,grouping_sets,aggregate_reuse,distinct_aggregate_rewrite,"
+    "scalar_fn_pushdown,late_materialization,join_order'");
+  expect_swapped(1,
+                 "select t_name, extract(year from o_orderdate) as o_year, count(*), max(c1), "
+                 "max(c2) from tagged_items join orders on i_orderkey = o_orderkey join tags on "
+                 "i_tag = t_id where i_name like '%green%' group by t_name, o_year order by "
+                 "t_name, o_year",
+                 6'000);
 }
 
 TEST_CASE_METHOD(build_side_fixture,

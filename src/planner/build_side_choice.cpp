@@ -21,11 +21,14 @@
 #include <duckdb/common/enums/expression_type.hpp>
 #include <duckdb/common/enums/join_type.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
+#include <duckdb/planner/operator/logical_filter.hpp>
+#include <duckdb/planner/operator/logical_order.hpp>
 #include <log/logging.hpp>
 
 #include <algorithm>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 namespace sirius::planner {
 
@@ -57,6 +60,49 @@ void flip(duckdb::LogicalComparisonJoin& join)
   std::swap(join.left_projection_map, join.right_projection_map);
 }
 
+/// A projection map of an operator: positions in the output of one of its children.
+struct projection_map {
+  duckdb::vector<duckdb::ProjectionIndex>* positions;
+  std::size_t child;
+  /// The columns it takes, read while the positions are right.
+  duckdb::vector<duckdb::ColumnBinding> taken;
+};
+
+/// The non-empty projection maps of @p op.
+std::vector<projection_map> projection_maps(duckdb::LogicalOperator& op)
+{
+  std::vector<projection_map> maps;
+  auto const add = [&](duckdb::vector<duckdb::ProjectionIndex>& positions, std::size_t child) {
+    if (positions.empty()) { return; }
+    maps.push_back(
+      {&positions,
+       child,
+       duckdb::LogicalOperator::MapBindings(op.children[child]->GetColumnBindings(), positions)});
+  };
+  if (auto* join = dynamic_cast<duckdb::LogicalJoin*>(&op)) {
+    add(join->left_projection_map, 0);
+    add(join->right_projection_map, 1);
+  } else if (op.type == duckdb::LogicalOperatorType::LOGICAL_FILTER) {
+    add(op.Cast<duckdb::LogicalFilter>().projection_map, 0);
+  } else if (op.type == duckdb::LogicalOperatorType::LOGICAL_ORDER_BY) {
+    add(op.Cast<duckdb::LogicalOrder>().projection_map, 0);
+  }
+  return maps;
+}
+
+/// Points each of @p maps of @p op at the columns it took, in its child's reordered output.
+void remap(duckdb::LogicalOperator& op, std::vector<projection_map> const& maps)
+{
+  for (auto const& map : maps) {
+    auto const bindings = op.children[map.child]->GetColumnBindings();
+    for (std::size_t i = 0; i < map.taken.size(); ++i) {
+      auto const at = std::find(bindings.begin(), bindings.end(), map.taken[i]);
+      (*map.positions)[i] =
+        duckdb::ProjectionIndex(static_cast<duckdb::idx_t>(at - bindings.begin()));
+    }
+  }
+}
+
 /// The bytes of one row @p op returns. A variable-size column counts as 16 bytes, the rule of
 /// push_narrowing_expressions.
 std::uint64_t row_bytes(duckdb::LogicalOperator& op)
@@ -83,10 +129,15 @@ std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
                                    duckdb::LogicalOperator& plan,
                                    std::uint64_t min_build_bytes)
 {
+  // DuckDB's own swap runs before its last column lifetime pass, which rebuilds the projection
+  // maps. This one runs after it: a swap below reorders the output of a child of @p plan, in which
+  // @p plan's projection maps hold positions.
+  auto const maps     = projection_maps(plan);
   std::size_t swapped = 0;
   for (auto& child : plan.children) {
     swapped += swap_unfiltered_builds(context, *child, min_build_bytes);
   }
+  if (swapped > 0) { remap(plan, maps); }
   if (!swappable(plan)) { return swapped; }
   auto& probe = *plan.children[0];
   auto& build = *plan.children[1];
