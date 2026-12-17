@@ -1441,6 +1441,17 @@ TEST_CASE("refresh_cross_schedule takes an unfolded RIGHT probe partition that h
     build_repo.add_data_batch(batch());
     REQUIRE_NOTHROW(f.hash_join->refresh_cross_schedule());
   }
+  SECTION("with a build batch a join that counts its build matches still needs the probe folded")
+  {
+    f.hash_join->enable_build_counts(
+      {.build_key = 0, .probe_value = std::nullopt, .unmatched_fill = 1},
+      sirius::from_duckdb_vec(duckdb::vector<duckdb::LogicalType>{duckdb::LogicalType::INTEGER,
+                                                                  duckdb::LogicalType::BIGINT}));
+    REQUIRE_FALSE(f.hash_join->records_matches());
+    build_repo.add_data_batch(batch());
+    REQUIRE_THROWS_WITH(f.hash_join->refresh_cross_schedule(),
+                        Catch::Matchers::ContainsSubstring("single concat-folded probe batch"));
+  }
 }
 
 TEST_CASE("probe bytes are only unweighted in BUILD_PROBE mode",
