@@ -27,6 +27,7 @@
 #include "op/scan/iceberg_dv_preparation.hpp"
 #include "op/scan/puffin_reader.hpp"
 #include "scan_manager/preparation_test_support.hpp"
+#include "sirius/exception.hpp"
 #include "yyjson.hpp"
 
 #include <rmm/cuda_device.hpp>
@@ -39,6 +40,8 @@
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 #include <cucascade/memory/memory_reservation_manager.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <duckdb/common/multi_file/multi_file_function.hpp>
+#include <duckdb/common/multi_file/multi_file_reader.hpp>
 #include <duckdb/common/multi_file/multi_file_states.hpp>
 #include <duckdb/common/string_util.hpp>
 #include <duckdb/common/types/blob.hpp>
@@ -66,6 +69,7 @@
 #include <utils/log_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
 #include <utils/pipeline_conversion_test_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -323,14 +327,7 @@ class MultiFormatFixtureBase {
     auto after_gpu_stats = sirius::test::get_transparent_execution_stats(*con);
     require_route(before_gpu_stats, after_gpu_stats, route);
 
-    // Run on CPU (disable transparent execution)
-    con->Query("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    con->Query("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    REQUIRE_FALSE(cpu_result->HasError());
-    auto after_cpu_stats = sirius::test::get_transparent_execution_stats(*con);
-    sirius::test::require_transparent_execution_delta(after_gpu_stats, after_cpu_stats, 0, 0, 0);
+    auto cpu_result = sirius::test::run_cpu_query(*con, query);
 
     REQUIRE(gpu_result->ColumnCount() == cpu_result->ColumnCount());
     REQUIRE(gpu_result->RowCount() == cpu_result->RowCount());
@@ -976,7 +973,8 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
 
   /// Read from the metadata JSON `version-hint.text` points at. yyjson rather than the json
   /// extension, which the test environment does not install.
-  int64_t current_snapshot_id(const std::string& table_path)
+  sirius::op::scan::iceberg_snapshot_binding fixture_snapshot(
+    std::string const& table_path, std::optional<int64_t> selected = std::nullopt)
   {
     fs::path const meta_dir = fs::path(table_path) / "metadata";
     fs::path metadata_json;
@@ -1000,19 +998,23 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
     INFO("iceberg table metadata: " << metadata_json.string());
     REQUIRE(fs::exists(metadata_json));
 
-    std::ifstream f(metadata_json, std::ios::binary);
-    REQUIRE(f);
-    std::string const text{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-
-    auto* doc = duckdb_yyjson::yyjson_read(text.data(), text.size(), 0);
-    REQUIRE(doc != nullptr);
-    auto* root = duckdb_yyjson::yyjson_doc_get_root(doc);
-    auto* cur  = duckdb_yyjson::yyjson_obj_get(root, "current-snapshot-id");
-    REQUIRE(cur != nullptr);
-    auto const id = duckdb_yyjson::yyjson_get_sint(cur);
-    duckdb_yyjson::yyjson_doc_free(doc);
+    using namespace duckdb_yyjson;
+    std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+      yyjson_read_file(metadata_json.c_str(), 0, nullptr, nullptr), yyjson_doc_free);
+    REQUIRE(doc);
+    auto* root       = yyjson_doc_get_root(doc.get());
+    auto const* uuid = yyjson_get_str(yyjson_obj_get(root, "table-uuid"));
+    REQUIRE(uuid);
+    auto const id = selected.value_or(yyjson_get_sint(yyjson_obj_get(root, "current-snapshot-id")));
     REQUIRE(id > 0);
-    return id;
+    // The historical snapshots used by the key-range tests share the current schema.
+    auto const schema = yyjson_get_sint(yyjson_obj_get(root, "current-schema-id"));
+    return {uuid, id, static_cast<int32_t>(schema)};
+  }
+
+  int64_t current_snapshot_id(std::string const& table_path)
+  {
+    return fixture_snapshot(table_path).snapshot_id;
   }
 
   /**
@@ -1026,6 +1028,13 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
   {
     INFO("delete-file canary for " << table_path);
     REQUIRE(delete_file_count(table_path) == expected);
+  }
+
+  static void check_missing_evidence(auto const& before, auto const& after)
+  {
+    constexpr auto index =
+      static_cast<std::size_t>(sirius::op::scan::verdict_reason::evidence_missing);
+    CHECK(after.semantic_declines[index] == before.semantic_declines[index] + 1);
   }
 
   /**
@@ -1051,25 +1060,8 @@ class GPUExecutionIcebergFixture : public MultiFormatFixtureBase {
     REQUIRE_FALSE(gpu_result->HasError());
     require_route(before, sirius::test::get_transparent_execution_stats(*con), route);
 
-    auto const before_cpu = sirius::test::get_transparent_execution_stats(*con);
-    con->Query("SET gpu_execution = false;");
-    auto cpu_result = con->Query(query);
-    con->Query("SET gpu_execution = true;");
-    REQUIRE(cpu_result);
-    if (cpu_result->HasError()) {
-      UNSCOPED_INFO("DuckDB reader error: " << cpu_result->GetError());
-    }
-    REQUIRE_FALSE(cpu_result->HasError());
-    // Prove the oracle is actually DuckDB. `gpu_execution=false` disables transparent
-    // interception but does NOT unload Sirius (only SIRIUS_DISABLE=1 does), so "we set the flag"
-    // is not evidence — zero rebinds, zero fallbacks and zero GPU executions is. Without this,
-    // a comparison against an oracle that had quietly stayed on the GPU would be the engine
-    // agreeing with itself.
-    sirius::test::require_transparent_execution_delta(
-      before_cpu, sirius::test::get_transparent_execution_stats(*con), 0, 0, 0);
-
     auto gpu_rows = collect_rows(*gpu_result);
-    auto cpu_rows = collect_rows(*cpu_result);
+    auto cpu_rows = collect_rows(*sirius::test::run_cpu_query(*con, query));
     std::sort(expected.begin(), expected.end());
 
     REQUIRE(gpu_rows == cpu_rows);
@@ -2146,7 +2138,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
     return duckdb::LogicalType::BIGINT;
   };
   auto const inventory_of = [&](std::string const& path) {
-    auto read = read_delete_inventory(*con->context, path, current_snapshot_id(path));
+    auto read = read_delete_inventory(*con->context, path, fixture_snapshot(path));
     REQUIRE(read.inventory);
     return *read.inventory;
   };
@@ -2166,8 +2158,9 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
   // Sequence 2 of the key-range table: one manifest lists data files a and b, and the bounds
   // take the delete off both.
   auto const key_ranges = [&] {
+    auto const path = table("iceberg_v2_eq_key_ranges");
     auto read =
-      read_delete_inventory(*con->context, table("iceberg_v2_eq_key_ranges"), 8800000000000002);
+      read_delete_inventory(*con->context, path, fixture_snapshot(path, 8800000000000002));
     REQUIRE(read.inventory);
     return *read.inventory;
   };
@@ -2432,7 +2425,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
     auto path = table("iceberg_v2_eq_partition_bounds");
     expect_equality_rows(
       "SELECT id FROM " + pinned_scan(path) + " ORDER BY id;", {{"1"}, {"3"}, {"4"}, {"6"}}, 2);
-    auto inventory = read_delete_inventory(*con->context, path, current_snapshot_id(path));
+    auto inventory = read_delete_inventory(*con->context, path, fixture_snapshot(path));
     REQUIRE(inventory.inventory);
     auto const plan = read_equality_plan(*con->context, *inventory.inventory, 64, bigint);
     REQUIRE(plan.files.size() == 2);
@@ -2450,8 +2443,9 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
   {
     // Sequence 4 of the key-range table deletes k = NULL and 100 and records one NULL. Data
     // file a records none, which is enough for the bounds to decide; data file b holds one.
-    auto path      = table("iceberg_v2_eq_key_ranges");
-    auto inventory = read_delete_inventory(*con->context, path, 8800000000000004);
+    auto path = table("iceberg_v2_eq_key_ranges");
+    auto inventory =
+      read_delete_inventory(*con->context, path, fixture_snapshot(path, 8800000000000004));
     REQUIRE(inventory.inventory);
     auto const plan = read_equality_plan(*con->context, *inventory.inventory, 64, bigint);
     CHECK(plan.by_data_file.at(named(plan, "data-a.parquet")).empty());
@@ -2777,7 +2771,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqRulesFixture,
   auto path = table("iceberg_v2_eq_avro_delete_older");
   require_delete_files(path, 1);
   auto inventory =
-    sirius::op::scan::read_delete_inventory(*con->context, path, current_snapshot_id(path));
+    sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
   REQUIRE(inventory.inventory);
   CHECK(inventory.equality_count == 1);
   CHECK(std::ranges::any_of(inventory.inventory->entries, [](auto const& entry) {
@@ -3097,6 +3091,586 @@ TEST_CASE_METHOD(GPUExecutionIcebergRetiredFixture,
 }
 
 //===----------------------------------------------------------------------===//
+// Position deletes ordered by data sequence number, and the row lineage of a V3 table.
+//===----------------------------------------------------------------------===//
+
+/// Path of table @p name of generate_sequence_lineage_fixtures.py, which builds its tables once
+/// per process, into a scratch directory.
+static std::string sequence_lineage_fixture(std::string const& name)
+{
+  static sirius::test::scratch_dir generated("iceberg_sequence_lineage");
+  static bool ready = [] {
+    auto const script =
+      get_project_root() / "test/cpp/integration/data/generate_sequence_lineage_fixtures.py";
+    auto const command =
+      "python3 -B '" + script.string() + "' --out '" + generated.path().string() + "' > /dev/null";
+    REQUIRE(std::system(command.c_str()) == 0);
+    return true;
+  }();
+  (void)ready;
+  auto const path = generated.path() / name;
+  REQUIRE(fs::exists(path / "metadata/v1.metadata.json"));
+  return path.string();
+}
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "gpu_execution iceberg - position deletes follow sequence numbers and row "
+                 "lineage is stored or inherited",
+                 "[integration][gpu_execution][iceberg][virtual_columns]")
+{
+  using reason        = sirius::op::scan::verdict_reason;
+  auto const stats    = [&] { return sirius::test::get_transparent_execution_stats(*con); };
+  auto const declines = [&](reason why) {
+    return stats().semantic_declines[static_cast<std::size_t>(why)];
+  };
+
+  // One delete file at sequence 2 names rows of three data files. a.parquet, at sequence 3,
+  // keeps its rows: matching by path alone returns 11 rows. c.parquet, at sequence 2, loses its
+  // row: asking for an older data file returns 14.
+  auto const table = sequence_lineage_fixture("position_order");
+  require_delete_files(table, 1);
+  auto before = stats();
+  std::vector<std::vector<std::string>> const thirteen{{"apple", "1"},
+                                                       {"banana", "2"},
+                                                       {"cherry", "3"},
+                                                       {"date", "4"},
+                                                       {"elderberry", "5"},
+                                                       {"grape", "7"},
+                                                       {"honeydew", "8"},
+                                                       {"kiwi", "9"},
+                                                       {"lemon", "10"},
+                                                       {"mango", "11"},
+                                                       {"nectarine", "12"},
+                                                       {"orange", "13"},
+                                                       {"papaya", "14"}};
+  expect_iceberg_rows("SELECT fruit, count FROM " + pinned_scan(table) + " ORDER BY count;",
+                      gpu_route::gpu,
+                      thirteen);
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
+
+  // The same files, each named as a `file:` URI by its manifest and by the delete. The names
+  // equal the paths as they are written, and a.parquet stays out of the delete's reach; paths
+  // kept without the scheme and names looked up with it lose it, and its rows 2 and 4.
+  expect_iceberg_rows("SELECT fruit, count FROM " +
+                        pinned_scan(sequence_lineage_fixture("position_order_uri")) +
+                        " ORDER BY count;",
+                      gpu_route::gpu,
+                      thirteen);
+
+  // A deletion vector is ordered the same way. This one is older than the data file it names:
+  // it is not loaded, and matching by `referenced_data_file` alone returns 3 rows.
+  auto const vector = sequence_lineage_fixture("vector_order");
+  require_delete_files(vector, 1);
+  before = stats();
+  expect_iceberg_rows(
+    "SELECT fruit, count FROM " + pinned_scan(vector) + " ORDER BY count;",
+    gpu_route::gpu,
+    {{"apple", "1"}, {"banana", "2"}, {"cherry", "3"}, {"date", "4"}, {"elderberry", "5"}});
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
+
+  // a.parquet listed a second time at sequence 1: the delete applies to that entry and not to
+  // the one at 3, which deletes kept by path cannot serve. The plan declines, and DuckDB reads
+  // the file once with the delete and once without.
+  auto unordered = declines(reason::iceberg_position_order);
+  expect_iceberg_rows("SELECT fruit, count FROM " +
+                        pinned_scan(sequence_lineage_fixture("position_order_twice")) +
+                        " ORDER BY count;",
+                      gpu_route::plan_fallback,
+                      {{"apple", "1"},
+                       {"apple", "1"},
+                       {"banana", "2"},
+                       {"cherry", "3"},
+                       {"cherry", "3"},
+                       {"date", "4"},
+                       {"elderberry", "5"},
+                       {"elderberry", "5"},
+                       {"grape", "7"},
+                       {"honeydew", "8"},
+                       {"kiwi", "9"},
+                       {"lemon", "10"},
+                       {"mango", "11"},
+                       {"nectarine", "12"},
+                       {"orange", "13"},
+                       {"papaya", "14"}});
+  CHECK(declines(reason::iceberg_position_order) == unordered + 1);
+
+  using entries       = std::vector<sirius::op::scan::iceberg_delete_inventory::entry>;
+  auto const discover = [&](std::string const& path, std::function<void(entries&)> const& change) {
+    auto inventory =
+      sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
+    REQUIRE(inventory.inventory);
+    change(inventory.inventory->entries);
+    return sirius::op::scan::discover_from_manifests(
+      *con->context, path, std::move(*inventory.inventory));
+  };
+  auto const first = [](entries& all, std::string_view content) -> auto& {
+    return *std::find_if(
+      all.begin(), all.end(), [&](auto const& entry) { return entry.content == content; });
+  };
+  // Only a data file newer than the oldest delete can be out of a delete's reach, and only
+  // those are kept: a.parquet.
+  auto const ordered = discover(table, [](entries&) {});
+  REQUIRE(ordered.position_order);
+  CHECK(ordered.position_order->delete_files == std::vector<int64_t>{2});
+  REQUIRE(ordered.position_order->newer_data_files.size() == 1);
+  CHECK(ordered.position_order->newer_data_files.begin()->first.ends_with("/a.parquet"));
+  CHECK(ordered.position_order->newer_data_files.begin()->second == 3);
+  // A file without a data sequence number cannot be ordered.
+  for (auto const* content : {"POSITION_DELETES", "DATA"}) {
+    CAPTURE(content);
+    REQUIRE_THROWS_WITH(
+      discover(table, [&](entries& all) { first(all, content).data_sequence_number = -1; }),
+      Catch::Matchers::ContainsSubstring("has no data sequence number"));
+  }
+  // Nor can a path listed at two, whether its other entry is newer than the delete or not, or
+  // the vectors of one Puffin file.
+  for (int64_t const sequence : {1, 4}) {
+    CAPTURE(sequence);
+    REQUIRE_THROWS_WITH(discover(table,
+                                 [&](entries& all) {
+                                   auto twin =
+                                     *std::find_if(all.begin(), all.end(), [](auto const& entry) {
+                                       return entry.file_path.ends_with("/a.parquet");
+                                     });
+                                   twin.data_sequence_number = sequence;
+                                   all.push_back(std::move(twin));
+                                 }),
+                        Catch::Matchers::ContainsSubstring("at two data sequence numbers"));
+  }
+  REQUIRE_THROWS_WITH(discover(vector,
+                               [&](entries& all) {
+                                 auto twin = first(all, "POSITION_DELETES");
+                                 ++twin.data_sequence_number;
+                                 all.push_back(std::move(twin));
+                               }),
+                      Catch::Matchers::ContainsSubstring("at two data sequence numbers"));
+  // Only the load of Parquet position-delete files needs the order after discovery.
+  CHECK_FALSE(discover(vector, [](entries&) {}).position_order);
+
+  // Row lineage. a.parquet and a2.parquet hold the same five rows and inherit 100..104 and
+  // 105..109 at sequence 1: taking one file's first row id for a batch of both repeats
+  // 100..104, and the position alone reads 0..4. b.parquet inherits 200.. at sequence 2 and
+  // stores both columns out of the table's column order: `_row_id` 7, null, 9 and the sequence
+  // number null, 1, null. Ignoring the stored values reads 200, 201, 202 and 2, 2, 2; reading
+  // the file's columns in their own order hands out `count`. b2.parquet has the same physical
+  // schema and follows it, inheriting 203..: `_row_id` null, 12 and the sequence number 1,
+  // null. c0.parquet and c.parquet have no first row id, so they have no row lineage.
+  // c0.parquet holds a.parquet's rows and shares a batch with files that have lineage: its
+  // rows read NULL and not a neighbour's ids. c.parquet reads NULL and not the 50 and 1 it
+  // stores.
+  auto const scan     = pinned_scan(sequence_lineage_fixture("row_lineage"));
+  auto const unproved = declines(reason::iceberg_row_lineage);
+  expect_iceberg_rows(
+    "SELECT _row_id, _last_updated_sequence_number, count FROM " + scan + " ORDER BY 1;",
+    gpu_route::gpu,
+    {{"7", "2", "6"},        {"9", "2", "8"},       {"12", "2", "10"},     {"100", "1", "1"},
+     {"101", "1", "2"},      {"102", "1", "3"},     {"103", "1", "4"},     {"104", "1", "5"},
+     {"105", "1", "1"},      {"106", "1", "2"},     {"107", "1", "3"},     {"108", "1", "4"},
+     {"109", "1", "5"},      {"201", "1", "7"},     {"203", "1", "9"},     {"NULL", "NULL", "1"},
+     {"NULL", "NULL", "2"},  {"NULL", "NULL", "3"}, {"NULL", "NULL", "4"}, {"NULL", "NULL", "5"},
+     {"NULL", "NULL", "11"}, {"NULL", "NULL", "12"}});
+  // The column is the scan's only one, follows a column the scan reads for a pushed filter,
+  // and is read by a pushed filter only; the last reads the sequence number without `_row_id`.
+  std::vector<std::pair<std::string, std::vector<std::vector<std::string>>>> const reads{
+    {"SELECT _row_id FROM " + scan + " WHERE _row_id < 102 ORDER BY 1;",
+     {{"7"}, {"9"}, {"12"}, {"100"}, {"101"}}},
+    {"SELECT _row_id FROM " + scan + " WHERE count > 4 ORDER BY 1;",
+     {{"7"}, {"9"}, {"12"}, {"104"}, {"109"}, {"201"}, {"203"}, {"NULL"}, {"NULL"}, {"NULL"}}},
+    {"SELECT count(*) FROM " + scan + " WHERE _row_id > 101;", {{"10"}}},
+    {"SELECT count FROM " + scan + " WHERE _last_updated_sequence_number = 2 ORDER BY 1;",
+     {{"6"}, {"8"}, {"10"}}}};
+  for (auto const& [query, expected] : reads) {
+    expect_iceberg_rows(query, gpu_route::gpu, expected);
+  }
+  // Under a live deletion vector: this table's one data file has no first row id.
+  auto const unassigned = pinned_scan(
+    (get_project_root() / "test/cpp/integration/data/iceberg_v3_deletion_vector").string());
+  expect_iceberg_rows(
+    "SELECT count(*), count(_row_id), count(_last_updated_sequence_number) FROM " + unassigned +
+      ";",
+    gpu_route::gpu,
+    {{"3", "0", "0"}});
+  // With a first row id, 100 here, the rows a vector leaves keep the row ids of their positions
+  // in the file: numbering the rows that are left reads 100, 101, 102.
+  expect_iceberg_rows("SELECT _row_id, count FROM " +
+                        pinned_scan(sequence_lineage_fixture("vector_partition_same")) +
+                        " ORDER BY 1;",
+                      gpu_route::gpu,
+                      {{"100", "1"}, {"102", "3"}, {"104", "5"}});
+  // A query that needs no column scans the extension's empty column, not the row-id column.
+  expect_iceberg_rows("SELECT 1 FROM " + scan + " LIMIT 1;", gpu_route::gpu, {{"1"}});
+  CHECK(declines(reason::iceberg_row_lineage) == unproved);
+
+  // a.parquet listed by two manifests, with first row ids 100 and 300: a lineage kept by path
+  // cannot serve both entries. A scan that reads lineage declines at plan time, and one that
+  // does not runs on the GPU.
+  auto const twice = pinned_scan(sequence_lineage_fixture("row_lineage_twice"));
+  expect_iceberg_rows(
+    "SELECT _row_id FROM " + twice + " ORDER BY 1;",
+    gpu_route::plan_fallback,
+    {{"100"}, {"101"}, {"102"}, {"103"}, {"104"}, {"300"}, {"301"}, {"302"}, {"303"}, {"304"}});
+  CHECK(declines(reason::iceberg_row_lineage) == unproved + 1);
+  expect_iceberg_rows("SELECT count(*) FROM " + twice + ";", gpu_route::gpu, {{"10"}});
+  CHECK(declines(reason::iceberg_row_lineage) == unproved + 1);
+
+  // What the extension attached to each bound file decides the plan-time verdict.
+  using properties = std::vector<std::pair<std::string, duckdb::Value>>;
+  auto const big   = [](int64_t value) { return duckdb::Value::BIGINT(value); };
+  auto const bound = [](std::vector<std::pair<std::string, properties>> const& files) {
+    duckdb::vector<duckdb::OpenFileInfo> list;
+    for (auto const& [path, options] : files) {
+      duckdb::OpenFileInfo file(path);
+      file.extended_info = duckdb::make_shared_ptr<duckdb::ExtendedOpenFileInfo>();
+      for (auto const& [key, value] : options)
+        file.extended_info->options.emplace(key, value);
+      list.push_back(std::move(file));
+    }
+    duckdb::MultiFileBindData bind;
+    bind.file_list = duckdb::make_shared_ptr<duckdb::SimpleMultiFileList>(std::move(list));
+    return sirius::planner::bound_file_row_lineage(&bind);
+  };
+  properties const committed{
+    {"row_lineage_mode", big(0)}, {"first_row_id", big(40)}, {"sequence_number", big(3)}};
+  auto const proved =
+    bound({{"a", committed}, {"b", {{"row_lineage_mode", big(0)}}}, {"a", committed}});
+  REQUIRE(proved.size() == 2);
+  CHECK(proved.at("a") == sirius::op::scan::file_row_lineage{40, 3});
+  CHECK_FALSE(proved.at("b").has_value());
+  std::vector<std::pair<std::vector<std::pair<std::string, properties>>, std::string>> const
+    refused{
+      {{{"a", {{"first_row_id", big(40)}, {"sequence_number", big(3)}}}},
+       "does not read committed row lineage"},
+      {{{"a", {{"row_lineage_mode", big(1)}, {"first_row_id", big(40)}}}},
+       "does not read committed row lineage"},
+      {{{"a", {{"row_lineage_mode", big(0)}, {"first_row_id", big(-1)}}}},
+       "not a non-negative integer"},
+      {{{"a", {{"row_lineage_mode", big(0)}, {"first_row_id", duckdb::Value("40")}}}},
+       "not a non-negative integer"},
+      {{{"a", {{"row_lineage_mode", big(0)}, {"first_row_id", big(40)}}}},
+       "no data sequence number"},
+      {{{"a", committed},
+        {"a",
+         {{"row_lineage_mode", big(0)}, {"first_row_id", big(41)}, {"sequence_number", big(3)}}}},
+       "two row lineages"}};
+  for (auto const& [files, why] : refused) {
+    CAPTURE(why);
+    REQUIRE_THROWS_WITH(bound(files), Catch::Matchers::ContainsSubstring(why));
+  }
+}
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "gpu_execution iceberg - a position delete applies in its partition and to the "
+                 "data file it names",
+                 "[integration][gpu_execution][iceberg]")
+{
+  using reason        = sirius::op::scan::verdict_reason;
+  using names         = std::unordered_set<std::string>;
+  using entries       = std::vector<sirius::op::scan::iceberg_delete_inventory::entry>;
+  auto const stats    = [&] { return sirius::test::get_transparent_execution_stats(*con); };
+  auto const declines = [&](reason why) {
+    return stats().semantic_declines[static_cast<std::size_t>(why)];
+  };
+  auto const counts = [&](std::string const& table, std::string const& where = "") {
+    return "SELECT count FROM " + pinned_scan(table) + where + " ORDER BY count;";
+  };
+  auto const discover = [&](std::string const& path, std::function<void(entries&)> const& change) {
+    auto inventory =
+      sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
+    REQUIRE(inventory.inventory);
+    change(inventory.inventory->entries);
+    return sirius::op::scan::discover_from_manifests(
+      *con->context, path, std::move(*inventory.inventory));
+  };
+  auto const listed = [](entries& all, std::string_view content, std::string_view file) -> auto& {
+    return *std::find_if(all.begin(), all.end(), [&](auto const& entry) {
+      return entry.content == content && entry.file_path.ends_with(file);
+    });
+  };
+
+  // A delete stored under fruit=q names rows of q.parquet, of x.parquet in fruit=x and of
+  // r.parquet in a spec that does not partition: it applies to q.parquet alone. A delete of
+  // the spec that does not partition applies to the row of r.parquet, a file of that spec, it
+  // names. By sequence number alone counts 7, 9 and 13 are lost too.
+  auto const table = sequence_lineage_fixture("position_partition");
+  require_delete_files(table, 2);
+  auto before = stats();
+  expect_iceberg_rows(counts(table),
+                      gpu_route::gpu,
+                      {{"2"},
+                       {"3"},
+                       {"4"},
+                       {"5"},
+                       {"6"},
+                       {"7"},
+                       {"8"},
+                       {"9"},
+                       {"10"},
+                       {"11"},
+                       {"12"},
+                       {"13"},
+                       {"14"}});
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 2);
+  // Each delete manifest is read for the tuples its deletes are stored under, and the data
+  // manifest of the spec that has such a tuple for those of its files. The other data manifest
+  // is not: its spec, which the manifest list names, is the partition.
+  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 3);
+
+  // q.parquet and r.parquet each share a partition with a delete; x.parquet shares none.
+  auto const stored = discover(table, [](entries&) {});
+  REQUIRE(stored.position_order);
+  CHECK(stored.position_order->delete_partitions == std::vector<uint32_t>{1, 2});
+  std::vector<uint32_t> of_data_files;
+  for (auto const& file : stored.position_order->data_files)
+    of_data_files.push_back(file.second);
+  std::sort(of_data_files.begin(), of_data_files.end());
+  CHECK(of_data_files == std::vector<uint32_t>{0, 1, 2});
+
+  // What the manifests and the inventory say must agree before a partition is compared: a
+  // data file one of them misses would read as a file of another partition.
+  auto const stored_in = [&](std::string const& other) {
+    // The first delete as an entry of table `other`, whose delete manifest is then read.
+    return [&, at = sequence_lineage_fixture(other)](entries& all) {
+      auto& moved         = listed(all, "POSITION_DELETES", "/pos-delete.parquet");
+      moved.manifest_path = at + "/metadata/deletes.avro";
+      moved.file_path     = at + "/data/pos-delete.parquet";
+    };
+  };
+  std::vector<std::pair<std::function<void(entries&)>, std::string>> const refused{
+    {[&](entries& all) { listed(all, "POSITION_DELETES", "/pos-delete.parquet").file_path += "x"; },
+     "as live, which the inventory lists there"},
+    {stored_in("partition_types"), "the manifest list names no partition spec for manifest"},
+    {[&](entries& all) { all.erase(all.begin() + (&listed(all, "DATA", "/x.parquet") - &all[0])); },
+     "as live, which the inventory does not list there"},
+    {[&](entries& all) {
+       auto more = listed(all, "DATA", "/x.parquet");
+       more.file_path += "x";
+       all.push_back(std::move(more));
+     },
+     "which does not list it as live"},
+    {[&](entries& all) { all.push_back(listed(all, "DATA", "/x.parquet")); },
+     "twice, so which entry a delete stored under a partition applies to is unknown"}};
+  for (auto const& [change, why] : refused) {
+    CAPTURE(why);
+    REQUIRE_THROWS_WITH(discover(table, change), Catch::Matchers::ContainsSubstring(why));
+  }
+  // Nor is a data file two manifests list in two partitions given the deletes of either.
+  REQUIRE_THROWS_WITH(
+    discover(sequence_lineage_fixture("position_other_spec"),
+             [&](entries& all) {
+               auto twin = listed(all, "DATA", "/d.parquet");
+               twin.manifest_path =
+                 listed(all, "POSITION_DELETES", "/pos-delete.parquet").manifest_path;
+               all.push_back(std::move(twin));
+             }),
+    Catch::Matchers::ContainsSubstring("is listed in two partitions"));
+  // Nor are tuples two data manifests of one spec name different fields in, though one query
+  // reads both.
+  REQUIRE_THROWS_WITH(discover(sequence_lineage_fixture("partition_names"), [](entries&) {}),
+                      Catch::Matchers::ContainsSubstring("differ in type"));
+
+  // A data manifest as format version 1 writes it names no spec in its header. The manifest
+  // list does, so the delete of row 1 applies; reading the header declines the scan. It is read
+  // with a manifest of the spec as format version 2 writes it, whose file is in weight 8: the
+  // delete of its row 2 does not apply, and a read that took its rows for the other's would.
+  auto const weighed_rows = std::vector<std::vector<std::string>>{
+    {"1"}, {"3"}, {"4"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}};
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("partition_v1_manifest")), gpu_route::gpu, weighed_rows);
+
+  // The manifest list is read after the entries. One that does not list a manifest the entries
+  // name is of a table that replaced this one between the two reads: the plan declines.
+  {
+    auto const unconfirmed = declines(reason::evidence_missing);
+    REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery='replaced'")->HasError());
+    expect_iceberg_rows(counts(sequence_lineage_fixture("partition_v1_manifest")),
+                        gpu_route::plan_fallback,
+                        weighed_rows);
+    REQUIRE_FALSE(con->Query("SET sirius_test_inject_iceberg_discovery=''")->HasError());
+    CHECK(declines(reason::evidence_missing) == unconfirmed + 1);
+  }
+
+  // A manifest is opened by its name. m[1].avro and d[1].avro are the table's manifests, and as
+  // patterns they match m1.avro and d1.avro, which store the same files under other
+  // partitions: read from either, the delete is of another partition and no row is removed.
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("position_pattern")), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
+  // So are the manifests an equality delete is planned from, m[1].avro and e[1].avro: read from
+  // m1.avro or e1.avro, the delete of counts 2 and 4 is of another partition than q.parquet.
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("equality_pattern")), gpu_route::gpu, {{"1"}, {"3"}, {"5"}});
+
+  // A column is promoted without a change of value: an int to a long, a float to a double.
+  // The data manifest wrote the weight before that and the delete manifest after, and the two
+  // are one value. Compared by their types the scan declines.
+  for (auto const* promoted : {"partition_types", "partition_float"})
+    expect_iceberg_rows(
+      counts(sequence_lineage_fixture(promoted)), gpu_route::gpu, {{"1"}, {"3"}, {"4"}, {"5"}});
+  // So is a decimal promoted to more digits. A delete written before that stays listed once
+  // its data file is written again: under fewer digits it is of the file's partition all the
+  // same, and it is older than the file, so no row is removed. Compared by their types the
+  // scan declines, which fails the statement where there is no CPU to fall back to.
+  auto const rewritten = sequence_lineage_fixture("partition_decimal_rewritten");
+  expect_iceberg_rows(counts(rewritten), gpu_route::gpu, {{"1"}, {"2"}, {"3"}, {"4"}, {"5"}});
+  auto const widened = discover(rewritten, [](entries&) {});
+  REQUIRE(widened.position_order);
+  CHECK(widened.position_order->delete_partitions == std::vector<uint32_t>{1});
+  REQUIRE(widened.position_order->data_files.size() == 1);
+  CHECK(widened.position_order->data_files.begin()->second == 1);
+  // Where the data file is the one from before the promotion, the scan does not read it. The
+  // tuples compare all the same and decline nothing: the file is refused where it is opened,
+  // which a query that reads no such file does not come to.
+  expect_iceberg_schema_refusal(
+    counts(sequence_lineage_fixture("partition_decimal")),
+    reason::iceberg_schema_promoted_type,
+    "stores weight#3 as DECIMAL(9,2) while the table declares DECIMAL(12,2)",
+    {{"1"}, {"3"}, {"4"}, {"5"}});
+
+  // So is the manifest that is asked whether a data file has partition values. f.parquet has
+  // no `count`, which is the 42 that m[1].avro stores it under; m1.avro lists it under a spec
+  // that does not partition, and read from that one `count` is NULL on the GPU.
+  expect_iceberg_schema_refusal("SELECT fruit, count FROM " +
+                                  pinned_scan(sequence_lineage_fixture("missing_pattern")) +
+                                  " ORDER BY fruit;",
+                                reason::iceberg_schema_missing_field,
+                                "does not carry the table's current schema (no match for count#2)",
+                                {{"apple", "42"}, {"banana", "42"}, {"cherry", "42"}});
+
+  // A `day` partition is written as a date or as the number of days since 1970-01-01, and the
+  // two are one value. The data manifest writes dates and the delete manifest ints: the delete
+  // applies to the file of its day and not to the file of the next. Compared by their types
+  // the scan declines, and with every day equal row 8 is removed too.
+  auto const day_rows =
+    std::vector<std::vector<std::string>>{{"1"}, {"3"}, {"5"}, {"6"}, {"7"}, {"8"}, {"9"}, {"10"}};
+  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_day")), gpu_route::gpu, day_rows);
+  // Two data manifests of the spec write the day one way each, and so do two delete manifests.
+  // DuckDB reads neither pair in one query, so each manifest is read by a query of its own.
+  expect_iceberg_rows(
+    counts(sequence_lineage_fixture("partition_day_mixed")), gpu_route::gpu, day_rows);
+  // An equality delete is planned from tuples compared the same way. The delete of counts 2, 4
+  // and 8 is stored under day 19723 as an int, and the data files under dates: it removes 2
+  // and 4 from the file of its day and leaves 8 in the next day's. Compared by their types
+  // the scan declines.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("equality_day")), gpu_route::gpu, day_rows);
+
+  // Where the extension this build loads departs from the specification, the GPU returns the
+  // specification's rows and DuckDB its own.
+  using table_rows         = std::vector<std::vector<std::string>>;
+  auto const unlike_duckdb = [&](char const* name, table_rows const& rows, table_rows const& its) {
+    auto const query = counts(sequence_lineage_fixture(name));
+    INFO("query: " << query);
+    auto const start = stats();
+    auto on_gpu      = con->Query(query);
+    REQUIRE_FALSE(on_gpu->HasError());
+    require_route(start, stats(), gpu_route::gpu);
+    CHECK(collect_rows(*on_gpu) == rows);
+    con->Query("SET gpu_execution = false;");
+    auto on_cpu = con->Query(query);
+    con->Query("SET gpu_execution = true;");
+    REQUIRE_FALSE(on_cpu->HasError());
+    CHECK(collect_rows(*on_cpu) == its);
+  };
+  table_rows const all{{"1"}, {"2"}, {"3"}, {"4"}, {"5"}};
+  // A spec that does not partition is one partition: its delete does not apply to a data file
+  // of another spec. DuckDB's reader applies it across specs, which leaves rows 1, 3 and 5.
+  unlike_duckdb("position_other_spec", all, {{"1"}, {"3"}, {"5"}});
+
+  // Floating-point partition values compare by their bits. A delete stored under 0.0 applies to
+  // the data file stored under 0.0. One stored under -0.0 does not; the extension compares the
+  // values and applies it.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("partition_zero")),
+                      gpu_route::gpu,
+                      {{"1"}, {"3"}, {"4"}, {"5"}});
+  unlike_duckdb("partition_zeros", all, {{"1"}, {"3"}, {"4"}, {"5"}});
+
+  // A deletion vector is compared the same way: stored under another partition than the data
+  // file it names it is not loaded, and under the same one it removes rows 1 and 3.
+  auto const vector = sequence_lineage_fixture("vector_partition");
+  require_delete_files(vector, 1);
+  before = stats();
+  expect_iceberg_rows(counts(vector), gpu_route::gpu, {{"1"}, {"2"}, {"3"}, {"4"}, {"5"}});
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
+  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 2);
+  before = stats();
+  expect_iceberg_rows(counts(sequence_lineage_fixture("vector_partition_same")),
+                      gpu_route::gpu,
+                      {{"1"}, {"3"}, {"5"}});
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads + 1);
+
+  // The delete names the older a.parquet. The newer file has a.parquet's full path as a
+  // suffix but cannot affect the delete's sequence check or receive its positions.
+  std::vector<std::vector<std::string>> const second{{"101"}, {"102"}, {"103"}, {"104"}, {"105"}};
+  auto both = second;
+  both.insert(both.end(), {{"1"}, {"3"}, {"5"}});
+  auto const suffix = sequence_lineage_fixture("position_suffix");
+  require_delete_files(suffix, 1);
+  before = stats();
+  expect_iceberg_rows(counts(suffix), gpu_route::gpu, both);
+  CHECK(stats().iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads + 1);
+  expect_iceberg_rows(counts(suffix, " WHERE count > 100"), gpu_route::gpu, second);
+  // The two files are the ones the scan is told apart.
+  auto const a = suffix + "/data/a.parquet";
+  CHECK(discover(suffix, [](entries&) {}).exact_data_files == names{a, suffix + "/nested/" + a});
+
+  // A deletion vector names its data file the same way.
+  auto const vectors = sequence_lineage_fixture("vector_suffix");
+  require_delete_files(vectors, 1);
+  expect_iceberg_rows(counts(vectors), gpu_route::gpu, both);
+
+  // Only the second file is read: the vector of the first is not kept for the scan, so the
+  // statement has no vector to resolve a credential or a backend for, or to admit.
+  {
+    preparation_test_state observed(
+      sirius::test::get_registered_sirius_context(*con)->physical_counters());
+    expect_iceberg_rows(counts(vectors, " WHERE count > 100"), gpu_route::gpu, second);
+    REQUIRE(observed.admissions.size() == 1);
+    CHECK(observed.admissions.front().route_reason == "no_deferred_dv_work");
+  }
+
+  // The same files named as `file:` URIs, with a vector that is read when the scan runs. The
+  // second name holds "//", which the path a `file:` URI names does not, so neither path ends
+  // in the other and the scan is told of no files to keep apart. A match that only cuts
+  // "file://" off fits the vector's name to the second file all the same: a scan of that file
+  // alone keeps the vector and loses rows 102 and 104, and a scan of both files finds two for
+  // the one name and leaves the GPU.
+  auto const uris = sequence_lineage_fixture("vector_suffix_uri");
+  for (auto const& [where, rows, reason] :
+       {std::tuple{" WHERE count > 100", second, "no_deferred_dv_work"},
+        std::tuple{"", both, "deferred"}}) {
+    preparation_test_state observed(
+      sirius::test::get_registered_sirius_context(*con)->physical_counters(), true);
+    expect_iceberg_rows(counts(uris, where), gpu_route::gpu, rows);
+    REQUIRE(observed.admissions.size() == 1);
+    CHECK(observed.admissions.front().route_reason == reason);
+  }
+
+  // The same deletes once a.parquet is no data file of the table, as after a rewrite that left
+  // them behind. A name that is no data file of the snapshot names nothing, whatever path it
+  // fits by suffix: the vector is dropped, and of the delete file only the row it names in
+  // the file that is left applies. By suffix that file loses rows 1 and 3 as well.
+  expect_iceberg_rows(counts(sequence_lineage_fixture("position_dangling")),
+                      gpu_route::gpu,
+                      {{"102"}, {"103"}, {"104"}, {"105"}});
+  before = stats();
+  expect_iceberg_rows(counts(sequence_lineage_fixture("vector_dangling")), gpu_route::gpu, second);
+  CHECK(stats().iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
+
+  // A name is a data file's when it equals the path the manifest writes, as the specification
+  // says and as DuckDB compares the two. Each of these deletes names its data file with
+  // "file://" before that path, so it names no data file; a match that leaves the scheme out
+  // removes rows 2 and 4.
+  for (auto const* spelled : {"position_spelled", "vector_spelled"})
+    expect_iceberg_rows(counts(sequence_lineage_fixture(spelled)), gpu_route::gpu, all);
+
+  // A table with equality deletes alone has its data files told apart the same way: by suffix
+  // the plan entry of one file fits the other too, which leaves the GPU.
+  auto const equality = sequence_lineage_fixture("equality_suffix");
+  auto kept           = second;
+  kept.insert(kept.end(), {{"1"}, {"3"}, {"5"}});
+  expect_iceberg_rows(counts(equality), gpu_route::gpu, kept);
+  expect_iceberg_rows(counts(equality, " WHERE count > 100"), gpu_route::gpu, second);
+}
+
+//===----------------------------------------------------------------------===//
 // Schema evolution, snapshot selection, and sequence numbers.
 //===----------------------------------------------------------------------===//
 
@@ -3347,7 +3921,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     auto const table = (get_project_root() / "test/cpp/integration/data" / dataset).string();
     CAPTURE(table);
     auto inventory =
-      sirius::op::scan::read_delete_inventory(*con->context, table, current_snapshot_id(table));
+      sirius::op::scan::read_delete_inventory(*con->context, table, fixture_snapshot(table));
     REQUIRE(inventory.inventory);
     auto discovery = sirius::op::scan::discover_from_manifests(
       *con->context, table, std::move(*inventory.inventory));
@@ -3447,12 +4021,9 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   REQUIRE_FALSE(con->Query("DROP SEQUENCE read_view_selector")->HasError());
 }
 
-TEST_CASE_METHOD(GPUExecutionIcebergFixture,
-                 "iceberg implicit snapshot drift preserves the original CPU result",
-                 "[integration][iceberg][transparent][read_view][iceberg_implicit_drift]")
+namespace {
+fs::path prepare_switched_metadata(sirius::test::scratch_dir const& scratch, auto mutate)
 {
-  auto const fallback = GENERATE(true, false);
-  sirius::test::scratch_dir scratch{"iceberg_implicit_drift"};
   auto const directory = scratch.path() / "metadata";
   auto const source =
     get_project_root() / "test/cpp/integration/data/iceberg_snapshot_deletes/metadata";
@@ -3460,8 +4031,6 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   fs::copy_file(source / "v1.metadata.json", directory / "v1.metadata.json");
   fs::copy_file(source / "version-hint.text", directory / "version-hint.text");
 
-  // Both snapshots use the same data files; snapshot 2 deletes two rows. Only the
-  // default selection changes: the SQL has no snapshot argument and the UUID stays fixed.
   using namespace duckdb_yyjson;
   std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> original(
     yyjson_read_file((source / "v1.metadata.json").c_str(), 0, nullptr, nullptr), yyjson_doc_free);
@@ -3469,53 +4038,119 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> metadata(
     yyjson_doc_mut_copy(original.get(), nullptr), yyjson_mut_doc_free);
   REQUIRE(metadata);
-  auto* root = yyjson_mut_doc_get_root(metadata.get());
-  REQUIRE(yyjson_mut_obj_put(root,
-                             yyjson_mut_str(metadata.get(), "current-snapshot-id"),
-                             yyjson_mut_sint(metadata.get(), 9400000000000001LL)));
-  auto* main = yyjson_mut_obj_get(yyjson_mut_obj_get(root, "refs"), "main");
-  REQUIRE(yyjson_mut_obj_put(main,
-                             yyjson_mut_str(metadata.get(), "snapshot-id"),
-                             yyjson_mut_sint(metadata.get(), 9400000000000001LL)));
+  auto* root      = yyjson_mut_doc_get_root(metadata.get());
+  auto* snapshots = yyjson_mut_obj_get(root, "snapshots");
+  REQUIRE(yyjson_mut_arr_size(snapshots) == 2);
+  auto* first   = yyjson_mut_arr_get(snapshots, 0);
+  auto* current = yyjson_mut_arr_get(snapshots, 1);
+  REQUIRE(yyjson_mut_get_sint(yyjson_mut_obj_get(current, "snapshot-id")) ==
+          yyjson_mut_get_sint(yyjson_mut_obj_get(root, "current-snapshot-id")));
+  mutate(root, first, current);
   REQUIRE(yyjson_mut_write_file(
     (directory / "v2.metadata.json").c_str(), metadata.get(), 0, nullptr, nullptr));
-  REQUIRE_FALSE(
-    con->Query(std::string("SET enable_duckdb_fallback=") + (fallback ? "true" : "false"))
-      ->HasError());
-  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  return directory;
+}
 
+// Publish v2 after the specified bind on this connection. Zero keeps the original metadata.
+auto query_with_metadata_switch(duckdb::Connection& connection,
+                                std::string const& query,
+                                fs::path const& directory,
+                                unsigned switch_after)
+{
   struct hint_switch : duckdb::OptimizerExtensionInfo {
     std::atomic<duckdb::ClientContext*> target{nullptr};
     fs::path hint;
-    unsigned binds = 0;
+    unsigned switch_after = 0;
+    unsigned binds        = 0;
   };
-  auto state    = duckdb::make_shared_ptr<hint_switch>();
-  state->target = con->context.get();
-  state->hint   = directory / "version-hint.text";
-  auto reset    = reset_after_test(state->target);
+  auto state          = duckdb::make_shared_ptr<hint_switch>();
+  state->switch_after = switch_after;
+  state->target       = connection.context.get();
+  state->hint         = directory / "version-hint.text";
+  auto reset          = reset_after_test(state->target);
   duckdb::OptimizerExtension observer;
   observer.optimizer_info    = state;
   observer.optimize_function = [](duckdb::OptimizerExtensionInput& input,
                                   duckdb::unique_ptr<duckdb::LogicalOperator>&) {
     auto& state = static_cast<hint_switch&>(*input.info);
-    if (state.target.load() != &input.context || ++state.binds != 1) return;
-    // The original scan has bound snapshot 2; the SQL replan will bind snapshot 1.
+    if (state.target.load() != &input.context || ++state.binds != state.switch_after) return;
     std::ofstream hint(state.hint);
     hint << "2";
     hint.close();
     REQUIRE(hint.good());
   };
-  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con->context),
+  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*connection.context),
                                        std::move(observer));
-  auto result   = con->Query("SELECT fruit, count FROM iceberg_scan(" + scratch.file_literal("") +
-                           ") ORDER BY count");
-  state->target = nullptr;
+  auto result = connection.Query(query);
+  return std::pair{std::move(result), state->binds};
+}
+}  // namespace
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "Iceberg snapshot_from_id alone cannot prove the bound table identity",
+                 "[integration][iceberg][transparent][read_view][iceberg_bind_info]")
+{
+  // The initial metadata predates the first snapshot. Keep the real connector and bind callback.
+  auto const empty =
+    conf_append_only_path + "/metadata/00000-84ccc447-7c79-4d03-b523-5762dca8f0eb.metadata.json";
+  sirius::test::scoped_sirius_setting cpu{*con, "gpu_execution", false};
+  REQUIRE_FALSE(con->Query("PRAGMA disable_optimizer")->HasError());
+  con->BeginTransaction();
+  absl::Cleanup rollback = [&] { con->Rollback(); };
+  auto plan =
+    con->ExtractPlan("SELECT id FROM iceberg_scan(" + sirius::test::sql_literal(empty) + ")");
+  auto* node = plan.get();
+  while (node->type != duckdb::LogicalOperatorType::LOGICAL_GET) {
+    REQUIRE_FALSE(node->children.empty());
+    node = node->children.front().get();
+  }
+  auto& get = node->Cast<duckdb::LogicalGet>();
+  REQUIRE(sirius::planner::lookup_connector(get, *con->context));
+  REQUIRE_FALSE(
+    sirius::op::scan::capture_iceberg_snapshot(get.function, get.bind_data.get(), *con->context));
+
+  get.named_parameters["snapshot_from_id"] = duckdb::Value::UBIGINT(42);
+  auto const view = sirius::op::scan::capture_bound_read_view(get, *con->context);
+  REQUIRE(view.selector_evidence_required);
+  CHECK_FALSE(view.logical_selector_evidence);
+}
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "iceberg implicit snapshot drift preserves the original CPU result",
+                 "[integration][iceberg][transparent][read_view][iceberg_implicit_drift]")
+{
+  auto const fallback   = GENERATE(true, false);
+  auto const at_execute = GENERATE(false, true);
+  CAPTURE(fallback, at_execute);
+  sirius::test::scoped_sirius_setting rebuild{
+    *con, "sirius_test_inject_pin_registry_change", at_execute};
+  sirius::test::scratch_dir scratch{"iceberg_implicit_drift"};
+  // Only the default selection changes. Snapshot 1 has the same files without the deletes.
+  auto const directory = prepare_switched_metadata(scratch, [](auto* root, auto* first, auto*) {
+    using namespace duckdb_yyjson;
+    auto const id = yyjson_mut_get_sint(yyjson_mut_obj_get(first, "snapshot-id"));
+    auto* main    = yyjson_mut_obj_get(yyjson_mut_obj_get(root, "refs"), "main");
+    REQUIRE(yyjson_mut_set_sint(yyjson_mut_obj_get(root, "current-snapshot-id"), id));
+    REQUIRE(yyjson_mut_set_sint(yyjson_mut_obj_get(main, "snapshot-id"), id));
+  });
+  sirius::test::scoped_sirius_setting fallback_setting{*con, "enable_duckdb_fallback", fallback};
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+
+  auto const query =
+    "SELECT fruit, count FROM iceberg_scan(" + scratch.file_literal("") + ") ORDER BY count";
+  // Switch after the original bind or after the finalize replan so the rebuild sees the drift.
+  auto [result, binds] = query_with_metadata_switch(*con, query, directory, at_execute ? 2 : 1);
   REQUIRE(result);
   INFO((result->HasError() ? result->GetError() : "query succeeded"));
-  CHECK(state->binds == 2);
+  CHECK(binds == (at_execute ? 3 : 2));
   auto const after = sirius::test::get_transparent_execution_stats(*con);
   CHECK(after.read_view_mismatches == before.read_view_mismatches + 1);
-  sirius::test::require_transparent_execution_delta(before, after, 0, fallback ? 1 : 0, 0);
+  CHECK(after.execution_rebuilds == before.execution_rebuilds + (at_execute ? 1 : 0));
+  if (at_execute) {
+    sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1, fallback ? 1 : 0);
+  } else {
+    sirius::test::require_transparent_execution_delta(before, after, 0, fallback ? 1 : 0, 0);
+  }
   if (fallback) {
     REQUIRE_FALSE(result->HasError());
     CHECK(collect_rows(*result) == std::vector<std::vector<std::string>>{
@@ -3535,125 +4170,41 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
   // Optimizer call after which the table is replaced: 1 is the original bind, 2 the replan.
   auto const replaced_after = GENERATE(0u, 1u, 2u);
   sirius::test::scratch_dir scratch{"iceberg_table_replacement"};
-  auto const directory = scratch.path() / "metadata";
-  auto const source =
-    get_project_root() / "test/cpp/integration/data/iceberg_snapshot_deletes/metadata";
-  fs::create_directories(directory);
-  fs::copy_file(source / "v1.metadata.json", directory / "v1.metadata.json");
-  fs::copy_file(source / "version-hint.text", directory / "version-hint.text");
+  // Keep the snapshot ID and data file, but change the UUID and omit the deletes.
+  auto const directory =
+    prepare_switched_metadata(scratch, [](auto* root, auto* first, auto* current) {
+      using namespace duckdb_yyjson;
+      REQUIRE(yyjson_mut_set_str(yyjson_mut_obj_get(root, "table-uuid"),
+                                 "00000000-0000-4000-8000-0000000000ff"));
+      auto const* listing = yyjson_mut_get_str(yyjson_mut_obj_get(first, "manifest-list"));
+      REQUIRE(listing);
+      REQUIRE(yyjson_mut_set_str(yyjson_mut_obj_get(current, "manifest-list"), listing));
+    });
 
-  // The replacement keeps the snapshot ID and data file; it has another table UUID and no deletes.
-  using namespace duckdb_yyjson;
-  std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> original(
-    yyjson_read_file((source / "v1.metadata.json").c_str(), 0, nullptr, nullptr), yyjson_doc_free);
-  REQUIRE(original);
-  std::unique_ptr<yyjson_mut_doc, decltype(&yyjson_mut_doc_free)> replaced(
-    yyjson_doc_mut_copy(original.get(), nullptr), yyjson_mut_doc_free);
-  REQUIRE(replaced);
-  auto* root          = yyjson_mut_doc_get_root(replaced.get());
-  auto const selected = yyjson_mut_get_sint(yyjson_mut_obj_get(root, "current-snapshot-id"));
-  REQUIRE(
-    yyjson_mut_obj_put(root,
-                       yyjson_mut_str(replaced.get(), "table-uuid"),
-                       yyjson_mut_str(replaced.get(), "00000000-0000-4000-8000-0000000000ff")));
-  yyjson_mut_val* snapshot      = nullptr;
-  yyjson_mut_val* other_listing = nullptr;
-  size_t index, count;
-  yyjson_mut_val* entry;
-  yyjson_mut_arr_foreach(yyjson_mut_obj_get(root, "snapshots"), index, count, entry)
-  {
-    if (yyjson_mut_get_sint(yyjson_mut_obj_get(entry, "snapshot-id")) == selected) {
-      snapshot = entry;
-    } else {
-      other_listing = yyjson_mut_obj_get(entry, "manifest-list");
-    }
-  }
-  REQUIRE(snapshot);
-  REQUIRE(other_listing);
-  REQUIRE(yyjson_mut_obj_put(snapshot,
-                             yyjson_mut_str(replaced.get(), "manifest-list"),
-                             yyjson_mut_strcpy(replaced.get(), yyjson_mut_get_str(other_listing))));
-  REQUIRE(yyjson_mut_write_file(
-    (directory / "v2.metadata.json").c_str(), replaced.get(), 0, nullptr, nullptr));
-
-  auto probe = con->Query(
-    "SELECT count(*) FROM duckdb_functions() WHERE function_name = "
-    "'iceberg_metadata' AND list_contains(parameters, 'expected_table_uuid')");
-  REQUIRE(probe);
-  REQUIRE_FALSE(probe->HasError());
-  bool const verified = probe->Collection().GetValue(0, 0).GetValue<int64_t>() > 0;
-  CAPTURE(fallback, pinned, replaced_after, verified);
-  // A build named by SIRIUS_TEST_ICEBERG_EXTENSION is there to cover the verified lookup.
-  if (auto const* named = std::getenv("SIRIUS_TEST_ICEBERG_EXTENSION"); named && *named) {
-    INFO("the named Iceberg build does not accept expected_table_uuid on iceberg_metadata()");
-    REQUIRE(verified);
-  }
-
-  auto const query = "SELECT fruit, count FROM iceberg_scan(" + scratch.file_literal("") +
-                     (pinned ? ", snapshot_from_id = " + std::to_string(selected) : std::string()) +
-                     ") ORDER BY count";
+  CAPTURE(fallback, pinned, replaced_after);
+  auto const scan  = pinned ? pinned_scan(scratch.path().string())
+                            : "iceberg_scan(" + scratch.file_literal("") + ")";
+  auto const query = "SELECT fruit, count FROM " + scan + " ORDER BY count";
   std::vector<std::vector<std::string>> const original_rows{
     {"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}};
-  REQUIRE_FALSE(con->Query("SET SESSION gpu_execution=false")->HasError());
-  auto oracle = con->Query(query);
-  REQUIRE_FALSE(con->Query("SET SESSION gpu_execution=true")->HasError());
-  REQUIRE(oracle);
-  REQUIRE_FALSE(oracle->HasError());
-  REQUIRE(collect_rows(*oracle) == original_rows);
+  REQUIRE(collect_rows(*sirius::test::run_cpu_query(*con, query)) == original_rows);
 
-  REQUIRE_FALSE(
-    con->Query(std::string("SET enable_duckdb_fallback=") + (fallback ? "true" : "false"))
-      ->HasError());
+  sirius::test::scoped_sirius_setting fallback_setting{*con, "enable_duckdb_fallback", fallback};
   auto const before = sirius::test::get_transparent_execution_stats(*con);
 
-  struct hint_switch : duckdb::OptimizerExtensionInfo {
-    std::atomic<duckdb::ClientContext*> target{nullptr};
-    fs::path hint;
-    unsigned replace_after = 0;
-    unsigned binds         = 0;
-  };
-  auto state           = duckdb::make_shared_ptr<hint_switch>();
-  state->target        = con->context.get();
-  state->hint          = directory / "version-hint.text";
-  state->replace_after = replaced_after;
-  auto reset           = reset_after_test(state->target);
-  duckdb::OptimizerExtension observer;
-  observer.optimizer_info    = state;
-  observer.optimize_function = [](duckdb::OptimizerExtensionInput& input,
-                                  duckdb::unique_ptr<duckdb::LogicalOperator>&) {
-    auto& state = static_cast<hint_switch&>(*input.info);
-    if (state.target.load() != &input.context || ++state.binds != state.replace_after) return;
-    std::ofstream hint(state.hint);
-    hint << "2";
-    hint.close();
-    REQUIRE(hint.good());
-  };
-  duckdb::OptimizerExtension::Register(duckdb::DBConfig::GetConfig(*con->context),
-                                       std::move(observer));
-  auto result   = con->Query(query);
-  state->target = nullptr;
+  auto [result, binds] = query_with_metadata_switch(*con, query, directory, replaced_after);
   REQUIRE(result);
   INFO((result->HasError() ? result->GetError() : "query succeeded"));
-  CHECK(state->binds == 2);
+  CHECK(binds == 2);
   auto const after = sirius::test::get_transparent_execution_stats(*con);
   // Replaced before the replan, the two binds disagree; after it, only the delete lookup differs.
   bool const rebind_differs = replaced_after == 1;
   CHECK(after.read_view_mismatches == before.read_view_mismatches + (rebind_differs ? 1 : 0));
+  if (replaced_after == 2) check_missing_evidence(before, after);
   if (replaced_after == 0) {
     sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
     REQUIRE_FALSE(result->HasError());
     CHECK(collect_rows(*result) == original_rows);
-    return;
-  }
-  if (!rebind_differs && !verified) {
-    // Known limitation without expected_table_uuid: the delete lookup reads the replacement, so
-    // deleted rows come back.
-    WARN("iceberg_metadata() has no expected_table_uuid; the table replacement is not detected");
-    sirius::test::require_transparent_execution_delta(before, after, 1, 0, 1);
-    REQUIRE_FALSE(result->HasError());
-    CHECK(collect_rows(*result) ==
-          std::vector<std::vector<std::string>>{
-            {"apple", "1"}, {"banana", "2"}, {"cherry", "3"}, {"date", "4"}, {"elderberry", "5"}});
     return;
   }
   sirius::test::require_transparent_execution_delta(before, after, 0, fallback ? 1 : 0, 0);
@@ -4850,7 +5401,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
   CHECK(after.semantic_declines[index] == before.semantic_declines[index] + 1);
   // The inventory is kept now: the equality plan is checked against it.
   auto inventory =
-    sirius::op::scan::read_delete_inventory(*con->context, eq_path, current_snapshot_id(eq_path));
+    sirius::op::scan::read_delete_inventory(*con->context, eq_path, fixture_snapshot(eq_path));
   CHECK(inventory.equality_count == 1);
   REQUIRE(inventory.inventory);
   CHECK(inventory.inventory->entries.size() == 2);
@@ -4863,7 +5414,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
 {
   using namespace sirius::op::scan;
   auto path      = equality_fixture("iceberg_v2_eq_manifest_rewrite");
-  auto inventory = read_delete_inventory(*con->context, path, current_snapshot_id(path));
+  auto inventory = read_delete_inventory(*con->context, path, fixture_snapshot(path));
   REQUIRE(inventory.inventory);
 
   // The manifest's sequence number is 3 for both data files; only the inherited one separates
@@ -4955,6 +5506,31 @@ TEST_CASE_METHOD(GPUExecutionIcebergEqualityDeleteFixture,
 }
 
 TEST_CASE_METHOD(GPUExecutionIcebergFixture,
+                 "Iceberg declines a delete lookup without UUID verification",
+                 "[integration][iceberg][verdict][iceberg_table_replacement]")
+{
+  // Expose the older signature on both connections. A retry without the UUID would succeed.
+  auto created = con->Query(
+    "CREATE MACRO iceberg_metadata(p, snapshot_from_id := NULL) AS TABLE "
+    "SELECT * FROM system.iceberg_metadata(p, snapshot_from_id := snapshot_from_id)");
+  REQUIRE_FALSE(created->HasError());
+  absl::Cleanup drop = [&] { con->Query("DROP MACRO TABLE iceberg_metadata"); };
+  REQUIRE(delete_file_count(
+            v2_path, ", snapshot_from_id = " + std::to_string(current_snapshot_id(v2_path))) == 1);
+
+  auto const before = sirius::test::get_transparent_execution_stats(*con);
+  auto const query  = "SELECT fruit, count FROM " + pinned_scan(v2_path);
+  expect_iceberg_rows(
+    query, gpu_route::plan_fallback, {{"apple", "1"}, {"cherry", "3"}, {"elderberry", "5"}});
+  check_missing_evidence(before, sirius::test::get_transparent_execution_stats(*con));
+  sirius::test::scoped_sirius_setting no_fallback{*con, "enable_duckdb_fallback", false};
+  auto result = con->Query(query);
+  REQUIRE(result->HasError());
+  CHECK(result->GetError().find(
+          "Macro iceberg_metadata() does not support the supplied arguments") != std::string::npos);
+}
+
+TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "Iceberg inventory query failure and missing result after successful bind",
                  "[integration][iceberg][verdict]")
 {
@@ -4966,8 +5542,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                       gpu_route::plan_fallback,
                       {{"apple", "1"}, {"banana", "2"}, {"cherry", "3"}});
   auto after = sirius::test::get_transparent_execution_stats(*con);
-  auto index = static_cast<std::size_t>(sirius::op::scan::verdict_reason::evidence_missing);
-  CHECK(after.semantic_declines[index] == before.semantic_declines[index] + 1);
+  check_missing_evidence(before, after);
   CHECK(after.iceberg_manifest_walks == before.iceberg_manifest_walks);
   CHECK(after.iceberg_dv_manifest_reads == before.iceberg_dv_manifest_reads);
   CHECK(after.iceberg_delete_payload_loads == before.iceberg_delete_payload_loads);
@@ -4985,9 +5560,9 @@ TEST_CASE_METHOD(
   "Iceberg supplied discovery owns fresh payloads across QueryEnd and transaction boundaries",
   "[integration][iceberg][verdict]")
 {
-  auto sid       = current_snapshot_id(v2_path);
-  auto before    = sirius::test::get_transparent_execution_stats(*con);
-  auto inventory = sirius::op::scan::read_delete_inventory(*con->context, v2_path, sid);
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  auto inventory =
+    sirius::op::scan::read_delete_inventory(*con->context, v2_path, fixture_snapshot(v2_path));
   REQUIRE(inventory.inventory);
   CHECK(inventory.equality_count == 0);
   duckdb::Connection sibling(*con->context->db);
@@ -5098,7 +5673,7 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "[integration][iceberg][verdict]")
 {
   REQUIRE_FALSE(con->Query("SET gpu_execution=false")->HasError());
-  auto which   = GENERATE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+  auto which   = GENERATE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
   auto logical = con->ExtractPlan("SELECT fruit, count FROM " + pinned_scan(v1_path));
   auto* node   = logical.get();
   while (node->type != duckdb::LogicalOperatorType::LOGICAL_GET)
@@ -5163,6 +5738,15 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
       expected = reason::iceberg_table_schema_no_field_ids;
       break;
     }
+    case 11:
+      // Explicitly selecting a snapshot cannot establish which table owns it.
+      get.function.get_bind_info = nullptr;
+      expected                   = reason::iceberg_no_snapshot_id;
+      break;
+    case 12:
+      get.named_parameters["snapshot_from_id"] = duckdb::Value::UBIGINT(42);
+      expected                                 = reason::evidence_missing;
+      break;
   }
   auto before = sirius::test::get_transparent_execution_stats(*con);
   sirius::planner::scan_contract_provenance provenance;
@@ -5192,13 +5776,15 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                                        "table path is empty",
                                        "was given 'version'",
                                        "was given 'allow_moved_paths'",
-                                       "without 'snapshot_from_id'",
+                                       "did not publish a committed snapshot identity",
                                        "gap in its Iceberg field ids",
                                        "snapshot_from_id is not an integer",
                                        "could not acquire the Sirius context",
-                                       "table schema has no complete field-id mapping"};
+                                       "table schema has no complete field-id mapping",
+                                       "did not publish a committed snapshot identity",
+                                       "disagrees with the bound Iceberg snapshot"};
   CHECK(result.decline->text.find(texts.at(which - 1)) != std::string::npos);
-  CHECK(result.decline->verdict == (which == 9
+  CHECK(result.decline->verdict == (which == 9 || which == 12
                                       ? sirius::op::scan::eligibility_verdict::incomplete
                                       : sirius::op::scan::eligibility_verdict::unsupported));
   CHECK_FALSE(result.inventory);
@@ -5276,10 +5862,10 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
                  "Iceberg successful zero-row inventory is supported",
                  "[integration][iceberg][verdict]")
 {
-  auto path      = inventory_fixture("empty");
-  auto sid       = current_snapshot_id(path);
-  auto before    = sirius::test::get_transparent_execution_stats(*con);
-  auto inventory = sirius::op::scan::read_delete_inventory(*con->context, path, sid);
+  auto path   = inventory_fixture("empty");
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  auto inventory =
+    sirius::op::scan::read_delete_inventory(*con->context, path, fixture_snapshot(path));
   REQUIRE(inventory.inventory);
   CHECK(inventory.equality_count == 0);
   CHECK(inventory.inventory->entries.empty());
@@ -5960,6 +6546,57 @@ TEST_CASE_METHOD(GPUExecutionIcebergFixture,
     CHECK(after.late_replays[cause] == before.late_replays[cause]);
   counters->iceberg_dv_phase_for_testing = {};
   counters->parquet_phase_for_testing    = {};
+  expect_iceberg_rows(sql,
+                      gpu_route::gpu,
+                      {{"apple", "1"},
+                       {"cherry", "3"},
+                       {"elderberry", "5"},
+                       {"apple", "1"},
+                       {"cherry", "3"},
+                       {"elderberry", "5"},
+                       {"apple", "1"},
+                       {"cherry", "3"},
+                       {"elderberry", "5"}});
+}
+
+TEST_CASE_METHOD(
+  GPUExecutionIcebergFixture,
+  "Core scan cancellation returns a DuckDB interrupt without replay and permits reuse",
+  "[integration][scan_preparation][iceberg][core_interrupt]")
+{
+  auto fallback      = GENERATE(false, true);
+  auto explicit_call = GENERATE(false, true);
+  sirius::test::scoped_setting fallback_setting(*con, "enable_duckdb_fallback", fallback);
+  auto state    = sirius::test::get_registered_sirius_context(*con);
+  auto counters = state->physical_counters();
+  preparation_test_state preparation(counters, true);
+  auto reset = reset_after_test(counters->parquet_phase_for_testing);
+  std::atomic<unsigned> observed{0};
+  counters->parquet_phase_for_testing = [&](auto const&, bool footer) {
+    if (footer) {
+      ++observed;
+      throw sirius::query_interrupted{};
+    }
+  };
+  auto sql    = "SELECT fruit, count FROM " + pinned_scan(inventory_fixture("dv_three"));
+  auto before = sirius::test::get_transparent_execution_stats(*con);
+  auto result = con->Query(explicit_call ? "CALL gpu_execution('" +
+                                             duckdb::StringUtil::Replace(sql, "'", "''") + "')"
+                                         : sql);
+  REQUIRE(observed > 0);
+  REQUIRE(preparation.routes.size() == 1);
+  CHECK(preparation.routes.front().second);
+  REQUIRE(result);
+  REQUIRE(result->HasError());
+  CHECK(result->GetErrorType() == duckdb::ExceptionType::INTERRUPT);
+  CHECK(state->get_scan_manager().num_active_queries() == 0);
+  auto after = sirius::test::get_transparent_execution_stats(*con);
+  if (!explicit_call) CHECK(after.executions == before.executions + 1);
+  CHECK(after.runtime_fallbacks == before.runtime_fallbacks);
+  CHECK(after.fallbacks == before.fallbacks);
+  for (size_t cause = 0; cause < before.late_replays.size(); ++cause)
+    CHECK(after.late_replays[cause] == before.late_replays[cause]);
+  counters->parquet_phase_for_testing = {};
   expect_iceberg_rows(sql,
                       gpu_route::gpu,
                       {{"apple", "1"},

@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "op/scan/table_scan/bound_read_view.hpp"
 #include "op/scan/table_scan/scan_contract.hpp"
 #include "sirius_config.hpp"
 
@@ -87,8 +88,34 @@ struct IcebergDeleteFileEntry {
   [[nodiscard]] bool has_decodable_record_count() const;
 };
 
+/// What decides which data files a table's position deletes, Parquet files and deletion vectors
+/// alike, apply to: a delete applies to a live data file it names whose data sequence number is
+/// not greater than its own, in its own partition. A spec without fields is one partition.
+struct position_delete_order {
+  /// One per Parquet position-delete entry of the inventory, in that order.
+  std::vector<int64_t> delete_files;
+  /// The live data files newer than the oldest live position delete, by the path their manifest
+  /// writes. By sequence number a delete applies to every other data file it names.
+  std::unordered_map<std::string, int64_t> newer_data_files;
+  /// The partition each of `delete_files` is stored under: a number from 1 per spec and
+  /// partition tuple.
+  std::vector<uint32_t> delete_partitions;
+  /// Every live data file by the path its manifest writes, with its partition numbered as
+  /// above, 0 when no position delete is stored there. A name that equals none of them names
+  /// no data file.
+  std::unordered_map<std::string, uint32_t> data_files;
+};
+
 struct iceberg_delete_discovery {
   std::vector<std::string> positional_delete_files;
+  /// Set by discover_from_manifests() for a table with position deletes; its `delete_files`
+  /// are parallel to @ref positional_delete_files. Without it, as in a discovery a test
+  /// assembles, those files apply by path alone.
+  std::optional<position_delete_order> position_order;
+  /// The live data files whose path ends in "/" plus another's, and those others, without a
+  /// `file:` scheme. The scan matches a name to its files by path suffix, and must not take two
+  /// of these for one file.
+  std::unordered_set<std::string> exact_data_files;
   /// Live equality-delete entries of the snapshot. Non-empty selects eager loading.
   std::vector<IcebergDeleteFileEntry> equality_delete_entries;
   std::vector<IcebergDeleteFileEntry> deletion_vector_entries;
@@ -103,31 +130,18 @@ struct inventory_result {
   uint64_t equality_count = 0;
 };
 struct inventory_query_error : std::runtime_error {
-  inventory_query_error(std::string const& message, bool missing, bool unconfirmed = false)
-    : std::runtime_error(message), missing_result(missing), unconfirmed_table(unconfirmed)
-  {
-  }
-  bool missing_result;
-  /// The lookup did not confirm that it reads the table the scan bound: it resolved another
-  /// table, or one it could not identify. what() says which.
-  bool unconfirmed_table;
+  using std::runtime_error::runtime_error;
 };
 // Inspect only Avro manifest schemas (LIMIT 0), once per data manifest. Empty
 // partition records prove missing columns cannot be supplied by partition metadata.
 std::unordered_set<std::string> iceberg_files_without_partition_values(
   duckdb::ClientContext&, iceberg_delete_inventory const&);
 
-/// @p expected_table_uuid is checked by iceberg_metadata() when the loaded extension accepts it.
-/// When it does not and @p unconfirmed_table is set, that runs first on the connection that
-/// reads the inventory, in the same transaction, and says why the table resolved there is not
-/// confirmed to be the bound one (empty when it is the bound one); a reason fails the read.
-inventory_result read_delete_inventory(
-  duckdb::ClientContext&,
-  std::string const&,
-  std::optional<int64_t>,
-  std::string_view injection                                                  = {},
-  std::string_view expected_table_uuid                                        = {},
-  std::function<std::string(duckdb::ClientContext&)> const& unconfirmed_table = {});
+/// Read the selected snapshot's entries only if iceberg_metadata verifies the bound table UUID.
+inventory_result read_delete_inventory(duckdb::ClientContext&,
+                                       std::string const& table_path,
+                                       iceberg_snapshot_binding const& snapshot,
+                                       std::string_view injection = {});
 
 /// Ceilings on the equality deletes one statement loads, charged from the manifests' record
 /// counts and file sizes before any delete file is opened; a table above them is declined. The
@@ -201,6 +215,23 @@ iceberg_equality_plan read_equality_plan(duckdb::ClientContext&,
                                          std::size_t max_files_per_data_file,
                                          equality_key_types const& key_types      = {},
                                          equality_key_bounds_limits const& limits = {});
+
+/// A position delete whose data files cannot be decided: by sequence number or by partition.
+struct position_order_error : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/// Whether @p name, as a delete or a manifest spells a data file, and @p path, which a scan
+/// reads, are one data file. Each is compared without a `file:` scheme, as the inventory lists
+/// its files: equal, or one ending in "/" plus the other, which is how the path a manifest wrote
+/// and the one a scan resolved differ. Two of @p exact_data_files are two files.
+[[nodiscard]] bool names_data_file(std::string_view name,
+                                   std::string_view path,
+                                   std::unordered_set<std::string> const& exact_data_files);
+
+/// The delete files of @p inventory, without the deletion vectors that do not apply to the data
+/// file they name. Throws @ref position_order_error when a position delete cannot be ordered
+/// against a data file or its partition compared with one.
 iceberg_delete_discovery discover_from_manifests(duckdb::ClientContext&,
                                                  std::string const&,
                                                  iceberg_delete_inventory&&);
@@ -247,6 +278,9 @@ struct equality_grouping {
 struct IcebergDeleteData {
   /// V2 positional deletes and V3 deletion vectors merged: data_file_path -> sorted positions.
   std::unordered_map<std::string, std::vector<int64_t>> positional_deletes;
+  /// @ref iceberg_delete_discovery::exact_data_files, for matching the keys above to scanned
+  /// files.
+  std::unordered_set<std::string> exact_data_files;
 
   /// One per GPU the query can be admitted to, none when no group applies to a data file. Each
   /// is released with its device current. Mutable: admission releases the ones it leaves out

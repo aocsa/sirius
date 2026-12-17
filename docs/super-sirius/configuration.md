@@ -1085,6 +1085,7 @@ configs. Use `enable_dynamic_filter_multi_partition: false` to disable accumulat
 | `enable_partial_aggregate_below_join` | true | Compute `SUM`/`MIN`/`MAX` per join key below a join whose other side only adds variable-width columns the aggregate groups by, and combine the partial results above it (TPC-H q10 shape). The join is an inner join, or an outer join that keeps every row of the aggregated side. See [Partial Aggregate Below a Payload Join](optimizations.md#partial-aggregate-below-a-payload-join). |
 | `enable_subquery_key_carry` | true | Restrict every table a correlated subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins (TPC-Havoc Q05 shape). See [Subquery Keys Carried Across an Equality](optimizations.md#subquery-keys-carried-across-an-equality). |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group. See [EXISTS Answered from an Aggregate Subquery](optimizations.md#exists-answered-from-an-aggregate-subquery). |
+| `enable_late_dimension_join` | false | Experimental. Join a small unfiltered lookup table after the aggregation instead of below the joins when its columns are only GROUP BY keys (TPC-H q9's `nation`). Only for `sum`, `min` and `max`, and only when the lookup columns the rows would stop carrying reach one GPU's downgrade threshold, so small data keeps its plan. |
 | `dense_count_join_max_bytes` | 0 (auto) | Internal: not accepted in YAML, and settable with `SET` only when `SIRIUS_ENABLE_TEST_OPTIONS=1`. Cap on `DENSE_COUNT_JOIN`'s combined direct-address histogram footprint; a key domain too wide for the budget takes the operator's exact sparse (eager-aggregation) strategy. Auto = 10% of the smallest GPU memory space, or 2 GiB when that capacity is unknown. |
 | `pin_table_prove_unique_keys` | true | Prove pinned parquet columns distinct at pin time (every integer and string column is observed, and every column of a table under one million rows) and let a join whose build key was proven distinct take the single-pass distinct hash join, as for a PRIMARY KEY. `false` makes the planner ignore pin-time facts and disables the probe, so late materialization also gets no group-by-rowid ride or rider. |
 | `pin_table_unique_exact_max_bytes` | 0 (auto) | Cap on the values a pin retains, across all columns together, for the pin-time exact uniqueness check, which sorts a whole column when its chunks overlap in range. Each retained chunk holds a GPU reservation, and integer columns, then earlier columns, take priority when the cap, free GPU memory or a reservation is short; the check's peak GPU use is about three times the cap. A column that no longer fits stays unproven. `0` uses 10% of the capacity of the GPU memory space the pin runs on. |
@@ -1442,7 +1443,7 @@ also accept connection-level `SET` overrides using the same names.
 | `enable_subquery_key_carry` | true | Restrict every table a subquery ties to its correlation column by an equality to the outer rows' keys, before DuckDB orders the joins; see [Optimizations](optimizations.md#subquery-keys-carried-across-an-equality). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_subquery_key_carry` in YAML. |
 | `enable_exists_from_aggregate` | true | Drop a correlated `EXISTS` whose rows a scalar aggregate subquery of the same query also reads, and keep the outer rows that have a group; see [Optimizations](optimizations.md#exists-answered-from-an-aggregate-subquery). Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_exists_from_aggregate` in YAML. |
 | `enable_complete_group_having` | true | Distributed execution: when the Parquet footers prove a GROUP BY key never spans two row groups (apart from row-group boundary values), apply the HAVING above the merge to each scan batch's partial groups before the exchange (TPC-H Q18). |
-| `enable_late_dimension_join` | true | Join a small unfiltered lookup table after the aggregation instead of below the joins when its columns are only GROUP BY keys: the aggregate groups by the foreign key, the lookup table is joined to its groups, and a second aggregate merges them (TPC-H q9's `nation`). Only for `sum`, `min` and `max`, when DuckDB estimates at most 1,000,000 groups and lookup rows, and when the rows it estimates into the aggregate would stop carrying at least one GPU's downgrade threshold of lookup columns, so small data keeps its plan. |
+| `enable_late_dimension_join` | false | Experimental. Join a small unfiltered lookup table after the aggregation instead of below the joins when its columns are only GROUP BY keys: the aggregate groups by the foreign key, the lookup table is joined to its groups, and a second aggregate merges them (TPC-H q9's `nation`). Only for `sum`, `min` and `max`, when DuckDB estimates at most 1,000,000 groups and lookup rows, and when the rows it estimates into the aggregate would stop carrying at least one GPU's downgrade threshold of lookup columns, so small data keeps its plan. Test-only as a `SET` variable: it exists only when the process starts with `SIRIUS_ENABLE_TEST_OPTIONS=1`. Otherwise set `sirius.operator_params.enable_late_dimension_join` in YAML. |
 
 Eligible GROUP BY and TOP_N merge pipelines are fused automatically. This is an engine-owned plan
 policy rather than a user configuration choice; see
@@ -1595,11 +1596,13 @@ The specialized path applies only to eligible batches and otherwise uses cuDF's 
 Only in a build with `SIRIUS_ENABLE_MELD_UNITS`, which needs Meld's source tree in
 `SIMPATICO_MELD_SOURCE_DIR` and turns on `SIMPATICO_ENABLE_MELD`, Simpatico's Meld decoders, with
 it; the `release-meld` preset sets both (`pixi run make release-meld`, with Meld checked out beside
-Sirius).
+Sirius). Sirius is pinned to the Meld commit `SIRIUS_MELD_COMMIT` in
+`cmake/sirius-dependencies.cmake`: configuring refuses a checkout that does not contain it, unless
+`SIRIUS_MELD_COMMIT_CHECK` is off, and warns about one past it.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer or date keys. It does not support floating point or string keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, decimals, integer sums, or columns in other physical carriers; what it refuses runs as before, with the reason logged at debug level. |
+| `meld_units` | false | Hand an aggregate, grouped or not, whose input is filters and projections over a table scan to Meld, which computes its per-batch partial over each scanned batch as one compiled unit in place of those operators; Sirius merges the partials across batches as before. Takes effect when a plan is built. Meld computes `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG` of a column, grouped by one set of integer, date, decimal or `VARCHAR` keys, over filters and projections of comparisons, `BETWEEN`, `IN`, `CASE`, casts, `+`, `-` and `*` of floating point and decimal values, `LIKE`, `substring` and the year of a date. It does not support floating point keys, grouping sets, `DISTINCT`, ordered, `FIRST` or `STDDEV` aggregates, a `SUM` or `AVG` other than of floating point or decimal values, a `MIN` or `MAX` of `VARCHAR`, `BOOLEAN` columns, or columns in other physical carriers; what it refuses runs as before. The pass logs at info level each aggregate Meld takes, and at debug level why it left the rest. Over a table pinned compressed on the GPU (`pin_table_compression`), a scan with no filter or column order of its own hands the unit its batches still compressed, and Meld decodes the columns whose layout it reads inside the unit, with no decoded copy. Meld reads strings through cuDF's 32-bit or 64-bit offsets in place, so a batch whose column holds more than 2 GB of characters, or a host pin's strings, which Sirius moves to the GPU through 64-bit offsets, stays on the GPU. |
 
 ### Fused Scan Filtering
 
@@ -1689,14 +1692,10 @@ When `LOAD sirius` cannot load a CUDA backend, the loader registers `gpu_executi
 
 Measured 2026-07-31 (72-core GB300, 256 GB HBM, 3 hot iterations, results
 byte-identical to defaults). Relative to the stock config the following
-deltas are worth **-13% suite hot time** (20.8 s → 18.1 s; q9 -19%):
+deltas help:
 
 ```yaml
 sirius:
-  memory:
-    host:
-      block_size: 64Mi       # default 1Mi: ~5000 copy segments per 5 GB batch
-      pool_size: 8           # keep block_size x pool_size at 512Mi per pool
   executor:
     scan_manager:
       memory_prefetcher:     # requires the memory prefetcher (PR #1181)
@@ -1706,22 +1705,14 @@ sirius:
       num_threads: 8         # default was 4 when measured; cliff at 12 (q1/q6 regress)
 ```
 
-Attribution: host `block_size` 1 Mi → 64 Mi removes per-segment submission
-overhead in batched host→GPU copies (~11 ms of every 39 ms five-GB
-conversion); sweep 16-64 Mi if small-host-allocation fragmentation is a
-concern.  Each uring reactor stages through whole host blocks under a fixed
-64 MiB budget, so at `block_size: 64Mi` it pins exactly one block per reactor
-and even a small device miss occupies that whole block for the duration of
-its I/O. On the REST backend physical GET sizing is adaptive within
+On the REST backend physical GET sizing is adaptive within
 `rest.min_segment_bytes` / `rest.max_segment_bytes`, and fragmented cache fills
 respect whole-chunk boundaries. Data GETs are bounded by a stall detector
 (`stall_speed_limit_bytes` / `stall_time_s`) rather than by a whole-transfer
 deadline, so a large transfer does not time out merely because a link is slow.
 `pipeline.num_threads` 4 → 8 helps task-parallel aggregation
 queries (q1 -16%, q12 -14%). The prefetcher block overlaps pinned-cache
-uploads with compute (see `scan_manager.memory_prefetcher` above). Numbers
-include the cuCascade all-valid null-mask conversion fix; without it,
-expect roughly half the converter-side gain.
+uploads with compute (see `scan_manager.memory_prefetcher` above).
 
 The knobs that did NOT help on this hardware, all measured full-suite:
 prefetcher `min_free_fraction` below 0.4, prefetcher threads above 3,

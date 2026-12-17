@@ -459,7 +459,7 @@ struct operator_params {
 
   /// Join a lookup table whose columns are only GROUP BY keys after the aggregation. See
   /// `join_dimensions_after_aggregate`.
-  bool enable_late_dimension_join = true;
+  bool enable_late_dimension_join = false;
 
   /// Engine-owned histogram budget; 0 = derive from GPU tier capacity. A key range that
   /// does not fit declines the fusion, leaving the ordinary join + aggregate.
