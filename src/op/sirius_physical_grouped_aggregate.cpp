@@ -28,6 +28,7 @@
 #include "telemetry/nvtx.hpp"
 
 #include <cudf/binaryop.hpp>
+#include <cudf/concatenate.hpp>
 #include <cudf/search.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/unary.hpp>
@@ -263,37 +264,43 @@ sirius_physical_grouped_aggregate::drop_failed_complete_groups(
     if (view.column(i).type() != require_cudf_type(types[i])) { return partial; }
   }
   auto const mr = space.get_default_allocator();
-  sirius::expression_evaluator evaluator(*filter.predicate,
-                                         mr,
-                                         stream,
-                                         expression_policy(),
-                                         expression_evaluator::default_min_ast_size,
-                                         like_swar_fastpath_enabled(),
-                                         expression_caches());
-  auto const passes = std::move(evaluator.evaluate(view)->release()[0]);
-  auto const bound  = cudf::contains(filter.row_group_bounds->view(), keys, stream, mr);
-  auto keep         = cudf::binary_operation(passes->view(),
-                                     bound->view(),
-                                     cudf::binary_operator::NULL_LOGICAL_OR,
-                                     cudf::data_type{cudf::type_id::BOOL8},
-                                     stream,
-                                     mr);
+  // A group whose key is a row-group bound may continue in another row group.
+  auto open = cudf::contains(filter.row_group_bounds->view(), keys, stream, mr);
   if (keys.has_nulls()) {
     // A NULL key's group gathers the NULLs of every row group.
     auto const null_key = cudf::is_null(keys, stream, mr);
-    keep                = cudf::binary_operation(keep->view(),
+    open                = cudf::binary_operation(open->view(),
                                   null_key->view(),
                                   cudf::binary_operator::NULL_LOGICAL_OR,
                                   cudf::data_type{cudf::type_id::BOOL8},
                                   stream,
                                   mr);
   }
-  auto kept = sirius::apply_retention_mask(view, keep->view(), stream, mr);
+  // The predicate sees only whole groups: on a part of a group it can raise an error, such as a
+  // cast out of range, that the group's final value would not.
+  auto const whole_mask =
+    cudf::unary_operation(open->view(), cudf::unary_operator::NOT, stream, mr);
+  auto const whole = sirius::apply_retention_mask(view, whole_mask->view(), stream, mr);
+  auto kept        = std::unique_ptr<cudf::table>{};
+  if (whole->num_rows() > 0) {
+    sirius::expression_evaluator evaluator(*filter.predicate,
+                                           mr,
+                                           stream,
+                                           expression_policy(),
+                                           expression_evaluator::default_min_ast_size,
+                                           like_swar_fastpath_enabled(),
+                                           expression_caches());
+    auto const passes = std::move(evaluator.evaluate(whole->view())->release()[0]);
+    auto const passed = sirius::apply_retention_mask(whole->view(), passes->view(), stream, mr);
+    auto const parts  = sirius::apply_retention_mask(view, open->view(), stream, mr);
+    kept =
+      cudf::concatenate(std::vector<cudf::table_view>{parts->view(), passed->view()}, stream, mr);
+  }
+  auto const kept_rows = kept ? kept->num_rows() : view.num_rows();
   filter.groups_seen.fetch_add(static_cast<std::uint64_t>(view.num_rows()),
                                std::memory_order_relaxed);
-  filter.groups_kept.fetch_add(static_cast<std::uint64_t>(kept->num_rows()),
-                               std::memory_order_relaxed);
-  if (kept->num_rows() == view.num_rows()) { return partial; }
+  filter.groups_kept.fetch_add(static_cast<std::uint64_t>(kept_rows), std::memory_order_relaxed);
+  if (kept_rows == view.num_rows()) { return partial; }
   return make_data_batch(std::move(kept), space, stream, batch_telemetry());
 }
 
