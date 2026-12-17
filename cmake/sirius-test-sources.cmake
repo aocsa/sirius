@@ -79,6 +79,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_distributed_session.cpp
     test/cpp/exchange/test_exchange_batch_io.cpp
     test/cpp/exchange/test_exchange_byte_ranges.cpp
+    test/cpp/exchange/test_exchange_channel.cpp
     test/cpp/exchange/test_exchange_collectives.cpp
     test/cpp/exchange/test_exchange_distribute_plan.cpp
     test/cpp/exchange/test_exchange_nixl.cpp
@@ -86,6 +87,7 @@ set(TEST_SOURCES
     test/cpp/exchange/test_exchange_path.cpp
     test/cpp/exchange/test_exchange_plan_reuse.cpp
     test/cpp/exchange/test_exchange_query_windows.cpp
+    test/cpp/exchange/test_exchange_service_behavior.cpp
     test/cpp/exchange/test_exchange_transport.cpp
     test/cpp/exchange/test_exchange_wire.cpp
     test/cpp/exec/test_arrow_result_stream.cpp
@@ -202,6 +204,7 @@ set(TEST_SOURCES
     test/cpp/integration/test_gpu_execution_nested_loop_join_batches.cpp
     test/cpp/integration/test_gpu_execution_null_safe_join.cpp
     test/cpp/integration/test_gpu_execution_order_nulls.cpp
+    test/cpp/integration/test_gpu_execution_outer_join_partitions.cpp
     test/cpp/integration/test_gpu_execution_regexp_replace.cpp
     test/cpp/integration/test_gpu_execution_size_estimation.cpp
     test/cpp/integration/test_gpu_execution_parquet_nulls.cpp
@@ -313,6 +316,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_partition_exchange.cpp
     test/cpp/operator/test_nested_loop_join_schedule.cpp
     test/cpp/operator/test_cross_schedule.cpp
+    test/cpp/operator/test_match_tracker.cpp
     test/cpp/operator/test_cross_join_slicing.cpp
     test/cpp/operator/test_join_gather_map.cpp
     test/cpp/operator/test_hash_join_output_slices.cpp
@@ -333,6 +337,7 @@ set(TEST_SOURCES
     test/cpp/operator/test_crc32_partition_hash.cpp
     test/cpp/operator/test_gpu_partition_impl.cpp
     test/cpp/operator/test_host_table_chunk_reader.cpp
+    test/cpp/operator/test_input_residency_policy.cpp
     test/cpp/operator/test_physical_concat.cpp
     test/cpp/operator/test_physical_dense_count_join.cpp
     test/cpp/operator/test_physical_sort_key_sample.cpp
