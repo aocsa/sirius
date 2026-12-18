@@ -29,6 +29,7 @@
 #include "sirius_context.hpp"
 #include "transparent/connection_provenance.hpp"
 #include "transparent/join_dimension_after_aggregate.hpp"
+#include "transparent/narrow_outer_join_counts.hpp"
 #include "transparent/parquet_footer_statistics.hpp"
 #include "transparent/push_narrowing_expressions.hpp"
 
@@ -559,6 +560,13 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
                   p,
                   partial_aggregate_pushdown_thresholds(context))
            .pushed;
+       }},
+      {"outer join count narrowing",
+       true,
+       nullptr,
+       [&](plan_ptr& p) -> std::size_t {
+         narrow_outer_join_counts(*p, input.optimizer.binder);
+         return 0;
        }},
       {"narrowing expression pushdown",
        plan_optimization_enabled(context,

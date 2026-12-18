@@ -311,6 +311,11 @@ struct operator_options : block_base<operator_options> {
       .fallback(defaults().enable_complete_group_having)
       .describe("apply a HAVING before the exchange to groups the Parquet footers prove whole")
       .build();
+  config_option<bool> stream_right_joins =
+    option<bool>("stream_right_joins")
+      .fallback(defaults().stream_right_joins)
+      .describe("stream the probe of a RIGHT hash join whose build fits in memory")
+      .build();
   /// Uncached footers the footer-statistics pass reads for one scan: -1 no limit, 0 cached only.
   config_option<std::int64_t> parquet_footer_statistics_max_remote_reads =
     option<std::int64_t>("parquet_footer_statistics_max_remote_reads")
@@ -412,6 +417,7 @@ struct operator_options : block_base<operator_options> {
       enable_narrowing_expression_pushdown,
       enable_late_dimension_join,
       enable_complete_group_having,
+      stream_right_joins,
       parquet_footer_statistics_max_remote_reads,
       parquet_footer_statistics_max_local_reads,
       admission_bytes_per_gpu,
