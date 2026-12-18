@@ -21,13 +21,10 @@
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
 
-#include <cudf/io/parquet_schema.hpp>
-
 #include <duckdb/main/client_context_state.hpp>
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -70,9 +67,6 @@ namespace sirius::planner {
 
 struct connector;
 class plan_scans;
-
-using parquet_footer_reader =
-  std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::string const& path)>;
 
 /// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
 /// the table's files). In the shard of a remote table, whose files have no sizes, a split is a
@@ -191,21 +185,15 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
  *
  * Every worker of @p service calls it before it runs the query, with the description that it
  * built: its own, or the one it was given. It blocks until every worker has called it, in an
- * all-gather of a hash of the descriptions' bytes and of @p complete_groups on the query's last
- * stream id.
+ * all-gather of a hash of the descriptions' bytes on the query's last stream id.
  *
- * @param complete_groups Whether this worker can take part in the proofs of the plan's
- *        complete-group HAVINGs (operator_params.enable_complete_group_having).
- * @return Whether every worker can. The proofs gather from every worker, so every worker takes
- *         part or none does.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
  *         worker; the exchange's error if the query was aborted meanwhile.
  */
-bool require_same_description(plan_description const& description,
+void require_same_description(plan_description const& description,
                               exchange::exchange_service& service,
                               cucascade::memory::memory_space& gpu,
-                              std::uint64_t query,
-                              bool complete_groups = false);
+                              std::uint64_t query);
 
 /**
  * @brief Rewrites a plan, after insert_gpu_pipeline_operators, to run on every worker of
@@ -216,13 +204,6 @@ bool require_same_description(plan_description const& description,
  * Exchanges go where the single-process plan already partitions; "The plan rewrite" in
  * docs/super-sirius/distributed-sirius.md lists every plan shape and its exchange. Worker 0's
  * result is the query's; the other workers' are empty, or meaningless after a gather.
- *
- * A HAVING over a grouped aggregate whose group key a Parquet scan reads also drops, before the
- * exchange, the partial groups already whole and failing it, when @p footers shows that no key
- * strictly inside a row group's key range is in another row group (see complete_group_having).
- * That is proved as the plan starts, with or without a given description: every worker sends the
- * key ranges of the files of its shard in an all-gather, and blocks until every worker has. No
- * worker does unless every worker has @p footers; the workers agree on that with the descriptions.
  *
  * Every worker must build the same plan: this blocks before it returns until every worker of
  * @p service has built one, comparing the bytes of their descriptions in an all-gather. So no
@@ -243,7 +224,6 @@ bool require_same_description(plan_description const& description,
  *        boundaries are chosen, if its plan left that at 0 (all input): the workers weight their
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
- * @param footers Reads a Parquet file's footer; may be empty.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
@@ -256,8 +236,7 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      exec::query_lifecycle_registry& lifecycle,
                      std::uint64_t sort_sample_bytes = 0,
                      plan_scans* scans               = nullptr,
-                     plan_description const* given   = nullptr,
-                     parquet_footer_reader footers   = {});
+                     plan_description const* given   = nullptr);
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before
