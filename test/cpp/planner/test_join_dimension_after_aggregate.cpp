@@ -346,6 +346,17 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
+                 "a two-argument MIN or MAX keeps its lookup join",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  // min(v, n) and max(v, n) return lists; merged by label they would be compared as whole lists.
+  parquet_table("facts", "SELECT * FROM (VALUES (1, 1), (1, 4), (3, 2), (3, 3)) t(k, v)");
+  parquet_table("labels", "SELECT * FROM (VALUES (1, 'same'), (3, 'same')) t(id, label)");
+  expect_moved(
+    0, "SELECT label, min(v, 2), max(v, 2) FROM facts JOIN labels ON k = id GROUP BY label", 1);
+}
+
+TEST_CASE_METHOD(late_join_fixture,
                  "a lookup join that filters, feeds an expression or cannot be merged stays below "
                  "the aggregate",
                  "[planner][join_dimension_after_aggregate]")

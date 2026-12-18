@@ -359,7 +359,7 @@ std::optional<late_join> find_lookup(aggregate_site const& site,
 }
 
 /// Each aggregate of @p aggregate over its own result, or nothing when one of them is not a plain
-/// `sum`, `min` or `max` that merges into its own result type. @p grouping says
+/// one-argument `sum`, `min` or `max` that merges into its own result type. @p grouping says
 /// whether a group above the late join can draw from several lookup keys.
 std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
   duckdb::ClientContext& context,
@@ -377,8 +377,9 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
     std::string name     = original.Function().GetName().GetIdentifierName();
     // DuckDB's statistics turn a SUM that cannot overflow into sum_no_overflow.
     if (name == "sum_no_overflow") { name = "sum"; }
-    if ((name != "sum" && name != "min" && name != "max") || original.IsDistinct() ||
-        original.GetFilter() || original.GetOrderBys()) {
+    // min(v, n) and max(v, n) return lists, which the upper aggregate would compare whole.
+    if ((name != "sum" && name != "min" && name != "max") || original.GetChildren().size() != 1 ||
+        original.IsDistinct() || original.GetFilter() || original.GetOrderBys()) {
       return std::nullopt;
     }
     // The lower aggregate also sums the keys the late join drops, and a final group's keys
