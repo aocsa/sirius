@@ -3306,6 +3306,39 @@ static void SetEnableExistsFromAggregate(ClientContext& context, SetScope scope,
                    params->enable_exists_from_aggregate);
 }
 
+static void SetEnableNarrowingExpressionPushdown(ClientContext& context,
+                                                 SetScope scope,
+                                                 Value& parameter)
+{
+  auto* params                                 = get_operator_params(context, scope);
+  params->enable_narrowing_expression_pushdown = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_NARROWING_EXPRESSION_PUSHDOWN to {}",
+                   params->enable_narrowing_expression_pushdown);
+}
+
+static void SetEnableLateDimensionJoin(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                       = get_operator_params(context, scope);
+  params->enable_late_dimension_join = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_LATE_DIMENSION_JOIN to {}",
+                   params->enable_late_dimension_join);
+}
+
+static void SetEnableCompleteGroupHaving(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params                         = get_operator_params(context, scope);
+  params->enable_complete_group_having = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config ENABLE_COMPLETE_GROUP_HAVING to {}",
+                   params->enable_complete_group_having);
+}
+
+static void SetStreamRightJoins(ClientContext& context, SetScope scope, Value& parameter)
+{
+  auto* params               = get_operator_params(context, scope);
+  params->stream_right_joins = BooleanValue::Get(parameter);
+  SIRIUS_LOG_DEBUG("Updated config STREAM_RIGHT_JOINS to {}", params->stream_right_joins);
+}
+
 static void SetDenseCountJoinMaxBytes(ClientContext& context, SetScope scope, Value& parameter)
 {
   // 0 is meaningful: it restores the derived budget (a share of GPU tier capacity).
@@ -4009,6 +4042,34 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
     SetEnableExistsFromAggregate);
   add_sirius_option(config,
                     option_visibility::internal,
+                    "enable_narrowing_expression_pushdown",
+                    "runtime override for computing narrowing expressions below inner joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_narrowing_expression_pushdown),
+                    SetEnableNarrowingExpressionPushdown);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_late_dimension_join",
+                    "runtime override for joining lookup tables after the aggregation",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_late_dimension_join),
+                    SetEnableLateDimensionJoin);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "enable_complete_group_having",
+                    "distributed: drop partial groups proven whole that fail the HAVING",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.enable_complete_group_having),
+                    SetEnableCompleteGroupHaving);
+  add_sirius_option(config,
+                    option_visibility::internal,
+                    "stream_right_joins",
+                    "runtime override for streaming the probe of RIGHT hash joins",
+                    LogicalType::BOOLEAN,
+                    Value::BOOLEAN(operator_defaults.stream_right_joins),
+                    SetStreamRightJoins);
+  add_sirius_option(config,
+                    option_visibility::internal,
                     "dense_count_join_max_bytes",
                     "internal test hook for the dense count-join histogram budget",
                     LogicalType::UBIGINT,
@@ -4024,7 +4085,7 @@ void SiriusRegistration::InitialGPUConfigs(DBConfig& config,
   add_sirius_option(config,
                     option_visibility::internal,
                     "concat_batch_bytes",
-                    "override the internally derived CONCAT batch target",
+                    "override the derived CONCAT batch target and hash PARTITION input group",
                     LogicalType::UBIGINT,
                     Value::UBIGINT(operator_defaults.concat_batch_bytes),
                     SetConcatBatchBytes);
