@@ -2739,7 +2739,11 @@ void sirius_physical_plan_generator::insert_gpu_pipeline_operators(
                                              planned) {
             return scans.parquet_footer(path, planned);
           }}
-        : planner::parquet_footer_reader{});
+        : planner::parquet_footer_reader{},
+      [&scans = sirius_ctx->get_scan_manager()](
+        std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned) {
+        return scans.parquet_footer(path, planned);
+      });
   }
 }
 

@@ -179,6 +179,8 @@ struct plan_description {
  * boundaries, on @p service, with the stream ids of @p query. It decides nothing.
  *
  * @param lifecycle Gates the exchange sources' landing into their ports' repositories.
+ * @param prefetch Reads the footers of each INNER hash join's plain Parquet probe scan into the
+ *        scan manager's cache before the scan needs them; empty reads none.
  * @throws sirius::invalid_input_exception if @p description was made for another plan: its
  *         fingerprint is not this plan's, or one of its records does not fit its place.
  */
@@ -187,7 +189,8 @@ void instantiate_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                       std::shared_ptr<exchange::exchange_service> service,
                       cucascade::memory::memory_space& gpu,
                       std::uint64_t query,
-                      exec::query_lifecycle_registry& lifecycle);
+                      exec::query_lifecycle_registry& lifecycle,
+                      parquet_footer_reader prefetch = {});
 
 /**
  * @brief Fails @p query on every worker unless every worker built the same description.
@@ -247,6 +250,7 @@ bool require_same_description(plan_description const& description,
  *        samples by it. 0 leaves such a sort as planned. A sort that stays on worker 0 is not
  *        changed.
  * @param footers Reads a Parquet file's footer; may be empty.
+ * @param prefetch As instantiate_plan's.
  * @throws sirius::not_implemented_exception on an operator distributed execution does not
  *         support, rather than a wrong answer; this worker throws before the all-gather.
  * @throws sirius::invalid_input_exception when another worker's description differs, on every
@@ -260,7 +264,8 @@ void distribute_plan(duckdb::unique_ptr<op::sirius_physical_operator>& plan,
                      std::uint64_t sort_sample_bytes = 0,
                      plan_scans* scans               = nullptr,
                      plan_description const* given   = nullptr,
-                     parquet_footer_reader footers   = {});
+                     parquet_footer_reader footers   = {},
+                     parquet_footer_reader prefetch  = {});
 
 /**
  * @brief The records of a plan's scans while the scans are lowered, which is before
