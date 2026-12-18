@@ -265,8 +265,8 @@ std::string describe(const sirius::sirius_config& c, bool in_effect = false)
     "op.exists", o.enable_exists_from_aggregate)("op.narrow_expr",
                                                  o.enable_narrowing_expression_pushdown)(
     "op.late_join", o.enable_late_dimension_join)("op.having", o.enable_complete_group_having)(
-    "op.right_stream", o.stream_right_joins)(
-    "op.footer_remote", o.parquet_footer_statistics_max_remote_reads)(
+    "op.right_stream", o.stream_right_joins)("op.footer_remote",
+                                             o.parquet_footer_statistics_max_remote_reads)(
     "op.footer_local", o.parquet_footer_statistics_max_local_reads)(
     "op.dense_bytes", o.dense_count_join_max_bytes)("op.dense_fraction",
                                                     o.dense_count_join_memory_fraction)(
