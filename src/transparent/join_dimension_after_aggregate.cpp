@@ -17,6 +17,7 @@
 #include "transparent/join_dimension_after_aggregate.hpp"
 
 #include "planner/aggregate_binding.hpp"
+#include "planner/proven_unique_scan_columns.hpp"
 
 #include <duckdb/common/constants.hpp>
 #include <duckdb/common/types.hpp>
@@ -358,9 +359,12 @@ std::optional<late_join> find_lookup(aggregate_site const& site,
 }
 
 /// Each aggregate of @p aggregate over its own result, or nothing when one of them is not a plain
-/// `sum`, `min` or `max` that merges into its own result type.
+/// `sum`, `min` or `max` that merges into its own result type. @p grouping says
+/// whether a group above the late join can draw from several lookup keys.
 std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
-  duckdb::ClientContext& context, duckdb::LogicalAggregate const& aggregate)
+  duckdb::ClientContext& context,
+  duckdb::LogicalAggregate const& aggregate,
+  planner::sum_grouping grouping)
 {
   duckdb::FunctionBinder binder(context);
   duckdb::vector<unique_ptr<Expression>> merged;
@@ -378,13 +382,11 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
       return std::nullopt;
     }
     // The lower aggregate also sums the keys the late join drops, and a final group's keys
-    // separately. A subtotal of a 128-bit input can overflow where the original sum did not; a
-    // smaller integer or decimal input sums to 128 bits, which no subtotal overflows. Floating
-    // point is let through on purpose: summing by key is one more order of the additions the GPU
-    // already reorders by batch and by worker (sum_blocker's MULTIPLE_KEYS_PER_GROUP refuses it).
+    // separately. A subtotal of a 128-bit input can overflow where the original sum did not.
+    // A floating-point sum of several keys adds each key's values first, so a subtotal can
+    // overflow or round before another key's values cancel it.
     if (name == "sum" &&
-        planner::sum_blocker(original.GetChildren()[0]->GetReturnType(),
-                             planner::sum_grouping::SINGLE_KEY_PER_GROUP) != nullptr) {
+        planner::sum_blocker(original.GetChildren()[0]->GetReturnType(), grouping) != nullptr) {
       return std::nullopt;
     }
     auto const& type = original.GetReturnType();
@@ -402,6 +404,28 @@ std::optional<duckdb::vector<unique_ptr<Expression>>> merging_aggregates(
   return merged;
 }
 
+/// Whether a group above the late join draws from one lookup key: one of its lookup columns is
+/// the key, or is proven to hold no value twice in the lookup table (a pinned column found
+/// distinct, or a PRIMARY KEY), so its value picks out one row.
+bool one_key_per_group(duckdb::ClientContext& context, late_join const& match)
+{
+  auto& scan          = (*match.lookup)->children[1]->Cast<duckdb::LogicalGet>();
+  auto const scanned  = scan.GetColumnBindings();
+  auto const is_group = [&](ColumnBinding const& column) {
+    return std::ranges::any_of(
+      match.groups, [&](auto const& group) { return group && group->binding == column; });
+  };
+  if (is_group(match.lookup_key)) { return true; }
+  try {
+    for (auto const position : planner::proven_unique_scan_outputs(context, scan)) {
+      if (position < scanned.size() && is_group(scanned[position])) { return true; }
+    }
+  } catch (...) {
+    // A scan whose facts cannot be read proves nothing.
+  }
+  return false;
+}
+
 std::optional<late_join> find_late_join(duckdb::ClientContext& context,
                                         unique_ptr<LogicalOperator>& slot,
                                         std::uint64_t min_carried_bytes)
@@ -416,8 +440,6 @@ std::optional<late_join> find_late_join(duckdb::ClientContext& context,
     return std::nullopt;
   }
   if (needs_original_rows(aggregate)) { return std::nullopt; }
-  auto merged = merging_aggregates(context, aggregate);
-  if (!merged) { return std::nullopt; }
   std::vector<LogicalOperator*> path;
   auto match = find_lookup(aggregate_site{.context           = context,
                                           .slot              = slot,
@@ -426,6 +448,12 @@ std::optional<late_join> find_late_join(duckdb::ClientContext& context,
                            path,
                            child);
   if (!match) { return std::nullopt; }
+  auto merged = merging_aggregates(context,
+                                   aggregate,
+                                   one_key_per_group(context, *match)
+                                     ? planner::sum_grouping::SINGLE_KEY_PER_GROUP
+                                     : planner::sum_grouping::MULTIPLE_KEYS_PER_GROUP);
+  if (!merged) { return std::nullopt; }
   match->merged = std::move(*merged);
   return match;
 }

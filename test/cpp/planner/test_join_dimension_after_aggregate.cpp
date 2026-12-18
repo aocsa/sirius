@@ -112,6 +112,14 @@ struct late_join_fixture {
     run("CREATE VIEW " + name + " AS FROM read_parquet('" + file + "')");
   }
 
+  /// A DuckDB table holding @p select, whose @p key is its PRIMARY KEY: the planner's proof that
+  /// a lookup label holds no value twice.
+  void keyed_table(std::string const& name, std::string const& columns, std::string const& select)
+  {
+    run("CREATE TABLE " + name + " (" + columns + ")");
+    run("INSERT INTO " + name + " " + select);
+  }
+
   late_join_fixture()
   {
     static std::atomic<unsigned> counter{0};
@@ -206,15 +214,16 @@ std::string by_nation_and_year(
          nation_join + ") group by nation, o_year order by nation, o_year";
 }
 
-/// TPC-H Q9 over @p lineitem and @p partsupp.
+/// TPC-H Q9 over @p lineitem, @p partsupp and @p nation.
 std::string tpch_q9(std::string const& lineitem = "lineitem",
-                    std::string const& partsupp = "partsupp")
+                    std::string const& partsupp = "partsupp",
+                    std::string const& nation   = "nation")
 {
   return "select nation, o_year, sum(amount) as sum_profit from (select n_name as nation, "
          "extract(year from o_orderdate) as o_year, l_extendedprice * (1 - l_discount) - "
          "ps_supplycost * l_quantity as amount from part, supplier, " +
-         lineitem + ", " + partsupp +
-         ", orders, nation where s_suppkey = l_suppkey and ps_suppkey = l_suppkey and ps_partkey "
+         lineitem + ", " + partsupp + ", orders, " + nation +
+         " where s_suppkey = l_suppkey and ps_suppkey = l_suppkey and ps_partkey "
          "= l_partkey and p_partkey = l_partkey and o_orderkey = l_orderkey and s_nationkey = "
          "n_nationkey and p_name like '%green%') as profits group by nation, o_year order by "
          "nation, o_year desc";
@@ -274,7 +283,8 @@ TEST_CASE_METHOD(late_join_fixture,
 }
 
 TEST_CASE_METHOD(late_join_fixture,
-                 "a lookup join below DOUBLE arithmetic, which DuckDB calls fallible, moves",
+                 "a lookup join below DOUBLE arithmetic, which DuckDB calls fallible, moves when "
+                 "each name has one key",
                  "[planner][join_dimension_after_aggregate]")
 {
   // Halves and quarters keep every sum exact in any order of addition.
@@ -286,18 +296,53 @@ TEST_CASE_METHOD(late_join_fixture,
   parquet_table("partsupp_double",
                 "SELECT ps_partkey, ps_suppkey, ps_supplycost::DOUBLE AS ps_supplycost FROM "
                 "partsupp");
-  SECTION("TPC-H Q9")
+  // A DOUBLE sum split by nation key adds each key's values first. That is the original order
+  // only when no two keys share a name: n_name must be proven unique.
+  keyed_table("nation_keyed",
+              "n_nationkey BIGINT, n_name VARCHAR PRIMARY KEY, n_regionkey BIGINT",
+              "SELECT i, 'N' || i, i % 2 FROM range(5) t(i)");
+  SECTION("TPC-H Q9, each name a PRIMARY KEY")
   {
-    expect_moved(1, tpch_q9("lineitem_double", "partsupp_double"), names_and_years);
+    expect_moved(1, tpch_q9("lineitem_double", "partsupp_double", "nation_keyed"), 5 * 2);
+  }
+  SECTION("TPC-H Q9, names not proven unique")
+  {
+    expect_moved(0, tpch_q9("lineitem_double", "partsupp_double"), names_and_years);
   }
   SECTION("a lookup table with repeated keys")
   {
-    expect_moved(1,
+    expect_moved(0,
                  by_nation_and_year("sum(amount), min(l_quantity), max(amount)",
                                     "join nation_twice on s_nationkey = n_nationkey",
                                     "lineitem_double"),
                  names_and_years + 2);
   }
+}
+
+TEST_CASE_METHOD(late_join_fixture,
+                 "a floating-point SUM moves only when each group draws from one lookup key",
+                 "[planner][join_dimension_after_aggregate]")
+{
+  // Keys 1 and 3 share a label. Added in row order the values cancel to 0; added by key first
+  // they overflow to infinity and minus infinity, whose sum is NaN.
+  parquet_table("facts",
+                "SELECT CASE WHEN i % 2 = 0 THEN 1 ELSE 3 END::BIGINT AS k, CASE WHEN i % 2 = 0 "
+                "THEN 1e308 ELSE -1e308 END::DOUBLE AS v FROM range(4) t(i)");
+  parquet_table("labels", "SELECT * FROM (VALUES (1::BIGINT, 'same'), (3, 'same')) t(id, label)");
+  expect_moved(
+    0, "SELECT label, sum(v) FROM facts JOIN labels ON k = id GROUP BY label HAVING sum(v) = 0", 1);
+  // MIN and MAX do not depend on the order, and an integer sum is exact.
+  expect_moved(1,
+               "SELECT label, min(v), max(v), sum(k) FROM facts JOIN labels ON k = id GROUP BY "
+               "label",
+               1);
+  // Grouped by a PRIMARY KEY label, each group is one key's values.
+  keyed_table(
+    "labels_keyed", "id BIGINT, label VARCHAR PRIMARY KEY", "VALUES (1, 'one'), (3, 'three')");
+  expect_moved(1,
+               "SELECT label, sum(v) FROM facts JOIN labels_keyed ON k = id GROUP BY label ORDER "
+               "BY label",
+               2);
 }
 
 TEST_CASE_METHOD(late_join_fixture,
@@ -346,15 +391,19 @@ TEST_CASE_METHOD(late_join_fixture,
                "SELECT label, sum(CAST(v AS INTEGER)) FROM facts JOIN labels ON k = id GROUP BY "
                "label ORDER BY label",
                3);
-  // DOUBLE arithmetic overflows to infinity on key 2 without throwing.
+  // DOUBLE arithmetic overflows to infinity on key 2 without throwing. A DOUBLE sum moves only
+  // where each label is one key.
+  keyed_table("labels_keyed",
+              "id BIGINT, label VARCHAR PRIMARY KEY",
+              "SELECT i, 'label' || i FROM range(4) t(i) WHERE i <> 2");
   expect_moved(1,
-               "SELECT label, sum(x * 10) FROM facts JOIN labels ON k = id GROUP BY label ORDER "
-               "BY label",
+               "SELECT label, sum(x * 10) FROM facts JOIN labels_keyed ON k = id GROUP BY label "
+               "ORDER BY label",
                3);
   // A cast of that infinity to INTEGER throws.
   expect_moved(0,
-               "SELECT label, sum(CAST(x * 10 AS INTEGER)) FROM facts JOIN labels ON k = id GROUP "
-               "BY label ORDER BY label",
+               "SELECT label, sum(CAST(x * 10 AS INTEGER)) FROM facts JOIN labels_keyed ON k = id "
+               "GROUP BY label ORDER BY label",
                3);
   // A cast feeding year() can throw even though extracting the year of a DATE column is safe.
   expect_moved(0,
