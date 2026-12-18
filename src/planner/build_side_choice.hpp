@@ -36,10 +36,8 @@ namespace sirius::planner {
 /// The build is the side a join holds whole until its probe arrives, and it runs to its end
 /// before the probe side starts, so a build that fits in GPU memory keeps the side DuckDB chose.
 ///
-/// The two sides' sizes are not compared here: DuckDB's estimate for the filtered side is too
-/// high (7 times for q9 at SF100000). They are compared while the join runs: the unfiltered scan
-/// is now the probe, whose size is known, and a filtered side that outgrows it stops being held
-/// (partition_exchange::defer_scan).
+/// The two sides' sizes are not compared: DuckDB's estimate for the filtered side is too high
+/// (7 times for q9 at SF100000).
 ///
 /// @return The number of swapped joins.
 std::size_t swap_unfiltered_builds(duckdb::ClientContext& context,
