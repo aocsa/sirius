@@ -37,6 +37,7 @@
 #include "sirius_context.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/io/parquet_schema.hpp>
 #include <cudf/table/table.hpp>
 
 #include <cuda_runtime.h>
@@ -53,6 +54,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -255,7 +257,10 @@ struct fixture {
   [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
   {
     auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    return [ctx](std::string const& file) { return ctx->get_scan_manager().parquet_footer(file); };
+    return [ctx](std::string const& file,
+                 sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      return ctx->get_scan_manager().parquet_footer(file, planned);
+    };
   }
 
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
@@ -1444,6 +1449,68 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
   {
     workers c(2, f.gpu());
     auto plans = plan_on_every_worker(f, having("shuffled"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("footer bounds count only in an order the footer names, and only for a signed column")
+  {
+    // A footer may give min_value/max_value without column_orders, and the format leaves them
+    // undefined then. Here they are forged disjoint on `shuffled`, whose row groups all span almost
+    // every key. An unsigned key orders its bounds differently: `sorted`'s real bounds under a
+    // UINT_64 annotation prove nothing either.
+    bool const unordered = GENERATE(true, false);
+    auto const real      = f.footers();
+    auto const forged    = [&](std::string const& path,
+                            sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      auto copy = std::make_shared<cudf::io::parquet::FileMetaData>(*real(path, planned));
+      if (unordered) {
+        copy->column_orders.reset();
+        std::int64_t next = 0;
+        for (auto& row_group : copy->row_groups) {
+          for (auto& chunk : row_group.columns) {
+            auto& stats      = chunk.meta_data.statistics;
+            auto const bound = [&](std::int64_t value) {
+              std::vector<std::uint8_t> bytes(sizeof(value));
+              std::memcpy(bytes.data(), &value, sizeof(value));
+              return bytes;
+            };
+            stats.min_value          = bound(next);
+            stats.max_value          = bound(next + 1);
+            stats.is_min_value_exact = true;
+            stats.is_max_value_exact = true;
+          }
+          next += 10;
+        }
+      } else {
+        for (auto& element : copy->schema) {
+          if (element.name != "k") { continue; }
+          element.logical_type.reset();
+          element.converted_type = cudf::io::parquet::ConvertedType::UINT_64;
+        }
+      }
+      return std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::move(copy));
+    };
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having(unordered ? "shuffled" : "sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, forged) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("a worker that finds no key alone still takes part, and nothing is proven")
+  {
+    // Physical types come from a worker's own GPU pins, which no other worker sees. Worker 1's
+    // partial has them, so it finds no key alone; worker 0 must not wait for it in the gather.
+    workers c(2, f.gpu());
+    auto plans     = plan_on_every_worker(f, having("sorted"), 2);
+    auto& narrowed = *find(*plans[1], T::HASH_GROUP_BY);
+    narrowed.set_physical_types(
+      std::vector<cudf::data_type>(narrowed.types.size(), cudf::data_type{cudf::type_id::INT64}));
     REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
             std::vector<std::string>(2));
     for (auto& p : plans) {
