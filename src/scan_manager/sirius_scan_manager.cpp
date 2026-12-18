@@ -1634,14 +1634,18 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
 }
 
 std::shared_ptr<cudf::io::parquet::FileMetaData const> sirius_scan_manager::parquet_footer(
-  std::string const& uri)
+  std::string const& uri, s3_config_snapshot const* planned)
 {
-  auto const io_ctx        = ioctx_for_path(uri);
-  bool const footer_cached = io_ctx && io_ctx->metadata_store().has_path(normalize_path(uri));
-  auto datasource =
-    create_datasource(uri,
-                      footer_cached ? cucascade::io::open_hint::generic
-                                    : cucascade::io::open_hint::parquet_footer_probe);
+  auto const cache_key = normalize_path(uri);
+  auto const io_ctx    = ioctx_for_path(uri, planned);
+  if (!io_ctx) { return nullptr; }
+  // Opened on the context resolved above, as describe_parquet does, so the footer is read from
+  // the object the scan reads and a planned configuration builds at most one context.
+  auto datasource = sirius::io::open_datasource(io_ctx,
+                                                cache_key,
+                                                io_ctx->metadata_store().has_path(cache_key)
+                                                  ? cucascade::io::open_hint::generic
+                                                  : cucascade::io::open_hint::parquet_footer_probe);
   if (!datasource) { return nullptr; }
   auto const reader_options = cudf::io::parquet_reader_options::builder().build();
   auto const resolution =

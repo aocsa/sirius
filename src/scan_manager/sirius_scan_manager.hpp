@@ -919,9 +919,9 @@ class sirius_scan_manager {
                                        s3_config_snapshot const* planned = nullptr);
 
   /// The parsed footer of the Parquet file @p uri, parked in the metadata store like
-  /// describe_parquet's, so the scan of the file reuses it.
+  /// describe_parquet's, so the scan of the file reuses it. @p planned as in describe_parquet.
   [[nodiscard]] std::shared_ptr<cudf::io::parquet::FileMetaData const> parquet_footer(
-    std::string const& uri);
+    std::string const& uri, s3_config_snapshot const* planned = nullptr);
 
   /// \brief Pin @p file_paths' column-chunk bytes into the prefetching cache.
   ///

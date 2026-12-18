@@ -257,7 +257,10 @@ struct fixture {
   [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
   {
     auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
-    return [ctx](std::string const& file) { return ctx->get_scan_manager().parquet_footer(file); };
+    return [ctx](std::string const& file,
+                 sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      return ctx->get_scan_manager().parquet_footer(file, planned);
+    };
   }
 
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
@@ -1461,8 +1464,9 @@ TEST_CASE("distribute_plan drops failing partial groups when the footers prove t
     // UINT_64 annotation prove nothing either.
     bool const unordered = GENERATE(true, false);
     auto const real      = f.footers();
-    auto const forged    = [&](std::string const& path) {
-      auto copy = std::make_shared<cudf::io::parquet::FileMetaData>(*real(path));
+    auto const forged    = [&](std::string const& path,
+                            sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      auto copy = std::make_shared<cudf::io::parquet::FileMetaData>(*real(path, planned));
       if (unordered) {
         copy->column_orders.reset();
         std::int64_t next = 0;

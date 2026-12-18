@@ -17,6 +17,7 @@
 #pragma once
 
 #include "exchange/fabric.hpp"
+#include "io/scoped_object_store_configs.hpp"
 #include "op/dynamic_filter/dynamic_filter_publish_plan.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_operator.hpp"
@@ -71,8 +72,10 @@ namespace sirius::planner {
 struct connector;
 class plan_scans;
 
-using parquet_footer_reader =
-  std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::string const& path)>;
+/// Reads the footer of the Parquet file @p path; @p planned, when set, is the S3 configuration the
+/// scan of the file was planned with, which it opens with instead of the path's current one.
+using parquet_footer_reader = std::function<std::shared_ptr<cudf::io::parquet::FileMetaData const>(
+  std::string const& path, sirius::io::scoped_object_store_configs::snapshot const* planned)>;
 
 /// A split, the unit of scan work: bytes `[start, start + length)` of file `file` (an index into
 /// the table's files). In the shard of a remote table, whose files have no sizes, a split is a
