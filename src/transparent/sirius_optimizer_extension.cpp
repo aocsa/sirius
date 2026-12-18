@@ -523,7 +523,7 @@ void sirius_optimizer_hook(duckdb::OptimizerExtensionInput& input,
     std::size_t pushed_aggregates = 0;
     using plan_ptr                = duckdb::unique_ptr<duckdb::LogicalOperator>;
     using step                    = optimizer_pass_step<plan_ptr>;
-    std::array<step, 6> const steps{{
+    std::array<step, 8> const steps{{
       {"delim aggregate reuse",
        plan_optimization_enabled(context, &sirius::operator_params::enable_delim_aggregate_reuse),
        nullptr,
