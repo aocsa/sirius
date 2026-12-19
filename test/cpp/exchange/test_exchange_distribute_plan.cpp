@@ -320,11 +320,11 @@ struct workers {
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
-                                    std::uint64_t query                                    = 7,
-                                    std::uint64_t sort_sample_bytes                        = 0,
-                                    std::vector<sirius::planner::plan_scans>* scans        = nullptr,
-                                    sirius::planner::plan_description const* given         = nullptr,
-                                    sirius::planner::parquet_footer_reader const& footers  = {},
+                                    std::uint64_t query                                   = 7,
+                                    std::uint64_t sort_sample_bytes                       = 0,
+                                    std::vector<sirius::planner::plan_scans>* scans       = nullptr,
+                                    sirius::planner::plan_description const* given        = nullptr,
+                                    sirius::planner::parquet_footer_reader const& footers = {},
                                     sirius::planner::parquet_footer_reader const& prefetch = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
@@ -1708,7 +1708,8 @@ TEST_CASE("distribute_plan reads the footers of a hashed join's probe scan befor
       }
       return read(file, planned);
     };
-  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, {}, prefetch) == std::vector<std::string>(3));
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, {}, prefetch) ==
+          std::vector<std::string>(3));
   REQUIRE(sink_below(*probe));
   REQUIRE(sink_below(*probe)->spec().routing == exchange_spec::mode::hash);
   // Once on each worker, before the query runs; the build side is not read.
