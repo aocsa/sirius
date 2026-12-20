@@ -22,20 +22,25 @@
 #include "exchange/exchange_service.hpp"
 #include "exchange/loopback_fabric.hpp"
 #include "exec/query_lifecycle_registry.hpp"
+#include "op/scan/parquet_scan_types.hpp"
+#include "op/scan/sirius_gpu_scan_operator.hpp"
 #include "op/sirius_physical_discard_sink.hpp"
 #include "op/sirius_physical_exchange_sink.hpp"
 #include "op/sirius_physical_exchange_source.hpp"
+#include "op/sirius_physical_grouped_aggregate.hpp"
 #include "op/sirius_physical_hash_join.hpp"
 #include "op/sirius_physical_partition.hpp"
 #include "op/sirius_physical_sort_partition.hpp"
 #include "op/sirius_physical_sort_sample.hpp"
 #include "operator/sort_range_test_utils.hpp"
+#include "planner/build_side_choice.hpp"
 #include "planner/distributed_plan.hpp"
 #include "planner/sirius_physical_plan_generator.hpp"
 #include "sirius/exception.hpp"
 #include "sirius_context.hpp"
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/io/parquet_schema.hpp>
 #include <cudf/table/table.hpp>
 
 #include <cuda_runtime.h>
@@ -44,7 +49,9 @@
 #include <duckdb.hpp>
 #include <duckdb/execution/column_binding_resolver.hpp>
 #include <duckdb/planner/logical_operator.hpp>
+#include <utils/dynamic_filter_test_utils.hpp>
 #include <utils/parquet_fixture_utils.hpp>
+#include <utils/scoped_sirius_setting.hpp>
 #include <utils/sirius_test_env.hpp>
 #include <utils/transparent_execution_test_utils.hpp>
 
@@ -52,12 +59,15 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -198,11 +208,14 @@ struct fixture {
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
   }
 
-  plan lowered(std::string const& sql, bool allow_full_key_window_cuts = true)
+  plan lowered(std::string const& sql,
+               bool allow_full_key_window_cuts                  = true,
+               sirius::planner::plan_description* describe_into = nullptr)
   {
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
     physical_planner planner(*con->context);
     planner.allow_full_key_window_cuts = allow_full_key_window_cuts;
+    planner.describe_into              = describe_into;
     auto p                             = planner.lowered(con->ExtractPlan(sql));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     return p;
@@ -211,7 +224,9 @@ struct fixture {
   /// The one-process plan of @p sql that GPU execution runs: the copy of DuckDB's plan that
   /// `sirius_optimizer_hook` captures after Sirius's logical rewrites, such as the subquery
   /// aggregate reuse.
-  plan lowered_after_rewrites(std::string const& sql)
+  plan lowered_after_rewrites(
+    std::string const& sql,
+    std::function<void(duckdb::LogicalOperator&)> const& before_binding = {})
   {
     REQUIRE_FALSE(con->Query("SET gpu_execution = true")->HasError());
     REQUIRE_FALSE(con->Query("BEGIN TRANSACTION READ ONLY")->HasError());
@@ -221,11 +236,44 @@ struct fixture {
     REQUIRE(state);
     auto captured = state->take_captured_plan_if_current();
     REQUIRE(captured);
+    if (before_binding) { before_binding(*captured); }
     physical_planner planner(*con->context);
     auto p = planner.lowered(std::move(captured));
     REQUIRE_FALSE(con->Query("ROLLBACK")->HasError());
     REQUIRE_FALSE(con->Query("SET gpu_execution = false")->HasError());
     return p;
+  }
+
+  /// Adds table @p name, the rows of @p select written to Parquet in row groups of
+  /// @p row_group_size rows, with the COPY options @p options.
+  void add_table(std::string const& name,
+                 std::string const& select,
+                 int row_group_size,
+                 std::string const& options = "")
+  {
+    {
+      sirius::test::scoped_sirius_disable disable_sirius;
+      duckdb::DuckDB db(nullptr);
+      duckdb::Connection gen(db);
+      auto r = gen.Query("COPY (" + select + ") TO " + shared.path(name) +
+                         " (FORMAT PARQUET, ROW_GROUP_SIZE " + std::to_string(row_group_size) +
+                         options + ")");
+      REQUIRE_FALSE(r->HasError());
+    }
+    REQUIRE_FALSE(con
+                    ->Query("CREATE OR REPLACE VIEW " + name + " AS SELECT * FROM read_parquet(" +
+                            shared.path(name) + ")")
+                    ->HasError());
+  }
+
+  /// Reads Parquet footers through the scan manager, as the plan generator does.
+  [[nodiscard]] sirius::planner::parquet_footer_reader footers() const
+  {
+    auto ctx = con->context->registered_state->Get<duckdb::SiriusContext>("sirius_state");
+    return [ctx](std::string const& file,
+                 sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      return ctx->get_scan_manager().parquet_footer(file, planned);
+    };
   }
 
   [[nodiscard]] cucascade::memory::memory_space& gpu() const
@@ -272,10 +320,12 @@ struct workers {
 std::vector<std::string> distribute(std::vector<plan>& plans,
                                     workers& c,
                                     fixture& f,
-                                    std::uint64_t query                             = 7,
-                                    std::uint64_t sort_sample_bytes                 = 0,
-                                    std::vector<sirius::planner::plan_scans>* scans = nullptr,
-                                    sirius::planner::plan_description const* given  = nullptr)
+                                    std::uint64_t query                                   = 7,
+                                    std::uint64_t sort_sample_bytes                       = 0,
+                                    std::vector<sirius::planner::plan_scans>* scans       = nullptr,
+                                    sirius::planner::plan_description const* given        = nullptr,
+                                    sirius::planner::parquet_footer_reader const& footers = {},
+                                    sirius::planner::parquet_footer_reader const& prefetch = {})
 {
   auto const world = static_cast<worker_t>(plans.size());
   std::vector<std::string> errors(world);
@@ -290,7 +340,9 @@ std::vector<std::string> distribute(std::vector<plan>& plans,
                                          c.lifecycle,
                                          sort_sample_bytes,
                                          scans ? &scans->at(r) : nullptr,
-                                         given);
+                                         given,
+                                         footers,
+                                         prefetch);
       } catch (std::exception const& e) {
         errors[r] = e.what();
       }
@@ -838,6 +890,30 @@ TEST_CASE("instantiate_plan builds a description only into a plan whose joins it
     sirius::planner::instantiate_plan(p, description, c.all[1].service, f.gpu(), 7, c.lifecycle);
   };
 
+  SECTION("a self-join cannot follow a description made with the opposite build side")
+  {
+    sirius::test::disabled_optimizers_guard shape{
+      *f.con, "statistics_propagation,join_order,build_side_probe_side"};
+    sirius::test::scoped_sirius_setting no_dynamic_filter{*f.con, "enable_dynamic_filter", false};
+    auto const sql = "SELECT sum(a.v - b.v) FROM big a JOIN big b ON a.k = b.k WHERE a.v < 5";
+    // Each worker plans the same SQL. The 100,000-row build is between their GPU budgets.
+    std::vector<std::uint64_t> swaps;
+    auto described = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      swaps = sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 1);
+    });
+    auto mine      = f.lowered_after_rewrites(sql, [&](auto& logical) {
+      REQUIRE(
+        sirius::planner::swap_unfiltered_builds(*f.con->context, logical, 10'000'000).empty());
+    });
+    REQUIRE(swaps == std::vector<std::uint64_t>{0});
+    REQUIRE(operators_of(*described) == operators_of(*mine));
+    auto const description = sirius::planner::describe_plan(described, 3, 0, swaps);
+    CHECK_THROWS_WITH(instantiate(mine, description),
+                      Catch::Matchers::ContainsSubstring("made for another plan"));
+    CHECK_NOTHROW(sirius::planner::instantiate_plan(
+      described, description, c.all[1].service, f.gpu(), 7, c.lifecycle, {}, swaps));
+  }
+
   SECTION("the same operators with a join that publishes filters are another plan")
   {
     // Filtered builds publish a dynamic filter. Both sides alike, so on 3 workers the join is
@@ -1315,6 +1391,272 @@ TEST_CASE("distribute_plan places a TPC-H Q18 shape whose IN-subquery sums are r
   }
 }
 
+TEST_CASE("distribute_plan drops failing partial groups when the footers prove them whole",
+          "[exchange][planner]")
+{
+  fixture f;
+  // 4 row groups of 10,000 rows. In `sorted` each holds its own key range; in `shuffled` every
+  // row group spans almost all keys.
+  f.add_table("sorted", "SELECT range AS k, range % 7 AS v FROM range(40000)", 10'000);
+  f.add_table(
+    "shuffled", "SELECT (range * 7919) % 40000 AS k, range % 7 AS v FROM range(40000)", 10'000);
+  auto const having = [](std::string const& table) {
+    return "SELECT k, count(*) FROM " + table + " GROUP BY k HAVING count(*) > 1";
+  };
+  auto const partial =
+    [](sirius_physical_operator& root) -> sirius::op::sirius_physical_grouped_aggregate& {
+    auto* grouped = find(root, T::HASH_GROUP_BY);
+    REQUIRE(grouped);
+    return grouped->Cast<sirius::op::sirius_physical_grouped_aggregate>();
+  };
+
+  SECTION("disjoint row-group key ranges: every worker's partial gets the HAVING")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      auto const& groups = partial(*p).complete_groups;
+      REQUIRE(groups);
+      CHECK(groups->key == 0);
+      // Each row group's min and max: 0, 9999, 10000, ..., 39999.
+      CHECK(groups->row_group_bounds->size() == 8);
+    }
+  }
+
+  SECTION("workers that were given a description prove it too")
+  {
+    workers c(2, f.gpu());
+    auto described         = f.lowered(having("sorted"));
+    auto const description = sirius::planner::describe_plan(described, 2);
+    auto plans             = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, &description, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("two splits of one file differ from two occurrences of the same file")
+  {
+    // With two occurrences each worker reads the whole file. Every key passes HAVING
+    // globally, but the count on each worker is only one.
+    bool const repeated = GENERATE(false, true);
+    auto const path     = f.shared.path("sorted");
+    auto const sql = having(repeated ? "read_parquet([" + path + ", " + path + "])" : "sorted");
+    workers c(2, f.gpu());
+    std::vector<plan> plans;
+    std::vector<sirius::planner::plan_scans> scans(2);
+    for (worker_t r = 0; r < 2; ++r) {
+      fixture worker;
+      REQUIRE_FALSE(
+        worker.con->Query("SET sirius_exchange_worker = " + std::to_string(r))->HasError());
+      REQUIRE_FALSE(
+        worker.con->Query("SET sirius_exchange_peers = '127.0.0.1:1,127.0.0.1:2'")->HasError());
+      // Lower the real shard without connecting. The loopback services run the exchanges below.
+      sirius::planner::plan_description description;
+      plans.push_back(worker.lowered(sql, true, &description));
+      REQUIRE(description.scans.size() == 1);
+      REQUIRE(description.scans[0].files.size() == (repeated ? 2 : 1));
+      scans[r].made = std::move(description.scans);
+    }
+    REQUIRE(distribute(plans, c, f, 7, 0, &scans, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == !repeated);
+    }
+  }
+
+  SECTION("a FIRST before an ordinary aggregate, which the partial carries last, proves nothing")
+  {
+    // The partial's columns are k, count(*), first(v): HAVING's count(*) is not where the
+    // merge's output has it.
+    bool const first_last = GENERATE(false, true);
+    auto const aggregates = first_last ? "count(*), first(v)" : "first(v), count(*)";
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(
+      f, std::string("SELECT k, ") + aggregates + " FROM sorted GROUP BY k HAVING count(*) > 1", 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK(static_cast<bool>(partial(*p).complete_groups) == first_last);
+    }
+  }
+
+  SECTION("overlapping row-group key ranges prove nothing")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("shuffled"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("footer bounds count only in an order the footer names, and only for a signed column")
+  {
+    // A footer may give min_value/max_value without column_orders, and the format leaves them
+    // undefined then. Here they are forged disjoint on `shuffled`, whose row groups all span almost
+    // every key. An unsigned key orders its bounds differently: `sorted`'s real bounds under a
+    // UINT_64 annotation prove nothing either.
+    bool const unordered = GENERATE(true, false);
+    auto const real      = f.footers();
+    auto const forged    = [&](std::string const& path,
+                            sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      auto copy = std::make_shared<cudf::io::parquet::FileMetaData>(*real(path, planned));
+      if (unordered) {
+        copy->column_orders.reset();
+        std::int64_t next = 0;
+        for (auto& row_group : copy->row_groups) {
+          for (auto& chunk : row_group.columns) {
+            auto& stats      = chunk.meta_data.statistics;
+            auto const bound = [&](std::int64_t value) {
+              std::vector<std::uint8_t> bytes(sizeof(value));
+              std::memcpy(bytes.data(), &value, sizeof(value));
+              return bytes;
+            };
+            stats.min_value          = bound(next);
+            stats.max_value          = bound(next + 1);
+            stats.is_min_value_exact = true;
+            stats.is_max_value_exact = true;
+          }
+          next += 10;
+        }
+      } else {
+        for (auto& element : copy->schema) {
+          if (element.name != "k") { continue; }
+          element.logical_type.reset();
+          element.converted_type = cudf::io::parquet::ConvertedType::UINT_64;
+        }
+      }
+      return std::shared_ptr<cudf::io::parquet::FileMetaData const>(std::move(copy));
+    };
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having(unordered ? "shuffled" : "sorted"), 2);
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, forged) == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("a worker that finds no key alone still takes part, and nothing is proven")
+  {
+    // Physical types come from a worker's own GPU pins, which no other worker sees. Worker 1's
+    // partial has them, so it finds no key alone; worker 0 must not wait for it in the gather.
+    workers c(2, f.gpu());
+    auto plans     = plan_on_every_worker(f, having("sorted"), 2);
+    auto& narrowed = *find(*plans[1], T::HASH_GROUP_BY);
+    narrowed.set_physical_types(
+      std::vector<cudf::data_type>(narrowed.types.size(), cudf::data_type{cudf::type_id::INT64}));
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("a key the scan reads from another file column than the one of its name proves nothing")
+  {
+    // DuckDB's `schema` option names a file's columns by field id. Here the scan calls the file's
+    // first column `k` and its second `payload`, while the file calls them `payload` and `k`, and
+    // the file's own `k` is 0 in every row. Unprojected, the scan reads by position, so its `k` is
+    // the file's `payload`, whose row groups the statistics of the file's `k` say nothing about.
+    f.add_table("renamed",
+                "SELECT range::INTEGER AS payload, 0::INTEGER AS k FROM range(40000) ORDER BY 1",
+                10'000,
+                ", FIELD_IDS {payload: 10, k: 11}");
+    auto const renamed = "read_parquet(" + f.shared.path("renamed") +
+                         ", schema = MAP {10: {name: 'k', type: 'INTEGER', default_value: NULL}, "
+                         "11: {name: 'payload', type: 'INTEGER', default_value: NULL}})";
+    workers c(2, f.gpu());
+    REQUIRE_FALSE(f.con->Query("SET disabled_optimizers = 'unused_columns'")->HasError());
+    auto plans = plan_on_every_worker(f, having(renamed), 2);
+    REQUIRE_FALSE(f.con->Query("RESET disabled_optimizers")->HasError());
+    REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+            std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("one worker without a footer reader keeps every worker out of the proof")
+  {
+    // Worker 1 has enable_complete_group_having off. Worker 0 must not wait for it in the
+    // all-gather of key ranges.
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    std::vector<std::string> errors(2);
+    std::vector<std::thread> threads;
+    for (worker_t r = 0; r < 2; ++r) {
+      threads.emplace_back([&, r] {
+        try {
+          sirius::planner::distribute_plan(
+            plans[r],
+            c.all[r].service,
+            f.gpu(),
+            7,
+            c.lifecycle,
+            0,
+            nullptr,
+            nullptr,
+            r == 0 ? f.footers() : sirius::planner::parquet_footer_reader{});
+        } catch (std::exception const& e) {
+          errors[r] = e.what();
+        }
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+    REQUIRE(errors == std::vector<std::string>(2));
+    for (auto& p : plans) {
+      CHECK_FALSE(partial(*p).complete_groups);
+    }
+  }
+
+  SECTION("without a footer reader nothing is pushed")
+  {
+    workers c(2, f.gpu());
+    auto plans = plan_on_every_worker(f, having("sorted"), 2);
+    REQUIRE(distribute(plans, c, f) == std::vector<std::string>(2));
+    CHECK_FALSE(partial(*plans[0]).complete_groups);
+  }
+}
+
+TEST_CASE("distribute_plan uses footer bounds for HAVING only on a stored file_row_number",
+          "[exchange][planner]")
+{
+  fixture f;
+  // The legacy option puts generated row numbers in the stored column's schema position.
+  // The two [99, 99] ranges meet only at their ends, but neither bounds those row numbers.
+  bool const generated = GENERATE(false, true);
+  f.add_table("ordinals",
+              "SELECT range::INTEGER AS x, 99::BIGINT AS file_row_number FROM range(3)",
+              10'000,
+              ", FIELD_IDS {x: 10, file_row_number: 11}");
+  auto const path = f.shared.path("ordinals");
+  auto const options =
+    generated ? ", schema = MAP {10: {name: 'x', type: 'INTEGER', default_value: NULL}}, "
+                "file_row_number = true"
+              : "";
+  auto const sql = "SELECT file_row_number, count(*) FROM read_parquet([" + path + ", " + path +
+                   "]" + options +
+                   ", hive_partitioning = false) "
+                   "GROUP BY file_row_number HAVING count(*) > 1";
+  workers c(2, f.gpu());
+  auto plans = plan_on_every_worker(f, sql, 2);
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, f.footers()) ==
+          std::vector<std::string>(2));
+  for (auto& p : plans) {
+    auto* grouped = find(*p, T::HASH_GROUP_BY);
+    REQUIRE(grouped);
+    auto const& partial = grouped->Cast<sirius::op::sirius_physical_grouped_aggregate>();
+    CHECK(static_cast<bool>(partial.complete_groups) == !generated);
+  }
+}
+
 TEST_CASE("distribute_plan fails on every worker when a worker sees a file of another size",
           "[exchange][planner]")
 {
@@ -1329,5 +1671,52 @@ TEST_CASE("distribute_plan fails on every worker when a worker sees a file of an
   auto const errors = distribute(plans, c, f, 7, 0, &scans);
   for (auto const& error : errors) {
     CHECK_THAT(error, Catch::Matchers::ContainsSubstring("planned this query differently"));
+  }
+}
+
+TEST_CASE("distribute_plan reads the footers of a hashed join's probe scan before it runs",
+          "[exchange][planner]")
+{
+  fixture f;
+  // On 3 workers this join is hashed, as in "builds as large as their probe are hashed"; a
+  // broadcast join's probe stays where it is and is not read.
+  workers c(3, f.gpu());
+  auto plans = plan_on_every_worker(f, "SELECT b.v, c.v FROM big b JOIN big2 c ON b.k = c.k", 3);
+  auto const files_below = [](sirius_physical_operator& partition) {
+    auto* scan = find(partition, T::GPU_SCAN);
+    REQUIRE(scan);
+    auto const* info = dynamic_cast<sirius::op::scan::parquet_ingestible_table_info const*>(
+      &scan->Cast<sirius::op::scan::sirius_gpu_scan_operator>().get_ingestible().table_info());
+    REQUIRE(info);
+    return info->resolved_file_paths;
+  };
+  auto* join = find(*plans[0], T::HASH_JOIN);
+  REQUIRE(join);
+  auto [probe, build]    = join_sides(*join);
+  auto const probe_files = files_below(*probe);
+  auto const build_files = files_below(*build);
+  REQUIRE_FALSE(probe_files.empty());
+
+  std::mutex mutex;
+  std::map<std::string, int> reads;
+  auto const read = f.footers();
+  sirius::planner::parquet_footer_reader const prefetch =
+    [&](std::string const& file, sirius::io::scoped_object_store_configs::snapshot const* planned) {
+      {
+        std::lock_guard lock(mutex);
+        ++reads[file];
+      }
+      return read(file, planned);
+    };
+  REQUIRE(distribute(plans, c, f, 7, 0, nullptr, nullptr, {}, prefetch) ==
+          std::vector<std::string>(3));
+  REQUIRE(sink_below(*probe));
+  REQUIRE(sink_below(*probe)->spec().routing == exchange_spec::mode::hash);
+  // Once on each worker, before the query runs; the build side is not read.
+  for (auto const& file : probe_files) {
+    CHECK(reads[file] == 3);
+  }
+  for (auto const& file : build_files) {
+    CHECK(reads[file] == 0);
   }
 }
