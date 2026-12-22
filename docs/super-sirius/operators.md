@@ -722,7 +722,9 @@ Complex join keys are materialized into columns before this description is const
   an eighth of that GPU's memory limit, since its task holds about three times the group. An
   output starts another batch before its STRING columns reach cuDF's threshold for 64-bit
   offsets (2^31 - 1 characters by default). A group holds
-  batches of one memory space and never waits for more input. A partition that keeps a single sorted key's row order (above), an
+  batches of one memory space. On a `PARTIAL` port whose producer still runs, no task starts
+  until one group is waiting (`awaits_input_group()`); the last, partial group is taken when the
+  producer finishes. A partition that keeps a single sorted key's row order (above), an
   ordered input and `concat_batch_bytes: 0` keep one batch per task.
 - **Dynamic filters:** a hash-join build-input observer records arrivals, certifies before claims,
   contributes before scatter, publishes after successful scatter, and closes on finalization.
