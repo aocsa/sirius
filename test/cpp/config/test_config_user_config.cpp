@@ -296,6 +296,7 @@ TEST_CASE("the production settings", "[config][config_user]")
                     "sirius.executor.scan_manager.rest.max_connections",
                     "sirius.executor.scan_manager.rest.min_mtu",
                     "sirius.executor.scan_manager.rest.pin_to_irq_cpus",
+                    "sirius.executor.scan_manager.rest.topology_nic_binding",
                     "sirius.executor.scan_manager.rest_n_reactors",
                     "sirius.executor.task_creator.num_threads",
                     "sirius.memory.disk.capacity_bytes",
