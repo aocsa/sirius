@@ -1520,8 +1520,8 @@ sirius_scan_manager::sirius_scan_manager(
     case scan_manager::io_backend::native:
       _io_ctx = make_default_ioctx(cucascade::io::io_context_type::uring);
       SIRIUS_LOG_DEBUG(
-        "[sirius_scan_manager] default io context: uring read reactors={} (over all GPUs, plus "
-        "a write reactor per GPU) slices_per_pass={} range_batch_slices={}",
+        "[sirius_scan_manager] default io context: uring reactors per GPU={} slices_per_pass={} "
+        "range_batch_slices={}",
         _config.uring_n_reactors,
         _config.uring.slices_per_pass,
         _config.uring.range_batch_slices);
@@ -1809,11 +1809,13 @@ void sirius_scan_manager::prepare_for_query(
     // caches, or queries that advertise no IO backend at all.
     if (!backend_policies.empty() && plan.budget > 0) {
       // Registers its mailbox for the query's lifetime; unregistered in reset().
-      state->readahead = std::make_shared<readahead_scan_manager>(*_query_event_publisher,
-                                                                  plan.budget,
-                                                                  _shared_readahead_budget,
-                                                                  _config.max_readahead_scans,
-                                                                  _physical_counters);
+      state->readahead =
+        std::make_shared<readahead_scan_manager>(*_query_event_publisher,
+                                                 plan.budget,
+                                                 _shared_readahead_budget,
+                                                 _config.max_readahead_scans,
+                                                 _physical_counters,
+                                                 _config.resolve_readahead_memory(plan.budget));
       state->readahead->prepare_for_query(query);
       state->readahead->start(plan.strategy);
     }
@@ -1848,7 +1850,8 @@ void sirius_scan_manager::prepare_for_query(
         io_ctx->warmup(paths.front());
       }
     }
-    state->metadata_processor->register_pipeline(op, round_robin, state->readahead);
+    state->metadata_processor->register_pipeline(
+      op, round_robin, state->readahead, _config.defers_prefetch_staging());
     // On a pinned-cache hit the coalescer serves this operator from a cached
     // batch_provider (process_cached_entries); skip the disk-reading
     // split_provider entirely so no read is issued for the cached scan. The

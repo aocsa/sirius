@@ -78,8 +78,8 @@ Production settings (a setting with two spellings, such as `usage_limit_fraction
 | `sirius.memory.host` | `capacity_bytes`, `capacity_fraction`, `reservation_limit_fraction`, `downgrade_trigger_fraction`, `downgrade_stop_fraction`, `block_size`, `pool_size`, `initial_number_pools` |
 | `sirius.memory.disk` | `disk_id`, `capacity_bytes`, `downgrade_root_dirs` |
 | `sirius.executor.task_creator`, `.pipeline`, `.downgrade` | `num_threads` |
-| `sirius.executor.scan_manager` | `num_threads`, `backend`, `rest_n_reactors`, `max_readahead_scans` |
-| `sirius.executor.scan_manager.rest` | `pin_to_irq_cpus`, `max_connections`, `min_mtu`, `conn_max_age_s` |
+| `sirius.executor.scan_manager` | `num_threads`, `backend`, `rest_n_reactors`, `max_readahead_scans`, `max_readahead_bytes` |
+| `sirius.executor.scan_manager.rest` | `pin_to_irq_cpus`, `max_connections`, `min_mtu`, `conn_max_age_s`, `topology_nic_binding` |
 | `sirius.executor.scan_manager.cache` | `mode`, `eviction`, `min_prefetching_budget_fraction`, `eviction_threshold_fraction` |
 | `sirius.executor.scan_manager.memory_prefetcher` | `enable` |
 | `sirius.operator_params` | `max_broadcast_join_size`, `max_sort_partition_bytes`, `hash_partition_bytes`, `concat_batch_bytes`, `cross_join_task_bytes`, `sort_sample_bytes`, `max_build_hash_table_bytes`, `scan_task_batch_size`, `max_build_probe_resident_bytes` |
@@ -456,7 +456,7 @@ See [Thread Pool Configuration](#thread-pool-configuration) for rounding, limits
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `num_threads` | int (**> 0**) | per pool (below) | Worker threads in the pool. |
-| `cpu_affinity` | list of int | — | Cores to pin task-creator, downgrade and scan-manager threads. The `pipeline` pool has no `cpu_affinity` key: GPU pipeline affinity is the selected GPU's local cores. With `scan_manager.reserve_rest_reactor_cpus` (default), the pinned REST reactors' CPUs are removed from every pool. |
+| `cpu_affinity` | list of int | — | Cores to pin task-creator, downgrade and scan-manager threads. The `pipeline` pool has no `cpu_affinity` key: GPU pipeline affinity is the selected GPU's local cores. With `scan_manager.reserve_rest_reactor_cpus` (default), the pinned REST reactors' CPUs and the steered NIC IRQ CPUs are removed from every pool, so GPU pipeline threads run on the remaining cores of their GPU's NUMA node. |
 
 ### `sirius.executor.task_creator`
 
@@ -490,16 +490,17 @@ is still short after those workers finish, a forced pass reclaims additional unp
 non-loading chunks up to the remaining deficit, even if a future scan subscribes to them. That
 includes the chunks of a `pin_table(..., tier => 'parquet')` pin, whatever the eviction settings:
 the pin stays registered and later scans re-read those ranges from storage.
-Only bytes above the cache's prefetch reservation (`scan_manager.cache.min_prefetching_budget_fraction`
-of each HOST space) relieve HOST pressure: the executor reclaims and credits only those bytes,
-from its own NUMA space, so the cache keeps at least its reservation. The credit is a
-best-effort estimate: a concurrent cache evictor can return the overflow first, and the pass is
-then still credited up to its snapshot (see [Scan](scan.md#host-downgrade-reclaim)). Reclaim
-performs no disk writes
+The executor takes only what the cache holds above its prefetching floor
+(`scan_manager.cache.min_prefetching_budget_fraction` of each HOST space), from its own NUMA
+space, so HOST pressure leaves the cache its floor. The floor sets nothing aside: a chunk is
+charged to its HOST space only while the cache holds it, and every reclaimed chunk is credited
+back. The bound is a snapshot: a concurrent cache evictor can return the overflow first, and the
+pass then dips into the floor by up to that amount (see [Scan](scan.md#host-downgrade-reclaim)).
+Reclaim performs no disk writes
 and needs no DISK tier. Without DISK, a HOST executor has nothing to convert repository batches
 or queued tasks into, so it runs only the two cache passes. If its cache holds nothing above the
-reservation, it backs off like any other non-viable executor. If the cache holds overflow but a
-monitor request frees nothing (every chunk above the reservation is pinned by a reader or still
+floor, it backs off like any other non-viable executor. If the cache holds overflow but a
+monitor request frees nothing (every chunk above the floor is pinned by a reader or still
 loading), the monitor waits before its next request: the wait starts at `monitor_period` and
 doubles up to `max(monitor_period, 1 s)`. It resets as soon as a request frees memory or the
 pressure clears. GPU executors, independent DISK spill contexts and routed remote ioctx caches
@@ -516,12 +517,13 @@ The `sirius.executor.scan_manager` block configures the scan-metadata thread poo
 | `num_threads` | int (**> 0**) | max(18, eligible NUMA domains) | Shared metadata and Parquet-coalescing worker count. Explicit values must cover all eligible domains. |
 | `cpu_affinity` | list of int | — | Cores to pin scan-manager threads to. |
 | `backend` | enum: `native`, `cufile` | `native` | IO backend for reads. `native` uses cuCascade's native IO stack: io_uring for local paths and native REST (HTTP/1.1 over io_uring, with kTLS or user-space TLS) for `s3://`; `cufile` uses cuFile with compatibility/POSIX fallback for local regular files and keeps REST for `s3://`. S3 listing and globs always use REST. With several GPUs, cuFile runs one reactor group and one set of staging slots per GPU. `sirius` remains a deprecated alias of `native`. `backend: kvikio` and any `scan_manager.kvikio` block are rejected with an error to use `native`; they are not accepted as aliases. Values are lowercase. |
-| `uring_n_reactors` | int (**> 0**) | 2 if T < 32, otherwise 4 | Number of uring read reactors, spread over the GPUs Sirius reads into: `max(1, uring_n_reactors / #GPUs)` per GPU. Every GPU also gets one write reactor, started by its first write, so reads never queue behind writes. Each reactor is one worker thread, pinned to the CPUs of the GPU's NUMA node, with its own io_uring ring and request queue, and allocates its own pinned staging from the host memory space of that NUMA node when it starts: 64 MiB of whole host blocks (at most 64 slots, at least one block). A device read goes to the least-backlogged read reactor of its GPU; host reads go to the least-backlogged read reactors. |
-| `rest_n_reactors` | int (**>= 0**) | kTLS loaded: one per steered NIC IRQ CPU when there are fewer than 16, else clamp(floor(T/6), 4, 16); no kTLS: clamp(floor(T/6), 8, 16) | Number of REST reactors for object-store (`s3://`) reads, each one worker thread with its own io_uring ring and HTTP/1.1 connection pool. The count is per routed REST context and shared by all GPUs, not a process total: each distinct resolved object-store configuration (a different endpoint or credentials) builds its own context, so two resident configurations with `rest_n_reactors: 2` and `rest.max_connections: 64` hold 4 reactors and 256 connection slots. `0` sizes each pool from the egress NIC (`rest.interface`, else the default route's interface): when the NIC's queue IRQs are steered to a strict subset of its NUMA node's cores, one reactor per distinct IRQ CPU, each pinned to that CPU (`rest.pin_to_irq_cpus`); otherwise 2 unpinned reactors. A pinned reactor keeps its inherited scheduling priority unless `rest.raise_reactor_priority` is set. Pinning never widens the process's inherited CPU affinity. Unnamed, the count depends on whether cuCascade's topology reports kernel TLS loaded (`system_topology_info::kernel_tls.loaded`: the kernel `tls` module loaded or built in). With kTLS, when the egress NIC's queue IRQs are also steered to a strict subset of its NUMA node's cores on fewer than 16 CPUs, the count is the number of IRQ CPUs, at least 4 (the reactors are pinned round-robin onto those CPUs); otherwise it is clamp(floor(T/6), 4, 16). Without kTLS it is clamp(floor(T/6), 8, 16): user-space TLS costs the reactor threads CPU per byte. A named count, `0` included, is used as written. |
-| `reserve_rest_reactor_cpus` | bool | true | Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator, downgrade) off the CPUs the REST reactors pin to, so those CPUs carry only the NIC's interrupts and the reactors. The CPUs come from cuCascade's `planned_reactor_cpus` at startup; no effect when the reactors run unpinned. A pool whose configured `cpu_affinity` lies entirely on reactor CPUs keeps it, and a GPU pipeline executor whose GPU has no local core left in the pool keeps the pool's CPUs. A REST context first used from a restricted pool thread (e.g. a deferred Puffin read on a metadata worker) is built under the saved process startup mask, so it pins the same way while preserving the caller's CUDA and thread-local context. |
+| `uring_n_reactors` | int (**> 0**) | 4 / #GPUs if T >= 32, otherwise 2 / #GPUs (at least 1) | Number of io_uring reactors per GPU Sirius reads into (cuCascade builds `uring_n_reactors x #GPUs`). Each reactor is one worker thread, bound to its GPU and pinned to the CPUs of the GPU's NUMA node, with its own io_uring ring and request queue, and allocates its own pinned staging from the host memory space of that NUMA node when it starts: 64 MiB of whole host blocks (at most 64 slots, at least one block). A reactor serves both the reads and the writes of its GPU. A device read goes to the least-backlogged reactors of its GPU. A host read prefers the reactors on its hinted NUMA node (the cache chunk's node, else the submitting thread's); a remote reactor takes it only when the best local backlog exceeds 8 MiB plus four times the remote one. Unnamed, the pool-wide default (2 below 32 CPU hardware threads, 4 otherwise) is divided over the GPUs. |
+| `rest_n_reactors` | int (**>= 0**) | Per GPU: the pool-wide count below divided over the GPUs, rounded up. kTLS loaded: one per steered NIC IRQ CPU when there are fewer than 16, else clamp(floor(T/6), 4, 16); no kTLS: clamp(floor(T/6), 8, 16) | Number of REST reactors per GPU Sirius reads into, for object-store (`s3://`) reads, each one worker thread with its own io_uring ring and HTTP/1.1 connection pool, bound to its GPU and placed on the GPU's NUMA node. cuCascade builds `rest_n_reactors x #GPUs` reactors per routed REST context, not per process: each distinct resolved object-store configuration (a different endpoint or credentials) builds its own context, so on one GPU two resident configurations with `rest_n_reactors: 2` and `rest.max_connections: 64` hold 4 reactors and 256 connection slots. Host reads prefer the reactors on their hinted NUMA node (the cache chunk's node, else the submitting thread's). `0` sizes each whole pool from the egress NIC (`rest.interface`, else the default route's interface), with at least one reactor per GPU: when the NIC's queue IRQs are steered to a strict subset of its NUMA node's cores, one reactor per distinct IRQ CPU, each pinned to that CPU (`rest.pin_to_irq_cpus`) when it is local to the reactor's GPU; otherwise 2 reactors. A pinned reactor keeps its inherited scheduling priority unless `rest.raise_reactor_priority` is set. Pinning never widens the process's inherited CPU affinity. Unnamed, the pool-wide count depends on whether cuCascade's topology reports kernel TLS loaded (`system_topology_info::kernel_tls.loaded`: the kernel `tls` module loaded or built in). With kTLS, when the egress NIC's queue IRQs are also steered to a strict subset of its NUMA node's cores on fewer than 16 CPUs, it is the number of IRQ CPUs, at least 4; otherwise it is clamp(floor(T/6), 4, 16). Without kTLS it is clamp(floor(T/6), 8, 16): user-space TLS costs the reactor threads CPU per byte. The per-GPU value is that count divided over the GPUs, rounded up. A named count, `0` included, is used as written. |
+| `reserve_rest_reactor_cpus` | bool | true | Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator, downgrade) off the CPUs the REST reactors pin to and off every steered queue-IRQ CPU of the NICs the REST pool uses, so those CPUs carry only the NIC's interrupts and the reactors; GPU pipeline executors then run on the remaining CPUs of their GPU's NUMA node. The CPUs come from cuCascade's `planned_reactor_cpus` and `planned_nic_irq_cpus` at startup; no effect when the NIC IRQs are not steered to a strict subset of their node's CPUs. A pool whose configured `cpu_affinity` lies entirely on reactor CPUs keeps it, and a GPU pipeline executor whose GPU has no local core left in the pool keeps the pool's CPUs. A REST context first used from a restricted pool thread (e.g. a deferred Puffin read on a metadata worker) is built under the saved process startup mask, so it pins the same way while preserving the caller's CUDA and thread-local context. |
 | `httpfs_external_file_cache` | bool | false | Whether DuckDB's external file cache (EFC) may keep what DuckDB reads through Sirius's S3 file system: bind-time footer reads, the footer-statistics pass with `sirius_analyze_parquet` and `pin_table`, and the CPU Parquet delete reader. With `false`, DuckDB requests the needed ranges and retains no EFC byte blocks; the probe stash and metadata caches remain separate. With `true`, DuckDB may fetch an object no larger than its remote cache block (`external_file_cache_remote_max_block_size`, 2 MiB by default) whole, which after a footer probe requires another data GET when the whole-file range is not already in the stash, and it can serve a later read of the unchanged object from the cache; without it, a planning that reads an Iceberg Parquet position-delete file through the CPU reader can fetch the same bytes again. ETag and size checks are unaffected, and so is DuckDB's `enable_external_file_cache` for other file systems. Taken when a file is opened: set it in the configuration the database starts with. GPU Parquet column-data reads use cuCascade directly and are not affected. |
 | `cufile_bulk_read` | enum: `on`, `off` | `on` | Parquet read route of cuFile scans. `on` (`auto` is accepted as a spelling of it): one vectored device request per file per split (the bulk route REST scans take), which lets the cuFile lanes coalesce neighbouring column chunks; `off`: cuDF's general reader, one request per contiguous run of chunks. See [Coalescing and Sirius's scan](#scan_managercufile--local-cufile-reads-iocufileconfighpp). No effect on other backends. |
 | `max_readahead_scans` | int | — (unset) | Scans the readahead may keep in flight, and the switch that runs it at all. See below. |
+| `max_readahead_bytes` | bytes | — (unset) | Pinned cache memory one query's readahead may hold. Unset derives a bound from the scan budget. See below. |
 | `readahead_strategy` | enum: `eager`, `opportunistic` | — (unset) | When the readahead issues. Unset takes the serving backend's own preference: `eager` for object-store (REST) reads, `opportunistic` for local (uring) ones. Values are lowercase. |
 
 Caching itself is configured in the [`cache`](#scan_managercache--read-path-caching-iocacheconfighpp)
@@ -539,7 +541,40 @@ The readahead policies below apply only to eligible backends; routed REST reads 
 | `0` | The readahead does not run, whatever the cache mode. |
 | `n > 0` | An eligible advertised backend runs readahead with a budget of `n`, whatever the cache mode. |
 
-`readahead_strategy` works the same way, deferring to the backend rather than to the cache:
+`max_readahead_scans` bounds the IO in flight, not the memory held: a prefetch gives its slot back
+when its IO settles, while the split's cache chunks stay pinned until its scan is done with them.
+`max_readahead_bytes` bounds that memory, per query. The readahead charges each split's chunks
+before attaching their buffers, gives the charge back when the split is disposed, and holds the
+next split back while it would not fit (`staging[waits=...]` in the `[readahead]` log line counts
+those; `peak_bytes` is the most held at once).
+
+| Value | Effect |
+|-------|--------|
+| unset (default) | Bounded in splits rather than bytes: the scan budget (the splits the readahead may have in flight) plus `pipeline.num_threads` (the splits the executor can be reading at once), each split at its own size. |
+| `n` bytes | The splits the readahead staged hold at most `n` bytes of cache chunks. |
+
+One split is always admitted, so a bound smaller than a single split slows the readahead to one
+split at a time rather than turning it off. A chunk two splits share is charged to both. The bound
+does not start or stop the readahead and does not change its scan budget. Under `cache.eviction:
+idle` it is the bound on the cache memory a query's scans hold, because only the readahead
+attaches chunk buffers there (see [`cache`](#scan_managercache--read-path-caching-iocacheconfighpp));
+under `lru` every published split attaches its own, and the bound covers only how far the
+readahead runs ahead.
+
+Under `cache.eviction: idle` the readahead also claims that memory from the HOST space, so that
+spills filling the space cannot take it and starve the prefetch. The claim is a reservation on the
+cache's arena for the split's GPU (its NUMA node's HOST space), counted as used HOST memory while it
+is held. With `max_readahead_bytes` set, the whole amount is claimed when the query's readahead
+stages its first split, or as much of it as the space can give. Unset, each split's bytes are
+claimed as it is staged and the high-water mark is kept. Once the readahead has no scan left to
+read ahead for, each disposed split shrinks the claim to what is still in use, and the rest is
+returned when the query's readahead stops (`staging[reserved_peak_bytes=...]` in the `[readahead]`
+log line is the most claimed at once). Spills therefore see less HOST memory while a query is
+scanning and all of it afterwards. Chunks of an arena share one reservation, so the claim keeps
+room for a query's prefetch only to the extent that every query staging there claims what it
+stages, which is the case under `idle`; under `lru` nothing is claimed.
+
+`readahead_strategy` works the same way as `max_readahead_scans`, deferring to the backend rather than to the cache:
 
 | Value | Effect |
 |-------|--------|
@@ -696,10 +731,21 @@ observed.
 | `queue_depth` | int (**>= 2 × `max_connections`, <= 32768**) | 1024 | Submission-queue entries of each reactor's io_uring ring (one primary and one cancel entry per connection). Raise it with `max_connections` above 512. |
 | `wait_mode` | enum: `epoll`, `uring` | `epoll` | How an idle reactor blocks: `epoll_pwait2` over its wake-up eventfd, retry timer and ring fd, or one `io_uring_submit_and_wait_timeout` per pass. |
 | `iowq_max_unbound` | int (**>= 0**) | 0 | io-wq unbound-worker cap of each reactor's ring (used by kTLS receives placed on io-wq); `0` = kernel default. |
-| `fan_out` | int (**>= 1**) | 2 | Number of least-backlogged reactors one read is split across. With a positive `rest_n_reactors`, a value above it is rejected unless it is the default 2, which is clamped to a one-reactor pool; with `rest_n_reactors: 0` it is clamped to the NIC-sized pool. |
-| `interface` | string | "" | Egress interface whose queue IRQs size the pool when `rest_n_reactors: 0` and place (pin) its reactors; empty = the default route's interface. |
-| `pin_to_irq_cpus` | bool | true | Pin reactors to the NIC's IRQ CPUs when the IRQs are steered to a strict subset of the NIC node's cores. With a positive `rest_n_reactors` the configured count is pinned round-robin over those CPUs. Pinning leaves the reactors' scheduling class and nice value as inherited. |
+| `fan_out` | int (**>= 1**) | 2 | Number of least-backlogged eligible reactors one read is split across. With a positive `rest_n_reactors`, a value above it (the per-GPU count) is rejected unless it is the default 2, which is clamped to a one-reactor pool; with `rest_n_reactors: 0` it is clamped to the NIC-sized pool. |
+| `interface` | string | "" | Legacy placement only: this interface's queue IRQs size the pool when `rest_n_reactors: 0` and guide reactor pinning. A non-empty value disables `topology_nic_binding` and does not bind sockets. In legacy mode, an empty value uses the default route's interface for placement. |
+| `topology_nic_binding` | bool | false | Opt in to selecting NICs by GPU proximity and binding REST sockets to their source IP addresses. Ignored when `interface` is non-empty. |
+| `pin_to_irq_cpus` | bool | true | Pin reactors to the NIC's IRQ CPUs when the IRQs are steered to a strict subset of the NIC node's cores. With a positive `rest_n_reactors` the pool is pinned round-robin over those CPUs; a reactor whose IRQ CPU is not local to its GPU's NUMA node keeps that node's CPUs instead. Pinning leaves the reactors' scheduling class and nice value as inherited. |
 | `raise_reactor_priority` | bool | false | Opt-in: raise each pinned reactor to the highest priority the process may set (`SCHED_FIFO` where `CAP_SYS_NICE` or `RLIMIT_RTPRIO` permits, else the lowest permitted nice value). Unpinned reactors are never raised. Off by default because a `SCHED_FIFO` reactor can starve other work pinned to the same IRQ CPU, and the measured throughput gain is within noise. |
+
+To enable topology-aware binding, set `rest.topology_nic_binding: true` and leave `rest.interface`
+unset or empty. cuCascade discovers PCI-backed network interfaces that are up and have IP addresses,
+independently of RDMA discovery. It chooses the nearest NICs for each GPU by NUMA locality and
+actual shared PCI bridge ancestry, and balances reactors across equally near NICs. Before connecting,
+a REST reactor binds its socket to the selected NIC's source IP address.
+
+The host must already have source-based routes that can reach the object-store endpoint from the
+selected addresses. Binding requires no elevated privileges and does not change host networking.
+By default, sockets are not source-bound and the kernel routes them as before.
 
 The remaining `rest::config` fields — `max_recv_iovecs`, `recv_waitall`, `sqpoll`,
 `single_issuer`, `defer_taskrun`, `register_ring_fd`, `iowq_max_bound`,
@@ -919,7 +965,7 @@ sirius:
 | `mode` | enum: `none`, `os`, `cucs` | `cucs` | Which cache the read path goes through. `sirius` is a deprecated alias of `cucs`, still accepted. Values are lowercase. |
 | `eviction` | enum: `idle`, `lru` | `lru` | What retires an idle chunk from the prefetching cache. Only meaningful under `mode: cucs`. Values are lowercase. |
 | `eviction_threshold_fraction` | double [0,1] | 0.8 | Start evicting when pinned host-memory allocations (by any user) reach this fraction of capacity. |
-| `min_prefetching_budget_fraction` | double [0,1] | 0.05 | Floor of the pool reserved for prefetching. |
+| `min_prefetching_budget_fraction` | double [0,1] | 0.05 | Soft floor of the prefetching cache, as a fraction of each HOST space: memory pressure (the evictor's threshold, a HOST downgrade's reclaim) does not take the cache below it. Nothing is reserved up front. |
 
 For the native local backend, `mode: none` bypasses every cache (`O_DIRECT`, no
 prefetching cache), `mode: os` reads through the kernel page cache, and `mode: cucs`
@@ -938,6 +984,15 @@ for local uring (an explicit `uring.n_max_concurrent_scans: 0` keeps it off).
 pinned host allocations pass `eviction_threshold_fraction`; `eviction: idle` drops each chunk as soon as
 it goes idle, making the cache a prefetch staging area sized for the reads in flight rather
 than for reuse.
+
+Under `eviction: idle` a split's chunk buffers are attached by the readahead when it takes the
+split, not when the split is published, and the cache's evictor is woken when the split is
+disposed. A buffer attached at publication would hold pinned memory from publication to disposal
+only to spare a demand read its own staging, since the chunk is dropped as soon as the scan is
+done. So only splits the readahead takes hold cache memory, within `max_readahead_bytes`; a split
+the executor reaches first, or any split when the readahead is off, is read through the reactor's
+own staging. Under `eviction: lru` every published split attaches its buffers, so that demand
+reads also fill the cache for later scans.
 
 Those two knobs derive the settings below, which are therefore **not** individually settable from YAML:
 
@@ -1252,9 +1307,12 @@ IRQ CPUs (fewer than 16) set it to one reactor per IRQ CPU, at least 4.
 
 The task-creator, downgrade, and scan-manager pools support optional CPU affinity lists
 (`cpu_affinity`) for core pinning. GPU pipeline affinity is derived per executor from the selected
-GPU's CPU topology, within the pipeline pool's `cpu_affinity` when one is set. When the REST
-reactors pin to the NIC's IRQ CPUs, `scan_manager.reserve_rest_reactor_cpus` (on by default) takes
-those CPUs out of all four pools. `num_threads` must be `> 0` for every pool.
+GPU's CPU topology, within the pipeline pool's `cpu_affinity` when one is set. When the NIC's
+queue IRQs are steered, `scan_manager.reserve_rest_reactor_cpus` (on by default) takes the REST
+reactors' pinned CPUs and every steered IRQ CPU of the NICs in use out of all four pools, so each
+GPU pipeline executor runs on its GPU's NUMA-local cores that carry no NIC IRQs. With
+`rest.sqpoll`, a pinned reactor's SQ poll thread is bound to the same IRQ CPU.
+`num_threads` must be `> 0` for every pool.
 
 ## DuckDB SET Variables
 

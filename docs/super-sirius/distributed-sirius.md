@@ -181,7 +181,10 @@ write. A worker makes its mirror, if it has none yet, when it first chooses this
 at least 2), and `sirius_exchange_recv_frames_per_peer` the frames a peer may have in flight (a
 lane carries one). Every worker must use the same `sirius_exchange_host_staging` and
 `sirius_exchange_mnnvl`; a worker offered
-lanes by a peer it reaches another way fails to connect, saying so. On two GB200 nodes over one
+lanes by a peer it reaches another way fails to connect, saying so. After every five seconds with
+lane writes under way, and when the lanes fall idle, a worker logs what it sent per second, how much
+that differs between half seconds, how long a write took from its post to the peer's confirmation,
+and the CPU time of its lane threads (`src/exchange/lane_control.*`). On two GB200 nodes over one
 200 Gb/s port (`[nixl_bandwidth]`, 16 receive frames per peer), 1+1 workers with 16 lanes moved
 19.0 GB/s each way instead of 0.19, and 4+4 workers with 4 lanes about 10 GB/s per worker, 23 GB/s
 across the link each way; raw TCP reaches 24.75 there. These figures are from the branch the
@@ -243,6 +246,17 @@ default sizes it moved 312.
 two nodes of a Slurm partition, one worker per GPU paired with the same GPU on the other node: one
 and four pairs, one and both directions, 1 GB and 128 MB batches, then smaller batches, then a
 check of every value. It writes `summary.md` with GB/s per phase next to raw NIXL's.
+
+`scripts/exchange_tune.py <host>,<host>[,...]` helps to set the TCP lanes for a new kind of host.
+It needs ssh without a password, free GPUs and this repository, built, at the same path on every
+host. It prints the CPUs, GPUs and network interface of each host, times plain TCP between the
+first two with 1 to 64 connections, and runs `[nixl_bandwidth]` over all of them with the default
+settings and with 2, 4, 8 and 16 lanes, three times each in turn. With one or two remote workers it
+also tries 16 receive frames per peer. It then prints the `exchange:` lines for `sirius.yaml` with
+the fewest frames and lanes within 5% of the fastest, or that the defaults need no change: they are
+as fast, and take at most 1.2 times the CPU. On EC2 it also says whether the instance's bandwidth
+allowance held traffic back. `local,local` imitates two hosts on one, which shows what the CPUs
+allow and nothing about a network.
 
 ### Operators (`src/op/sirius_physical_exchange_{sink,source}.*`)
 

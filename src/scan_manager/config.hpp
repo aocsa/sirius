@@ -172,6 +172,22 @@ struct readahead_plan {
   prefetch_strategy strategy{prefetch_strategy::eager};
 };
 
+/// Bound on the pinned cache memory one query's read-ahead splits may hold at
+/// once -- staged by the readahead and not yet disposed by their scans.  One
+/// split is always admitted, so neither form can turn the readahead off.
+struct readahead_memory_bound {
+  /// Staging bytes; takes precedence over @ref scans when set.
+  std::optional<std::size_t> bytes{};
+  /// Splits, each at its own size; zero is no bound.  Used when @ref bytes is unset.
+  std::size_t scans{0};
+  /// Whether the readahead also claims the memory it stages into from the HOST
+  /// space, so that it is there when HOST fills up with spills: the whole of
+  /// @ref bytes at its first split when that is set, otherwise each split's
+  /// bytes as it is staged, and in both cases given back once the scans are done
+  /// reading ahead.  Only sound where the readahead is the one staging chunks.
+  bool reserve{false};
+};
+
 /// The scan depth and scheduling preference published by one IO backend.
 struct backend_readahead_policy {
   std::size_t budget{0};
@@ -261,28 +277,31 @@ struct scan_manager_config {
   /// IO backend that serves managed reads.
   io_backend backend{io_backend::native};
 
-  /// Number of uring read reactors for the local-disk IO path, spread over the GPUs Sirius
-  /// reads into: `max(1, uring_n_reactors / #GPUs)` per GPU (each one worker thread and one
-  /// ring; each allocates its pinned staging at @c ioctx::start()).  Every GPU also gets one
-  /// write reactor, started by its first write.
+  /// Number of uring reactors per GPU Sirius reads into, for the local-disk IO path (each one
+  /// worker thread and one ring, bound to its GPU and placed on the GPU's NUMA node; each
+  /// allocates its pinned staging at @c ioctx::start()).  A reactor serves both reads and
+  /// writes of its GPU.  Host reads prefer a reactor on the NUMA node they are hinted to (else
+  /// the submitting thread's node).  Without GPUs this is the size of the one pool.
   std::size_t uring_n_reactors{default_uring_n_reactors};
 
-  /// Number of REST reactors for the S3/object-store IO path (each one worker
-  /// thread with its own io_uring ring and HTTP/1.1 connection pool), per routed
-  /// REST context and shared by all GPUs.  Each distinct resolved object-store
-  /// configuration (endpoint or credentials) builds its own context, so N
-  /// resident configurations hold N pools of this size, each with up to
-  /// @c rest.max_connections slots per reactor.  0 sizes each pool from the
-  /// egress NIC: one reactor per NIC queue IRQ CPU, pinned to it
-  /// (@c rest.pin_to_irq_cpus), when the IRQs are steered to a strict subset of
-  /// the NIC's NUMA-node cores; 2 unpinned reactors otherwise.
+  /// Number of REST reactors per GPU Sirius reads into, for the S3/object-store IO path (each
+  /// one worker thread with its own io_uring ring and HTTP/1.1 connection pool, placed on its
+  /// GPU's NUMA node), per routed REST context.  Each distinct resolved object-store
+  /// configuration (endpoint or credentials) builds its own context, so N resident
+  /// configurations hold N pools of `rest_n_reactors x #GPUs` reactors, each with up to
+  /// @c rest.max_connections slots per reactor.  0 sizes each whole pool from the egress NIC
+  /// (at least one reactor per GPU): one reactor per NIC queue IRQ CPU, pinned to it
+  /// (@c rest.pin_to_irq_cpus) when that CPU is local to the reactor's GPU, when the IRQs are
+  /// steered to a strict subset of the NIC's NUMA-node cores; 2 reactors otherwise.
   std::size_t rest_n_reactors{2};
 
   /// Keep Sirius's own thread pools (GPU pipeline, scan manager, task creator,
   /// downgrade) off the CPUs the REST reactors pin to (cuCascade's
-  /// @c planned_reactor_cpus: the NIC's steered IRQ CPUs when
-  /// @c rest.pin_to_irq_cpus is on), so those CPUs carry only the NIC's
-  /// interrupts and the reactors.  No effect when the reactors run unpinned.
+  /// @c planned_reactor_cpus) and off every steered queue-IRQ CPU of the NICs the
+  /// REST pool uses (@c planned_nic_irq_cpus), so those CPUs carry only the NIC's
+  /// interrupts and the reactors.  The GPU pipeline executors then run on the
+  /// remaining CPUs of their GPU's NUMA node.  No effect when the NIC IRQs are not
+  /// steered to a strict subset of their node's CPUs.
   bool reserve_rest_reactor_cpus{true};
 
   /// Allow DuckDB byte caching through sirius_httpfs; a startup policy captured per handle.
@@ -308,6 +327,41 @@ struct scan_manager_config {
   /// readahead does not run.  Set it to @c 0 to turn the readahead off even
   /// with a cache on, or to a positive count to override the backend's budget.
   std::optional<std::size_t> max_readahead_scans{};
+
+  /// Pinned cache memory one query's readahead may hold: the staging chunks of
+  /// the splits it has read ahead and whose scans are not yet done with them.
+  /// Unset (the default) derives the bound from the scan budget instead; see
+  /// @ref resolve_readahead_memory.  One split is always admitted, however large.
+  std::optional<std::size_t> max_readahead_bytes{};
+
+  /// The memory bound of a readahead running with @p scan_budget (the budget of
+  /// its @ref readahead_plan).  An explicit @ref max_readahead_bytes is the
+  /// whole answer.  Unset, the bound is counted in splits: the ones the
+  /// readahead may have in flight plus the ones the executor can be reading at
+  /// once, because a split holds its chunks until its scan is done with it --
+  /// counting only the scan budget would stop the readahead whenever every
+  /// pipeline thread was busy on a split it had read ahead.
+  [[nodiscard]] readahead_memory_bound resolve_readahead_memory(
+    std::size_t scan_budget) const noexcept
+  {
+    // Claimed from the HOST space only where the readahead is what stages the
+    // cache's chunks: elsewhere every published split stages its own, outside
+    // any claim made here, and would use the claimed room up.
+    bool const reserve = defers_prefetch_staging();
+    if (max_readahead_bytes.has_value()) {
+      return {.bytes = max_readahead_bytes, .scans = 0, .reserve = reserve};
+    }
+    return {.bytes   = std::nullopt,
+            .scans   = scan_budget + (pipeline_width > 0 ? pipeline_width : scan_budget),
+            .reserve = reserve};
+  }
+
+  /// Whether the cache's staging buffers are attached by the readahead, when it
+  /// takes a split, rather than for every split as it is published.  True under
+  /// @c cache.eviction: @c idle: a chunk is dropped as soon as its scan is done
+  /// with it, so a buffer attached at publication would hold pinned memory from
+  /// publication to disposal only to save a demand read its own staging.
+  [[nodiscard]] bool defers_prefetch_staging() const noexcept { return cache.dispose_on_idle; }
 
   /// When the readahead issues.  Unset (the default) takes the serving
   /// backend's own preference — @c eager for an object store, @c opportunistic

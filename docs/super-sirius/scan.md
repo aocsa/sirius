@@ -45,7 +45,7 @@ The single GPU scan source operator. It owns:
       *As a pipeline source the operator exposes `get_next_task_hint()` / `all_ports_empty()` (
   both keyed off `split_connector::is_closed()`)and `get_next_task_input_data()`,
   which blocks inside `split_connector::get_next_split()` until a split arrives
-    or the connector is closed and drained.Each pulled split is a `scan_operator_input`; on dequeue the operator issues an immediate prefetch hint for the split's byte ranges.
+    or the connector is closed and drained. Each pulled split is a `scan_operator_input`. Its byte ranges were hinted to the cache when the split was published, before it reached the connector; the dequeue only reports the `queued` stage.
 
 **Execution.** `execute(input_data, stream)` runs one split:
 
@@ -497,6 +497,8 @@ The readahead manager coordinates the local gatekeeper credit and shared backend
 
 Each backend's limit stays fixed while it has active tickets or waiting requests. Conflicting limits are rejected, and entries are removed after their last user leaves. Waiting is cancellation-aware; ticket destruction releases capacity even after the budget facade has been destroyed. Empty requests consume no capacity and do not queue.
 
+Tickets bound the I/O in flight, not the memory held: a split's cache chunks stay pinned from the moment the readahead attaches their buffers until its scan disposes the split. The readahead therefore also charges each split's staging bytes against a per-query memory bound before preparing it, refunds the charge at disposal (or at once when the attempt ended without attaching a buffer), and holds the next split back, in order, while the charge would not fit. A held-back split that the executor reaches is dropped. The bound is `scan_manager.max_readahead_bytes`, or a split count derived from the scan budget when that is unset (see [Configuration](configuration.md#scan-manager--io-configuration)). Under `cache.eviction: idle` the readahead is the only thing that attaches chunk buffers: publication only hints the ranges, and disposing a split wakes the cache's evictor so its chunks are returned without waiting for the next request. Under `lru`, publication attaches the buffers of every split so that demand reads fill the cache too. In the `idle` case the readahead also claims the bound from the HOST space through `fs_cache::lease_staging` (one lease per cache and device), growing it before it prepares a split, shrinking it to the charged bytes once every operator is drained, and releasing it in `stop()`; see [Configuration](configuration.md#scan-manager--io-configuration).
+
 Readahead preparation makes an initial attempt, retries with synchronous eviction, and permits one further eviction-assisted attempt after a 10 ms backoff. Speculation holds no credits during backoff; if demand has joined, the credits transfer to that reader instead. A retry checks cancellation and whether demand has overtaken the split before preparing it. Persistent pressure records one `skipped_memory_pressure` outcome for the candidate; `memory_retries` counts preparations actually retried. Demand I/O remains available when speculation is abandoned.
 
 ## Pinned Tables
@@ -527,7 +529,7 @@ A `parquet` pin's residency is best-effort. The pin holds a live cache subscript
 evictor and idle reclaim leave its chunks alone with `eviction: lru` and
 `eviction_threshold_fraction: 1.0` (the pin warns when either setting would let the evictor
 take them). Under HOST memory pressure, though, a HOST downgrade executor's forced reclaim takes
-subscribed chunks above the prefetch reservation regardless of those settings (see
+subscribed chunks above the prefetching floor regardless of those settings (see
 [HOST downgrade reclaim](#host-downgrade-reclaim)). The pin stays registered, and later scans
 re-read the reclaimed ranges from storage. Use `tier => 'host'` or `'gpu'` when the data must stay
 resident.
@@ -778,7 +780,7 @@ Header paths below are relative to `cucascade/include/cucascade/`.
 The uring and REST contexts are `templated_ioctx`s over a pool of *reactors*. A reactor is one worker thread plus its own backend state and request queue: for uring, one io_uring ring, 64 MiB of pinned staging in whole host blocks (at most 64 slots, at least one block) and a two-tier priority queue; for REST, an io_uring ring driving up to `rest.max_connections` (default 128 with kTLS loaded, 64 without) keep-alive HTTP/1.1 connections, kTLS or user-space TLS for HTTPS endpoints, and a two-tier queue. There is no shared queue across reactors. The cuFile context has one reactor per GPU, each with its
 own lane threads; see [Local cuFile Reads](#local-cufile-reads). The reactors of a REST pool share one non-copyable `rest_reactor::reactor_context` (configuration, authorizer, staging resource), held by `shared_ptr`.
 
-- `ioctx::start()` starts each reactor in turn — allocating its staging and launching its worker thread — so a failure such as a pinned staging allocation propagates out of `start()`. `uring_n_reactors` read reactors spread over the GPUs (default 2 below 32 CPU hardware threads, 4 otherwise), plus a write reactor per GPU started by its first write, serve uring and `rest_n_reactors` serve REST (per routed REST context, i.e. per distinct resolved object-store configuration, shared by all GPUs; unnamed, clamp(T/6, 8, 16) without kTLS and clamp(T/6, 4, 16) with it, or with kTLS one per steered NIC IRQ CPU (at least 4) when there are fewer than 16; `0` sizes each pool from the egress NIC's queue IRQs and pins each reactor to one IRQ CPU when the IRQs are steered to a strict subset of the NIC node's cores — see [`rest_n_reactors`](configuration.md#scan-manager--io-configuration)).
+- `ioctx::start()` starts each reactor in turn — allocating its staging and launching its worker thread — so a failure such as a pinned staging allocation propagates out of `start()`. Both reactor counts are per GPU: `uring_n_reactors` reactors per GPU, each serving that GPU's reads and writes, serve uring (unnamed, a pool-wide 2 below 32 CPU hardware threads and 4 otherwise, divided over the GPUs, at least 1) and `rest_n_reactors` per GPU serve REST (per routed REST context, i.e. per distinct resolved object-store configuration; unnamed, a pool-wide clamp(T/6, 8, 16) without kTLS and clamp(T/6, 4, 16) with it, or with kTLS one per steered NIC IRQ CPU (at least 4) when there are fewer than 16, divided over the GPUs and rounded up; `0` sizes each whole pool from the egress NIC's queue IRQs and pins each reactor to one IRQ CPU local to its GPU when the IRQs are steered to a strict subset of the NIC node's cores — see [`rest_n_reactors`](configuration.md#scan-manager--io-configuration)). Host reads carry a NUMA hint (`io_req_hint::preferred_numa`) and prefer reactors on that node: readahead and cache fills use the node of the cache chunk they fill, which the split's GPU selected when its `fadvise` staged it.
 - **Routing.** `next_reactor` takes the next starting point of a rotating counter, ranks the reactors by `queued_bytes()` (approximate bytes not yet expanded into physical operations) and returns the least backlogged two (for REST, the least backlogged `rest.fan_out`, default 2); rotation breaks ties so synchronous reads do not stick to reactor zero. A multi-slice read is balanced by bytes across the reactors returned (whole slices), a single-slice read goes to the first.
 - **Per-reactor loop.** A uring reactor takes one request off its queue at a time (high tier first, see below) and works through it in order. Each loop pass it expands at most `slices_per_pass` slices of that request into physical operations, submits them, then waits for completions (a 20 ms poll tick when nothing completes). A future resolves, and its callbacks run, on the reactor thread that completed the request's last operation.
 - **Failure.** A reactor whose loop hits a fatal error closes its admission and fails its in-flight, active and queued requests with that error; it is not restarted, and later requests routed to it are failed as canceled. The other reactors keep serving, but `next_reactor` does not skip the dead one (its near-zero backlog makes it a likely pick), so a share of reads keeps failing until the process restarts. Sirius neither detects nor restarts a dead reactor.
@@ -808,8 +810,8 @@ One `grouped_coordinator` owns the future of a logical read across all its group
 
 | Backend | Context | Scheme | Notes |
 |---------|---------|--------|-------|
-| io_uring | `uring::uring_ioctx` (a `templated_ioctx<uring_reactor>`) | local files | `uring_n_reactors` read reactors spread over the GPUs and one lazily started write reactor per GPU, each one worker thread pinned to the GPU's NUMA node with one ring and a 64 MiB pinned staging budget. A reactor chooses 256 KiB–16 MiB operations; compatible operations use `O_DIRECT`, with buffered fallback for unsupported or misaligned remainders (and buffered reads throughout under `cache.mode: os`). |
-| REST / object store | `rest::rest_ioctx` (a `templated_ioctx<rest_reactor>`) | `s3://` | `rest_n_reactors` reactors (`0` = NIC-sized), each one worker thread with its own io_uring ring and up to `rest.max_connections` HTTP/1.1 connections; physical GETs of 4–16 MiB by default (`rest.min_segment_bytes` / `rest.max_segment_bytes`). See [S3 / Object-Store Backend](#s3--object-store-backend). |
+| io_uring | `uring::uring_ioctx` (a `templated_ioctx<uring_reactor>`) | local files | `uring_n_reactors` reactors per GPU, each serving its GPU's reads and writes with one worker thread pinned to the GPU's NUMA node with one ring and a 64 MiB pinned staging budget. A reactor chooses 256 KiB–16 MiB operations; compatible operations use `O_DIRECT`, with buffered fallback for unsupported or misaligned remainders (and buffered reads throughout under `cache.mode: os`). |
+| REST / object store | `rest::rest_ioctx` (a `templated_ioctx<rest_reactor>`) | `s3://` | `rest_n_reactors` reactors per GPU (`0` = NIC-sized pool), each one worker thread on its GPU's NUMA node with its own io_uring ring and up to `rest.max_connections` HTTP/1.1 connections; physical GETs of 4–16 MiB by default (`rest.min_segment_bytes` / `rest.max_segment_bytes`). See [S3 / Object-Store Backend](#s3--object-store-backend). |
 | cuFile | `cufile::cufile_ioctx` | local regular files | One reactor per GPU in `cufile.devices` (default: the GPU Sirius reads into), pinned to the CPUs of the GPU's NUMA node. A reactor has `cufile.lanes` read lanes and as many write lanes; each lane issues synchronous `cuFileRead` / `cuFileWrite` calls through its slot of a registered GPU arena. Host I/O goes through a host-only io_uring reactor. No `fs_cache` or scan readahead, regardless of cache mode. |
 
 A new backend is added in cuCascade (a reactor satisfying its `io_reactor_c` concept, plus a registry entry); on the Sirius side it then needs a case in the switches over `io_context_type`.
@@ -944,28 +946,25 @@ Metadata opens advance a per-path observation fence using the existing monotonic
 
 #### HOST downgrade reclaim
 
-HOST downgrade executors reclaim only cache bytes above the prefetch reservation on their
+HOST downgrade executors reclaim only cache bytes above the prefetching floor on their
 own NUMA space: `reclaim(mode, min(deficit, releasable_bytes(numa)), numa)`. Before
 repository/task spilling they use `reclaim_mode::idle`; only if a known byte target remains
 unmet after dispatched spills settle do they use `reclaim_mode::forced`. Predicate-only
-requests use an unbounded deficit, still capped at releasable bytes. Credit is capped at the
-pre-pass releasable snapshot, since only overflow above the reservation relieves HOST
-pressure. A pass reclaims at most the overflow's worth of chunks, so the cache keeps at least
-its reservation, apart from the race below. `fs_cache::reclaim` does not distinguish overflow
-chunks from the rest; it only stops at the byte target.
+requests use an unbounded deficit, still capped at releasable bytes. The floor sets no memory
+aside: a chunk is charged to its HOST space only while the cache holds it, and every reclaimed
+chunk is credited back. A pass reclaims at most the overflow's worth of chunks, so HOST
+pressure leaves the cache its floor, apart from the race below. `fs_cache::reclaim` does not
+distinguish overflow chunks from the rest; it only stops at the byte target.
 
 With no DISK target, the executor skips repository and task spilling, since there is nowhere
 to convert into. A cache with no overflow makes the HOST monitor back off. A monitor request
 that frees nothing, because all overflow is pinned or loading, delays the next one, doubling
 from `monitor_period` up to `max(monitor_period, 1 s)`.
 
-The credit is an estimate, not the allocator's release. The snapshot is not coordinated with
-the cache's background evictor or other reclaimers. If one of them returns the overflow first,
-the pass frees chunks inside the reservation, which relieve nothing, and still credits up to the
-snapshot. The request can then stop early, or tell an external `request_free_memory` caller
-about bytes HOST did not get back. While pressure remains, the monitor issues another request
-on its next period. An exact credit needs cuCascade to report the bytes its allocator released;
-a before/after snapshot in Sirius races the same way.
+The bound is a snapshot. It is not coordinated with the cache's background evictor or other
+reclaimers. If one of them returns the overflow first, the pass frees chunks inside the floor
+instead: HOST still gets those bytes back, but the cache ends up below its floor by up to the
+snapshot. While pressure remains, the monitor issues another request on its next period.
 
 Idle reclaim preserves subscribed chunks; forced reclaim may discard their cached staging
 buffers, including the chunks of a `pin_table(..., tier => 'parquet')` pin. Both modes leave

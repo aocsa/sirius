@@ -542,6 +542,9 @@ try {
   sm_cfg.httpfs_external_file_cache = sm.httpfs_external_file_cache.get();
   sm_cfg.cufile_bulk_read           = sm.cufile_bulk_read.get();
   if (auto const* scans = sm.max_readahead_scans.get_if()) { sm_cfg.max_readahead_scans = *scans; }
+  if (auto const* bytes = sm.max_readahead_bytes.get_if()) {
+    sm_cfg.max_readahead_bytes = bytes->count();
+  }
   if (auto const* strategy = sm.readahead_strategy.get_if()) {
     sm_cfg.readahead_strategy = *strategy;
   }
@@ -612,6 +615,7 @@ try {
   rest.iowq_max_unbound               = r.iowq_max_unbound.get();
   rest.fan_out                        = r.fan_out.get();
   rest.interface                      = r.interface.get();
+  rest.topology_nic_binding           = r.topology_nic_binding.get();
   rest.pin_to_irq_cpus                = r.pin_to_irq_cpus.get();
   rest.raise_reactor_priority         = r.raise_reactor_priority.get();
   impl->explicit_rest_min_mtu         = r.min_mtu.user_defined();
@@ -1232,7 +1236,8 @@ std::vector<int> reserve_cpus_for_rest_reactors(
     if (!kept.empty()) { pool->cpu_affinity_list = std::move(kept); }
   }
   SIRIUS_LOG_INFO(
-    "sirius_config: REST reactors pin to CPUs {}; Sirius thread pools restricted to CPUs {}",
+    "sirius_config: NIC IRQ / REST reactor CPUs {} reserved; Sirius thread pools restricted to "
+    "CPUs {}",
     cucascade::memory::format_cpu_list(reactor_cpus),
     cucascade::memory::format_cpu_list(pool_cpus));
   return reactor_cpus;
@@ -1251,8 +1256,12 @@ void sirius_config::reserve_rest_reactor_cpus()
 {
   // Pinned REST reactors share their CPUs with the NIC's interrupt handling (they are pinned to
   // the steered IRQ CPUs).  Every other Sirius thread placed there competes with both, so the
-  // pools are restricted to the remaining CPUs.  The REST pool is built lazily, after the pools,
-  // so the CPUs come from cuCascade's planning rather than from the pool.
+  // pools are restricted to the remaining CPUs: the reactors' pins and every steered IRQ CPU of
+  // the NICs the pool uses (a reactor count below the IRQ CPU count, or a reactor left unpinned
+  // because its GPU is on another node, must not hand an IRQ CPU to a GPU pipeline executor).
+  // The GPU pipeline executors then take the remaining CPUs of their GPU's NUMA node
+  // (pipeline::gpu_executor_cpu_affinity).  The REST pool is built lazily, after the pools, so
+  // the CPUs come from cuCascade's planning rather than from the pool.
   exec::thread_pool_config* const pools[] = {&_gpu_pipeline_executor_config,
                                              &_scan_manager_config.thread_pool,
                                              &_task_creator_config.thread_pool,
@@ -1275,8 +1284,28 @@ void sirius_config::reserve_rest_reactor_cpus()
     return;
   }
   exec::thread_util::scoped_thread_affinity affinity(allowed);
-  _rest_reactor_cpus = reserve_cpus_for_rest_reactors(
-    _scan_manager_config, cucascade::io::rest::planned_reactor_cpus, allowed, pools);
+  // cuCascade sizes the REST pool per served GPU, and the scan manager's io registry serves the
+  // configured GPU spaces.  Plan for those rather than for every visible GPU.
+  std::vector<int> gpu_ids;
+  for (auto const& space : _memory_space_configs) {
+    if (auto const* gpu = std::get_if<cucascade::memory::gpu_memory_space_config>(&space)) {
+      gpu_ids.push_back(gpu->device_id);
+    }
+  }
+  auto const plan_served = [&gpu_ids](std::size_t n_reactors,
+                                      cucascade::io::rest::config const& rest) {
+    auto served = rest;
+    if (served.devices.empty() && !gpu_ids.empty()) { served.devices = gpu_ids; }
+    auto cpus = cucascade::io::rest::planned_reactor_cpus(n_reactors, served);
+    // Nothing to keep the pools off when IRQs are steered nowhere (and the reactors unpinned).
+    auto const irq_cpus = cucascade::io::rest::planned_nic_irq_cpus(n_reactors, served);
+    cpus.insert(cpus.end(), irq_cpus.begin(), irq_cpus.end());
+    std::ranges::sort(cpus);
+    cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+    return cpus;
+  };
+  _rest_reactor_cpus =
+    reserve_cpus_for_rest_reactors(_scan_manager_config, plan_served, allowed, pools);
 }
 
 void sirius_config::derive_rest_scan_budget()

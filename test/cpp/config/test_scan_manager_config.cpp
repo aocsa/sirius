@@ -586,6 +586,71 @@ TEST_CASE("max_readahead_scans overrides the cache-derived readahead budget",
   CHECK(cfg.resolve_readahead(backend_budget, backend_strategy).budget == 3);
 }
 
+TEST_CASE("sirius_config reads max_readahead_bytes", "[scan_manager][config][readahead]")
+{
+  auto const unset = load_scan_manager("sirius_readahead_bytes_unset.yaml",
+                                       scan_manager_yaml("      rest_n_reactors: 1\n"));
+  CHECK_FALSE(unset.max_readahead_bytes.has_value());
+
+  auto const bound = load_scan_manager("sirius_readahead_bytes.yaml",
+                                       scan_manager_yaml("      max_readahead_bytes: 6GiB\n"));
+  REQUIRE(bound.max_readahead_bytes.has_value());
+  CHECK(*bound.max_readahead_bytes == (std::size_t{6} << 30));
+  // The byte bound does not turn the readahead on or off, or change its scan budget.
+  CHECK_FALSE(bound.max_readahead_scans.has_value());
+}
+
+TEST_CASE("max_readahead_bytes overrides the scan-derived readahead memory bound",
+          "[scan_manager][config][readahead]")
+{
+  scan_manager_config cfg{};
+  // Unset: counted in splits -- the scan budget's worth in flight plus the ones
+  // the executor can be reading at once.
+  cfg.pipeline_width = 4;
+  auto const derived = cfg.resolve_readahead_memory(6);
+  CHECK_FALSE(derived.bytes.has_value());
+  CHECK(derived.scans == 10);
+
+  // A pipeline width nobody stamped falls back to the scan budget.
+  cfg.pipeline_width = 0;
+  CHECK(cfg.resolve_readahead_memory(6).scans == 12);
+
+  // Explicit bytes are the whole answer.
+  cfg.pipeline_width        = 4;
+  cfg.max_readahead_bytes   = std::size_t{2} << 30;
+  auto const explicit_bound = cfg.resolve_readahead_memory(6);
+  REQUIRE(explicit_bound.bytes.has_value());
+  CHECK(*explicit_bound.bytes == (std::size_t{2} << 30));
+  CHECK(explicit_bound.scans == 0);
+
+  // The bound is also claimed from the HOST space only where the readahead is
+  // what stages the cache's chunks: under idle eviction, with or without bytes.
+  CHECK_FALSE(explicit_bound.reserve);
+  CHECK_FALSE(derived.reserve);
+  cfg.cache.eviction = eviction_policy::idle;
+  cfg.cache.apply_mode();
+  CHECK(cfg.resolve_readahead_memory(6).reserve);
+  cfg.max_readahead_bytes.reset();
+  CHECK(cfg.resolve_readahead_memory(6).reserve);
+}
+
+TEST_CASE("cache staging is left to the readahead only under idle eviction",
+          "[scan_manager][config][readahead]")
+{
+  using cucascade::io::cache::eviction_policy;
+
+  scan_manager_config cfg{};
+  cfg.cache.mode     = cache_mode::cucs;
+  cfg.cache.eviction = eviction_policy::lru;
+  cfg.cache.apply_mode();
+  // lru keeps chunks for later scans, so every published split stages its own.
+  CHECK_FALSE(cfg.defers_prefetch_staging());
+
+  cfg.cache.eviction = eviction_policy::idle;
+  cfg.cache.apply_mode();
+  CHECK(cfg.defers_prefetch_staging());
+}
+
 TEST_CASE("readahead_strategy defers to the backend until it is set",
           "[scan_manager][config][readahead]")
 {
@@ -741,14 +806,38 @@ TEST_CASE("reserve_rest_reactor_cpus keeps the thread pools off the planned reac
       cfg.get_downgrade_executor_config().thread_pool.cpu_affinity_list};
   };
 
-  // Unpinned reactors reserve nothing and leave every pool alone.
+  // cuCascade's reactor pins plus the steered IRQ CPUs of the NICs the pool uses.
+  auto const reserved_plan = [](cucascade::io::rest::config const& rest) {
+    auto cpus           = cucascade::io::rest::planned_reactor_cpus(0, rest);
+    auto const irq_cpus = cucascade::io::rest::planned_nic_irq_cpus(0, rest);
+    cpus.insert(cpus.end(), irq_cpus.begin(), irq_cpus.end());
+    std::sort(cpus.begin(), cpus.end());
+    cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
+    return cpus;
+  };
+  auto const allowed  = cucascade::exec::thread_util::get_current_thread_affinity();
+  auto const has_room = [&](std::vector<int> const& reserved) {
+    return std::any_of(allowed.begin(), allowed.end(), [&](int cpu) {
+      return std::find(reserved.begin(), reserved.end(), cpu) == reserved.end();
+    });
+  };
+
+  // Unpinned reactors still keep the pools off the NIC's steered IRQ CPUs (none unless steered).
   auto const unpinned = load("sirius_reserve_unpinned.yaml",
                              "      rest_n_reactors: 0\n"
                              "      rest:\n"
                              "        pin_to_irq_cpus: false\n");
-  CHECK(unpinned.get_rest_reactor_cpus().empty());
-  for (auto const& affinity : pool_affinities(unpinned)) {
-    CHECK(affinity == unpinned.get_startup_cpus());
+  CHECK(
+    cucascade::io::rest::planned_reactor_cpus(0, unpinned.get_scan_manager_config().rest).empty());
+  auto const unpinned_irqs =
+    cucascade::io::rest::planned_nic_irq_cpus(0, unpinned.get_scan_manager_config().rest);
+  if (unpinned_irqs.empty() || !has_room(unpinned_irqs)) {
+    CHECK(unpinned.get_rest_reactor_cpus().empty());
+    for (auto const& affinity : pool_affinities(unpinned)) {
+      CHECK(affinity == unpinned.get_startup_cpus());
+    }
+  } else {
+    CHECK(unpinned.get_rest_reactor_cpus() == unpinned_irqs);
   }
 
   // The switch off: nothing reserved even where the reactors would pin.
@@ -759,16 +848,11 @@ TEST_CASE("reserve_rest_reactor_cpus keeps the thread pools off the planned reac
   CHECK(off.get_rest_reactor_cpus().empty());
 
   // The default: exactly cuCascade's plan for this host (empty unless its NIC IRQs are steered),
-  // and no pool keeps any of those CPUs.
+  // and no pool -- the GPU pipeline executors included -- keeps any of those CPUs.
   auto const on = load("sirius_reserve_on.yaml", "      rest_n_reactors: 0\n");
   CHECK(on.get_scan_manager_config().reserve_rest_reactor_cpus);
-  auto const planned =
-    cucascade::io::rest::planned_reactor_cpus(0, on.get_scan_manager_config().rest);
-  auto const allowed = cucascade::exec::thread_util::get_current_thread_affinity();
-  bool const room    = std::any_of(allowed.begin(), allowed.end(), [&](int cpu) {
-    return std::find(planned.begin(), planned.end(), cpu) == planned.end();
-  });
-  if (planned.empty() || !room) {
+  auto const planned = reserved_plan(on.get_scan_manager_config().rest);
+  if (planned.empty() || !has_room(planned)) {
     CHECK(on.get_rest_reactor_cpus().empty());
     CHECK(on.get_scan_manager_config().startup_cpus == on.get_startup_cpus());
   } else {

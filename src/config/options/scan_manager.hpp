@@ -539,11 +539,17 @@ struct rest_options : block_base<rest_options> {
                                          .fallback(defaults().fan_out)
                                          .describe("REST reactors one read is split across")
                                          .build();
-  /// Empty: the default route's interface.
+  /// Placement only. Empty: the default route's interface in legacy mode.
   config_option<std::string> interface = option<std::string>("interface")
                                            .fallback(defaults().interface)
-                                           .describe("egress network interface for REST reactors")
+                                           .describe("network interface for REST reactor placement")
                                            .build();
+  config_option<bool> topology_nic_binding =
+    option<bool>("topology_nic_binding")
+      .fallback(defaults().topology_nic_binding)
+      .mark_production()
+      .describe("bind REST sockets to a GPU-local NIC source address when interface is empty")
+      .build();
   config_option<bool> pin_to_irq_cpus = option<bool>("pin_to_irq_cpus")
                                           .fallback(defaults().pin_to_irq_cpus)
                                           .mark_production()
@@ -597,6 +603,7 @@ struct rest_options : block_base<rest_options> {
                       iowq_max_unbound,
                       fan_out,
                       interface,
+                      topology_nic_binding,
                       pin_to_irq_cpus,
                       raise_reactor_priority,
                       sub("tls", tls));
@@ -853,14 +860,15 @@ struct scan_manager_options : block_base<scan_manager_options> {
   config_option<std::size_t> uring_n_reactors =
     option<std::size_t>("uring_n_reactors")
       .validate(positive<std::size_t>{})
-      .describe("io_uring reactors for local-disk reads")
+      .describe("io_uring reactors per GPU for local-disk IO")
       .build();
   /// Unset: derived from the egress NIC and the CPU count when the configuration is resolved;
   /// 0 lets cuCascade size each pool from the NIC.
-  config_option<std::size_t> rest_n_reactors = option<std::size_t>("rest_n_reactors")
-                                                 .mark_production()
-                                                 .describe("REST reactors for object-store reads")
-                                                 .build();
+  config_option<std::size_t> rest_n_reactors =
+    option<std::size_t>("rest_n_reactors")
+      .mark_production()
+      .describe("REST reactors per GPU for object-store reads")
+      .build();
   config_option<bool> reserve_rest_reactor_cpus =
     option<bool>("reserve_rest_reactor_cpus")
       .fallback(detail::scan_manager_defaults().reserve_rest_reactor_cpus)
@@ -885,6 +893,12 @@ struct scan_manager_options : block_base<scan_manager_options> {
     option<std::size_t>("max_readahead_scans")
       .mark_production()
       .describe("scans the readahead may keep in flight")
+      .build();
+  /// Unset: bounded by scan count instead, see max_readahead_scans.
+  config_option<ubytes> max_readahead_bytes =
+    option<ubytes>("max_readahead_bytes")
+      .mark_production()
+      .describe("pinned cache memory the readahead may hold per query")
       .build();
   /// Unset: the backend's preference.
   config_option<scan_manager::prefetch_strategy> readahead_strategy =
@@ -915,6 +929,7 @@ struct scan_manager_options : block_base<scan_manager_options> {
       httpfs_external_file_cache,
       cufile_bulk_read,
       max_readahead_scans,
+      max_readahead_bytes,
       readahead_strategy,
       sub("uring", uring),
       sub("rest", rest),
