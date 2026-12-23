@@ -35,6 +35,11 @@ struct CUevent_st;
 
 namespace sirius::exchange {
 
+/// The version of what workers send each other: the hello, the notifications and the transport's
+/// messages. Raise it with every change to one of them or to its meaning: a worker refuses a peer
+/// of another version at connect.
+constexpr std::uint64_t protocol_version = 2;
+
 /**
  * @brief The fabric over NIXL's UCX backend.
  *
@@ -65,8 +70,8 @@ namespace sirius::exchange {
  *
  * **TCP lanes.** UCX's TCP transport moves host memory directly but emulates a put of GPU
  * memory, about a hundred times slower, and one TCP connection is bound by the core that copies
- * its socket. Writes to a peer on another host (another kernel boot id, in the hello) that the
- * NVLink fabric does not reach therefore go host to host over lanes: extra NIXL agents, each with
+ * its socket. When neither NVLink fabric nor direct RDMA is selected, writes to a peer on
+ * another host (another kernel boot id in the hello) use lanes: extra NIXL agents, each with
  * its own UCX worker, connection and thread pinned to this GPU's CPUs, whose metadata travels in
  * notifications of the main agent. A lane initiates its own writes, into the peer's lane of the
  * same number, and not through the writer. Each lane owns pinned send slots of a frame each, so a
@@ -87,9 +92,9 @@ class nixl_fabric : public fabric {
     /// "host:port" of every worker's listener, indexed by worker; its size is the world size.
     std::vector<std::string> peers;
     std::chrono::milliseconds connect_timeout{std::chrono::minutes{2}};
-    /// automatic: TCP lanes to peers on other hosts; on this host, host-stage writes to peers
-    /// whose GPU lacks peer access to this one (NVML), and to peers with a mirror when the host
-    /// is crowded (choose_path()). always: host-stage on this host too.
+    /// automatic: direct NIXL with RDMA configured, otherwise TCP lanes to other hosts.
+    /// On this host, stage to peers lacking GPU peer access or when the host is crowded.
+    /// always: stage every peer.
     host_staging staging{host_staging::automatic};
     /// require: fail unless every peer is reached over the NVLink fabric.
     mnnvl_mode mnnvl{mnnvl_mode::automatic};
@@ -98,6 +103,10 @@ class nixl_fabric : public fabric {
     std::uint32_t lanes{0};
     /// Pinned send slots of a frame each, per lane.
     std::uint32_t slots_per_lane{2};
+    /// The version this worker's hello gives; only tests give another.
+    std::uint64_t protocol{protocol_version};
+    /// Use pinned shared-memory mirrors on this host. Staged writes use lanes when disabled.
+    bool use_shared_memory{true};
   };
 
   /// Blocks until every peer is reached or @p cfg.connect_timeout passes. @p send and @p recv must
@@ -137,6 +146,11 @@ class nixl_fabric : public fabric {
   }
   /// How writes reach @p peer.
   [[nodiscard]] path path_to(worker_t peer) const { return _peers.at(peer).route; }
+  /// Whether @p peer shares this host.
+  [[nodiscard]] bool same_host(worker_t peer) const
+  {
+    return _peers.at(peer).boot_id == _peers[_worker].boot_id;
+  }
   /// The TCP lanes to @p peer (0 unless its path is tcp_lanes).
   [[nodiscard]] std::uint32_t lanes_to(worker_t peer) const { return _peers.at(peer).lanes; }
 
@@ -147,6 +161,16 @@ class nixl_fabric : public fabric {
   /// @throws sirius::internal_exception when the write fails, or is not done after two minutes:
   ///         its bytes could still land, so the rings must not be used.
   [[nodiscard]] double timed_write(worker_t peer, std::size_t dst, std::size_t bytes);
+
+  /// Tells every peer that this worker's timed writes are over, and waits until every peer has said
+  /// so: from then on only transports write the receive rings. Call it once, before the transport
+  /// starts, which sends what is still queued for the peers.
+  /// @throws sirius::internal_exception when a peer failed to start (fail_probes()), or has not
+  ///         finished within the connect timeout and the two minutes a timed write may take.
+  void finish_probes();
+  /// Tells every peer that this worker's start-up failed with @p what, in place of
+  /// finish_probes(), so that they do not wait out its limit. Polls for 200 ms to send it.
+  void fail_probes(std::string const& what) noexcept;
 
  private:
   struct lane;
@@ -166,6 +190,9 @@ class nixl_fabric : public fabric {
     nvlink_domain domain;
     std::string boot_id;
     bool hello{false};
+    /// The peer's timed writes are over, or its start-up failed with probe_error.
+    bool probes_done{false};
+    std::string probe_error;
     path route{path::nixl};
     /// shared_memory: the peer's receive mirror, mapped here.
     std::byte* mirror{nullptr};
@@ -232,6 +259,8 @@ class nixl_fabric : public fabric {
   void take(worker_t from, std::string const& sender, std::string body);
 
   worker_t _worker;
+  std::uint64_t _protocol;
+  std::chrono::milliseconds _connect_timeout;
   frame_ring& _send;
   frame_ring& _recv;
   int _device{0};
@@ -266,6 +295,7 @@ class nixl_fabric : public fabric {
 
   host_staging _staging{host_staging::automatic};
   mnnvl_mode _mnnvl{mnnvl_mode::automatic};
+  bool _rdma{false};
   /// CPUs near this GPU (empty when NVML cannot tell): lane threads and pinned memory use them.
   std::vector<int> _near_cpus;
   /// Workers whose address names this worker's host, and whether this GPU has NVLink.
