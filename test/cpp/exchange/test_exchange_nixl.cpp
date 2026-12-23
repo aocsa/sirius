@@ -139,6 +139,16 @@ nixl_fabric::host_staging staging_from_env()
   return sirius::exchange::parse_host_staging(value != nullptr ? value : "auto");
 }
 
+/// SIRIUS_EXCHANGE_SHARED_MEMORY for the hidden tests, defaulting to enabled.
+bool shared_memory_from_env()
+{
+  auto const* value = std::getenv("SIRIUS_EXCHANGE_SHARED_MEMORY");
+  if (value == nullptr) { return true; }
+  auto const flag = std::string_view{value};
+  REQUIRE((flag == "0" || flag == "1"));
+  return flag == "1";
+}
+
 /// The count in environment variable @p name for the hidden tests, or @p fallback when unset.
 std::uint32_t count_from_env(char const* name, std::uint32_t fallback)
 {
@@ -181,15 +191,16 @@ struct recording_inbound : sirius::exchange::inbound {
   stream_id stream;
 };
 
-/// Two workers in this process, both on its GPU, connected with @p staging and @p lanes.
+/// Two workers in this process, both on its GPU, using the given staging options.
 std::pair<std::unique_ptr<nixl_worker>, std::unique_ptr<nixl_worker>> two_workers(
-  nixl_fabric::host_staging staging, std::uint32_t lanes = 0)
+  nixl_fabric::host_staging staging, std::uint32_t lanes = 0, bool use_shared_memory = true)
 {
   auto const peers = two_free_peers();
   auto config      = [&](worker_t worker) {
     nixl_fabric::config cfg{worker, peers};
-    cfg.staging = staging;
-    cfg.lanes   = lanes;
+    cfg.staging           = staging;
+    cfg.lanes             = lanes;
+    cfg.use_shared_memory = use_shared_memory;
     return cfg;
   };
   // Each constructor waits for the other's hello. A constructor can return with notifications
@@ -313,10 +324,13 @@ TEST_CASE("two workers in one process exchange batches over TCP lanes", "[exchan
   // 3 lanes have 6 send slots for the peer's 4 credits, so a write always finds one. 1 lane has
   // 2, so writes wait for a slot.
   auto const lanes = GENERATE(std::uint32_t{3}, std::uint32_t{1});
-  auto [r0, r1]    = two_workers(nixl_fabric::host_staging::remote, lanes);
+  auto [r0, r1] =
+    two_workers(nixl_fabric::host_staging::always, lanes, /*use_shared_memory=*/false);
   REQUIRE(r0->fab->path_to(1) == sirius::exchange::path::tcp_lanes);
   REQUIRE(r1->fab->path_to(0) == sirius::exchange::path::tcp_lanes);
   REQUIRE(r0->fab->lanes_to(1) == lanes);
+  CHECK_FALSE(std::filesystem::exists(mirror_path(0)));
+  CHECK_FALSE(std::filesystem::exists(mirror_path(1)));
   r0->start();
   r1->start();
 
@@ -437,6 +451,69 @@ TEST_CASE("a NIXL fabric refuses a peer whose frames are another size", "[exchan
   CHECK_THAT(mine + theirs, Catch::Matchers::ContainsSubstring("-byte frames"));
 }
 
+TEST_CASE("a NIXL fabric refuses a peer that speaks another protocol version", "[exchange][nixl]")
+{
+  launcher_ucx_env const ucx;
+  auto const peers   = two_free_peers();
+  auto const connect = [&](worker_t worker, std::uint64_t protocol) {
+    nixl_fabric::config cfg{worker, peers};
+    cfg.connect_timeout = std::chrono::seconds{3};
+    cfg.protocol        = protocol;
+    frame_ring send(4, 64 * KiB);
+    frame_ring recv(4, 64 * KiB);
+    try {
+      nixl_fabric fab(std::move(cfg), send, recv);
+    } catch (std::exception const& e) {
+      return std::string{e.what()};
+    }
+    return std::string{};
+  };
+  // As above, the first worker to take the other's hello refuses it, and the other may time out.
+  auto other = std::async(std::launch::async, connect, 0, sirius::exchange::protocol_version + 1);
+  auto const mine   = connect(1, sirius::exchange::protocol_version);
+  auto const theirs = other.get();
+  CHECK_FALSE(mine.empty());
+  CHECK_FALSE(theirs.empty());
+  CHECK_THAT(mine + theirs,
+             Catch::Matchers::ContainsSubstring("another version of the exchange protocol"));
+}
+
+TEST_CASE("finish_probes() waits for every peer's probes, and hears of one that failed",
+          "[exchange][nixl]")
+{
+  launcher_ucx_env const ucx;
+  auto [r0, r1]    = two_workers(nixl_fabric::host_staging::never);
+  auto const ready = [](std::future<void> const& f, std::chrono::milliseconds limit = {}) {
+    return f.wait_for(limit) == std::future_status::ready;
+  };
+  auto r0_up = std::async(std::launch::async, [&] { r0->fab->finish_probes(); });
+  CHECK_FALSE(ready(r0_up, std::chrono::milliseconds{300}));
+  SECTION("the peer finishes")
+  {
+    auto r1_up = std::async(std::launch::async, [&] { r1->fab->finish_probes(); });
+    // A worker that is up polls on, as its transport would: its notice may still be queued.
+    std::vector<sirius::exchange::fabric_notification> none;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+    while (!(ready(r0_up) && ready(r1_up)) && std::chrono::steady_clock::now() < deadline) {
+      if (ready(r0_up)) { r0->fab->poll(none); }
+      if (ready(r1_up)) { r1->fab->poll(none); }
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    REQUIRE(ready(r0_up));
+    REQUIRE(ready(r1_up));
+    CHECK_NOTHROW(r0_up.get());
+    CHECK_NOTHROW(r1_up.get());
+  }
+  SECTION("the peer fails")
+  {
+    r1->fab->fail_probes("a slow write");
+    // As in make_nixl_exchange(), nothing polls worker 1 after this.
+    REQUIRE(ready(r0_up, std::chrono::seconds{30}));
+    CHECK_THROWS_WITH(r0_up.get(),
+                      Catch::Matchers::ContainsSubstring("worker 1 failed to start: a slow write"));
+  }
+}
+
 TEST_CASE("two workers connect through make_nixl_exchange and exchange a batch", "[exchange][nixl]")
 {
   launcher_ucx_env const ucx;
@@ -500,9 +577,10 @@ TEST_CASE("one worker per process exchanges batches over NIXL", "[.][nixl_multip
   for (std::string peer; std::getline(list, peer, ',');) {
     cfg.peers.push_back(peer);
   }
-  auto const world = static_cast<worker_t>(cfg.peers.size());
-  cfg.staging      = staging_from_env();
-  cfg.lanes        = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
+  auto const world      = static_cast<worker_t>(cfg.peers.size());
+  cfg.staging           = staging_from_env();
+  cfg.use_shared_memory = shared_memory_from_env();
+  cfg.lanes             = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
 
   // 1 MiB frames; batches of about 7 MiB take several.
   nixl_worker r(cfg, MiB);
@@ -531,11 +609,12 @@ TEST_CASE("one worker per process measures exchange bandwidth", "[.][nixl_bandwi
   for (std::string peer; std::getline(list, peer, ',');) {
     cfg.peers.push_back(peer);
   }
-  cfg.staging       = staging_from_env();
-  cfg.lanes         = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
-  auto const* mnnvl = std::getenv("SIRIUS_EXCHANGE_MNNVL");
-  cfg.mnnvl         = sirius::exchange::parse_mnnvl(mnnvl != nullptr ? mnnvl : "auto");
-  auto const world  = static_cast<worker_t>(cfg.peers.size());
+  cfg.staging           = staging_from_env();
+  cfg.use_shared_memory = shared_memory_from_env();
+  cfg.lanes             = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
+  auto const* mnnvl     = std::getenv("SIRIUS_EXCHANGE_MNNVL");
+  cfg.mnnvl             = sirius::exchange::parse_mnnvl(mnnvl != nullptr ? mnnvl : "auto");
+  auto const world      = static_cast<worker_t>(cfg.peers.size());
   sirius::exchange::nixl_exchange_options ring_opts{};
   // Frames are at most 1 GiB, so the count helper holds a frame size.
   ring_opts.frame_bytes = count_from_env("SIRIUS_EXCHANGE_FRAME_BYTES",
@@ -762,10 +841,11 @@ TEST_CASE("pairs of workers on two nodes move batches at NVLink speed", "[.][nix
     static_cast<std::uint32_t>(std::stoul(env_or("SIRIUS_EXCHANGE_SEND_FRAMES", "32")));
   opts.recv_frames_per_peer =
     static_cast<std::uint32_t>(std::stoul(env_or("SIRIUS_EXCHANGE_RECV_FRAMES_PER_PEER", "16")));
-  cfg.staging        = staging_from_env();
-  cfg.lanes          = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
-  cfg.mnnvl          = opts.mnnvl;
-  auto const seconds = std::stod(env_or("SIRIUS_EXCHANGE_PAIRS_SECONDS", "1.5"));
+  cfg.staging           = staging_from_env();
+  cfg.use_shared_memory = shared_memory_from_env();
+  cfg.lanes             = count_from_env("SIRIUS_EXCHANGE_TCP_LANES", 0);
+  cfg.mnnvl             = opts.mnnvl;
+  auto const seconds    = std::stod(env_or("SIRIUS_EXCHANGE_PAIRS_SECONDS", "1.5"));
   big_env e(std::stoull(env_or("SIRIUS_EXCHANGE_PAIRS_GPU_GIB", "40")) << 30);
 
   auto const memory = sirius::exchange::ring_memory_for(opts.mnnvl);

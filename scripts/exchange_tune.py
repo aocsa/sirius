@@ -296,7 +296,8 @@ def run_arm(arm, workers, peers, args, log):
         "SIRIUS_EXCHANGE_BW_BATCHES": max(1, args.batches // (len(workers) - 1)),
         # Only TCP is of interest here; with "local" even inside this host.
         "SIRIUS_EXCHANGE_MNNVL": "off",
-        "SIRIUS_EXCHANGE_HOST_STAGING": "remote" if args.imitate else "auto",
+        "SIRIUS_EXCHANGE_HOST_STAGING": "always" if args.imitate else "auto",
+        "SIRIUS_EXCHANGE_SHARED_MEMORY": "0" if args.imitate else "1",
         "UCX_TLS": "cuda_copy,cuda_ipc,tcp,self",
     }
     running = []
