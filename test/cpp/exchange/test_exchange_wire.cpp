@@ -137,6 +137,43 @@ TEST_CASE("exchange headers round-trip", "[exchange][wire]")
   CHECK(same(decoded.columns[1], b.columns[1]));
 }
 
+TEST_CASE("the header of a compressed batch round-trips, and a malformed one is refused",
+          "[exchange][wire]")
+{
+  batch_header b;
+  b.rows             = rows;
+  b.stream_bytes     = 4096;
+  b.compressed       = compressed_batch{{1, 2, 3, 4, 5}, 16'384, 3};
+  auto const good    = encode_header(b);
+  auto const decoded = decode_header(good);
+  CHECK(decoded.rows == rows);
+  CHECK(decoded.stream_bytes == 4096);
+  CHECK(decoded.columns.empty());
+  REQUIRE(decoded.compressed.has_value());
+  CHECK(decoded.compressed->codec_header == b.compressed->codec_header);
+  CHECK(decoded.compressed->raw_bytes == 16'384);
+  CHECK(decoded.compressed->columns == 3);
+
+  auto const refuse = [](std::vector<std::uint8_t> const& bytes) {
+    CHECK_THROWS_AS(decode_header(bytes), sirius::invalid_input_exception);
+  };
+  for (std::size_t cut = 0; cut < good.size(); ++cut) {
+    refuse({good.begin(), good.begin() + static_cast<std::ptrdiff_t>(cut)});
+  }
+  auto longer = good;
+  longer.push_back(0);
+  refuse(longer);
+  auto bad                  = b;
+  bad.compressed->raw_bytes = 4095;
+  refuse(encode_header(bad));
+  bad                     = b;
+  bad.compressed->columns = 0;
+  refuse(encode_header(bad));
+  bad              = b;
+  bad.stream_bytes = 0;
+  refuse(encode_header(bad));
+}
+
 TEST_CASE("exchange headers refuse what they cannot rebuild", "[exchange][wire]")
 {
   auto const good   = encode_header(columns_batch());

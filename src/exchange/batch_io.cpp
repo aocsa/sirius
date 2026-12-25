@@ -16,9 +16,12 @@
 
 #include "exchange/batch_io.hpp"
 
+#include "compression/compressed_representation.hpp"
+#include "compression/spill_compression.hpp"
 #include "cuda/device_copy_batch.hpp"
 #include "data/data_batch_utils.hpp"
 #include "data/spill_io_stats.hpp"
+#include "log/logging.hpp"
 #include "sirius/exception.hpp"
 #include "telemetry/data_batch_probe.hpp"
 
@@ -41,6 +44,8 @@
 #include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <string>
+#include <tuple>
 #include <utility>
 
 namespace sirius::exchange {
@@ -138,7 +143,8 @@ outgoing_batch::outgoing_batch(std::shared_ptr<cucascade::data_batch> batch,
 
 std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::data_batch> batch,
                                                    ::cuda::stream_ref stream,
-                                                   absl::FunctionRef<bool()> should_prepare)
+                                                   absl::FunctionRef<bool()> should_prepare,
+                                                   std::optional<std::size_t> compress_from)
 {
   auto read_only = batch->to_read_only();
   if (read_only.get_current_tier() != Tier::GPU) {
@@ -178,7 +184,62 @@ std::optional<outgoing_batch> outgoing_batch::make(std::shared_ptr<cucascade::da
     throw sirius::internal_exception(
       "exchange: {} sources for {} stream buffers", out._sources.size(), out._buffers.size());
   }
+  out._raw_bytes = stream_bytes;
+  if (compress_from) { out.compress(view, *compress_from, stream); }
   return out;
+}
+
+void outgoing_batch::compress(cudf::table_view const& view,
+                              std::size_t from,
+                              ::cuda::stream_ref stream)
+{
+  // Strings in a payload over 4 GiB decode wrongly (sirius-db/sirius#3248).
+  constexpr std::uint64_t max_payload_bytes = (std::uint64_t{1} << 32) - 1;
+  if (_raw_bytes < from) {
+    _outcome = compression_outcome::small_batch;
+    return;
+  }
+  auto const start = std::chrono::steady_clock::now();
+  std::optional<compression::encoded_message> encoded;
+  try {
+    encoded =
+      compression::encode_for_exchange(view, _raw_bytes, *_read_only->get_memory_space(), stream);
+  } catch (compression::spill_compression_declined const& e) {
+    SIRIUS_LOG_INFO("exchange: a batch of {} rows and {} columns goes raw: {}",
+                    view.num_rows(),
+                    view.num_columns(),
+                    e.what());
+    _outcome = compression_outcome::small_saving;
+  } catch (std::exception const& e) {
+    // An error in a sink would fail the query, and the raw batch can still go.
+    SIRIUS_LOG_WARN("exchange: a batch of {} bytes goes raw: {}", _raw_bytes, e.what());
+    _outcome = compression_outcome::failed;
+  }
+  _encode_time =
+    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+  if (!encoded) { return; }
+  // A stream of no bytes has no frame to carry its header.
+  if (encoded->payload_bytes == 0 || encoded->payload_bytes > max_payload_bytes) {
+    _outcome = compression_outcome::small_saving;
+    return;
+  }
+  _outcome           = compression_outcome::compressed;
+  _header.compressed = compressed_batch{.codec_header = std::move(encoded->header),
+                                        .raw_bytes    = _raw_bytes,
+                                        .columns = static_cast<std::uint32_t>(view.num_columns())};
+  _header.columns.clear();
+  _header.stream_bytes = encoded->payload_bytes;
+  _buffers.clear();
+  _sources.clear();
+  for (auto const& b : encoded->buffers) {
+    _buffers.push_back({b.offset, b.size});
+    _sources.push_back(b.data);
+  }
+  _encoded = std::move(encoded->owner);
+  _unsliced.reset();
+  std::ignore = cucascade::data_batch::to_idle(std::move(*_read_only));
+  _read_only.reset();
+  _batch.reset();
 }
 
 void outgoing_batch::copy_range(std::size_t begin,
@@ -213,6 +274,7 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
                                                      ::cuda::stream_ref stream)
 {
   std::unique_ptr<incoming_batch> out{new incoming_batch(std::move(header), gpu)};
+  bool const compressed = out->_header.compressed.has_value();
 
   // 1. GPU: a reservation only if one is free now, and an allocation that falls over to host
   //    instead of waiting.
@@ -228,13 +290,13 @@ std::unique_ptr<incoming_batch> incoming_batch::land(batch_header header,
   bool const host_fits =
     host_mr != nullptr &&
     rmm::align_up(out->_header.stream_bytes, host_mr->get_block_size()) <= host->get_max_memory();
-  if (gpu_need > gpu.get_max_memory() && !host_fits) {
+  if ((compressed || gpu_need > gpu.get_max_memory()) && !host_fits) {
     throw sirius::internal_exception(
       "exchange: a {}-byte batch can land neither on the GPU ({} bytes) nor in host memory",
       out->_header.stream_bytes,
       gpu.get_max_memory());
   }
-  if (auto reservation = gpu.make_reservation_or_null(gpu_need)) {
+  if (auto reservation = compressed ? nullptr : gpu.make_reservation_or_null(gpu_need)) {
     auto* tracker = gpu.get_memory_resource_of<Tier::GPU>();
     if (tracker->attach_reservation_to_tracker(
           stream,
@@ -317,7 +379,27 @@ std::shared_ptr<cucascade::data_batch> incoming_batch::seal(::cuda::stream_ref s
   if (_tier == Tier::HOST) {
     auto const batch_id = sirius::get_next_batch_id();
     auto probe          = telemetry::quent_data_batch_probe::create({}, batch_id);
-    auto table          = cucascade::memory::host_table_allocation::create(
+    if (_header.compressed) {
+      auto& c             = *_header.compressed;
+      auto blob           = std::make_shared<pinned_compressed_blob>();
+      blob->header        = std::move(c.codec_header);
+      blob->payload       = std::move(_host_blocks);
+      blob->payload_bytes = _header.stream_bytes;
+      std::vector<std::string> names;
+      for (std::uint32_t i = 0; i < c.columns; ++i) {
+        names.push_back("c" + std::to_string(i));
+      }
+      auto data = std::make_unique<compressed_host_representation>(
+        *_space,
+        std::move(blob),
+        std::move(names),
+        static_cast<std::size_t>(_header.stream_bytes),
+        static_cast<std::size_t>(c.raw_bytes),
+        static_cast<std::int64_t>(_header.rows));
+      spill::io_stats::get().record_exchange_landing(data->get_size_in_bytes());
+      return cucascade::data_batch::make(batch_id, std::move(data), std::move(probe));
+    }
+    auto table = cucascade::memory::host_table_allocation::create(
       std::move(_host_blocks), _header.columns, _header.stream_bytes);
     auto data = std::make_unique<cucascade::host_data_representation>(std::move(table), _space);
     // The task that reads this batch counts a read from host, which no downgrade stored.

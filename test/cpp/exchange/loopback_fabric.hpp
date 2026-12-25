@@ -59,6 +59,8 @@ class loopback_hub {
     std::optional<std::uint64_t> fail_after_writes;
     /// The most bytes one write may carry, as fabric::max_write_bytes() reports it.
     std::optional<std::size_t> max_write_bytes;
+    /// What fabric::over_tcp() says of every peer.
+    bool over_tcp = false;
     /// Hold even failed writes pending until the sender, or both endpoints, poll during shutdown.
     write_completion complete_writes = write_completion::normal;
   };
@@ -102,6 +104,8 @@ class loopback_hub {
     {
       return static_cast<worker_t>(_hub._inboxes.size());
     }
+
+    bool over_tcp(worker_t /*peer*/) const override { return _hub._opts.over_tcp; }
 
     std::uint64_t write(worker_t peer,
                         std::size_t src,

@@ -200,7 +200,7 @@ pending_all_gather::held_tables pending_all_gather::held() const
   for (auto const& table : tables) {
     if (!table) { continue; }
     auto const ro   = table->to_read_only();
-    auto const size = ro.get_data()->get_size_in_bytes();
+    auto const size = ro.get_data()->get_uncompressed_data_size_in_bytes();
     ++held.tables;
     held.bytes += size;
     if (ro.get_current_tier() != cucascade::memory::Tier::GPU) { held.off_gpu_bytes += size; }

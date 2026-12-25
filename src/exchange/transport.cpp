@@ -32,6 +32,7 @@
 #include <cucascade/memory/memory_space.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <map>
 #include <optional>
@@ -201,6 +202,8 @@ struct transport::engine {
     bool asked_for_room{false};
   };
   std::map<landing_key, landing> landings;
+  /// Compressed batches that found no host memory when they first arrived.
+  std::atomic<std::uint64_t> compressed_waits{0};
   /// Landings that found no room are retried no sooner than this.
   clock::time_point next_land_try{};
 
@@ -326,7 +329,11 @@ struct transport::engine {
     if (!l.in) {
       l.in = incoming_batch::land(*l.header, gpu, host, ::cuda::stream_ref{recv_stream.value()});
       if (!l.in) {
-        if (!l.asked_for_room && opts.request_room) { opts.request_room(l.header->stream_bytes); }
+        if (!l.asked_for_room && l.header->compressed) { ++compressed_waits; }
+        // Room is made on the GPU, where a compressed batch does not land.
+        if (!l.asked_for_room && !l.header->compressed && opts.request_room) {
+          opts.request_room(l.header->stream_bytes);
+        }
         l.asked_for_room = true;
         return false;
       }
@@ -693,15 +700,20 @@ void transport::send(stream_id stream,
   // frame the engine has staged. The event orders staging after the producer's writes even
   // when planning an unsliced fixed-width batch returns without waiting.
   ::cuda::stream_ref const plan_stream{e.gpu.acquire_stream()};
-  auto const query = query_of(stream);
-  auto out         = outgoing_batch::make(std::move(batch), plan_stream, [&] {
-    std::lock_guard lock{_mutex};
-    if (_error) { std::rethrow_exception(_error); }
-    if (_stop || _cancelled.contains(query)) { return false; }
-    auto const& streams = e.sent[to];
-    if (auto it = streams.find(stream); it != streams.end()) { it->second.check(number); }
-    return true;
-  });
+  auto const query         = query_of(stream);
+  auto const compress_from = e.fab.over_tcp(to) ? e.opts.compress_tcp_from : std::nullopt;
+  auto out                 = outgoing_batch::make(
+    std::move(batch),
+    plan_stream,
+    [&] {
+      std::lock_guard lock{_mutex};
+      if (_error) { std::rethrow_exception(_error); }
+      if (_stop || _cancelled.contains(query)) { return false; }
+      auto const& streams = e.sent[to];
+      if (auto it = streams.find(stream); it != streams.end()) { it->second.check(number); }
+      return true;
+    },
+    compress_from);
   if (!out) { return; }
   cudaEvent_t planned{};
   RMM_CUDA_TRY(cudaEventCreateWithFlags(&planned, cudaEventDisableTiming));
@@ -714,6 +726,15 @@ void transport::send(stream_id stream,
   {
     std::lock_guard lock{_mutex};
     ++_held[query];
+    if (compress_from) {
+      auto& use          = _compression[query];
+      auto const outcome = static_cast<std::size_t>(owned->outcome());
+      use.raw_bytes += owned->raw_bytes();
+      use.sent_bytes += owned->stream_bytes();
+      use.encode_time += owned->encode_time();
+      ++use.batches[outcome];
+      use.bytes[outcome] += owned->raw_bytes();
+    }
   }
   std::shared_ptr<outgoing_batch> held(owned.release(), [this, query](outgoing_batch* b) {
     delete b;
@@ -802,6 +823,36 @@ void transport::forget(distributed_query_id first, distributed_query_id last)
 {
   std::lock_guard lock{_mutex};
   _cancelled.erase(_cancelled.lower_bound(first), _cancelled.upper_bound(last));
+  for (auto it = _compression.lower_bound(first); it != _compression.end() && it->first <= last;) {
+    auto const& use  = it->second;
+    auto const count = [&](compression_outcome o) {
+      return use.batches[static_cast<std::size_t>(o)];
+    };
+    auto const gb = [&](compression_outcome o) {
+      return static_cast<double>(use.bytes[static_cast<std::size_t>(o)]) / 1e9;
+    };
+    using enum compression_outcome;
+    SIRIUS_LOG_INFO(
+      "exchange: query {} on worker {} over TCP: {:.3f} GB sent as {:.3f} GB; {} batches "
+      "compressed "
+      "({:.3f} GB) in {:.3f} s of encoding; raw: {} small ({:.3f} GB), {} with little saving "
+      "({:.3f} GB), {} failed ({:.3f} GB); {} arrivals waited for host memory since the start",
+      it->first,
+      worker(),
+      static_cast<double>(use.raw_bytes) / 1e9,
+      static_cast<double>(use.sent_bytes) / 1e9,
+      count(compressed),
+      gb(compressed),
+      static_cast<double>(use.encode_time.count()) / 1e6,
+      count(small_batch),
+      gb(small_batch),
+      count(small_saving),
+      gb(small_saving),
+      count(failed),
+      gb(failed),
+      _engine->compressed_waits.load());
+    it = _compression.erase(it);
+  }
   // A failed query can retire without its sinks having closed every stream.
   if (first >= distributed_query_limit) { return; }
   auto const first_stream = make_stream_id(first, 0);

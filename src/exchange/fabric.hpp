@@ -130,6 +130,9 @@ class fabric {
     return std::numeric_limits<std::size_t>::max();
   }
 
+  /// Whether writes to @p peer go over TCP.
+  [[nodiscard]] virtual bool over_tcp(worker_t /*peer*/) const { return false; }
+
   /// Returns the status of write @p id and forgets it on done or failed. Once done, the
   /// send-ring bytes may be reused. For a TCP lane the network write can still be in flight.
   /// Same-host staging sends the peer's notification when this call observes the copy complete.

@@ -178,11 +178,11 @@ inline table_digest digest(cudf::table_view const& view)
 inline table_digest digest(std::shared_ptr<cucascade::data_batch> const& batch)
 {
   if (batch->to_read_only().get_current_tier() != Tier::GPU) {
-    rmm::cuda_stream stream;
+    // One of the space's streams: a decoded batch frees its buffers on it, long after this.
+    ::cuda::stream_ref const stream{env().gpu->acquire_stream()};
     sirius::convertible_data_batch convertible(batch);
-    REQUIRE(convertible.convert({env().gpu}, ::cuda::stream_ref{stream.value()}, *env().mgr, true)
-              .has_value());
-    stream.synchronize();
+    REQUIRE(convertible.convert({env().gpu}, stream, *env().mgr, true).has_value());
+    stream.sync();
   }
   auto ro = batch->to_read_only();
   if (cudaEvent_t writer = ro.get_writer_event()) { cudaEventSynchronize(writer); }

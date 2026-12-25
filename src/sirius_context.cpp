@@ -1777,8 +1777,13 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
           "(CUDA_VISIBLE_DEVICES)",
           gpus);
       }
-      auto* gpu  = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
-      auto* host = memory.get_memory_space(cucascade::memory::Tier::HOST, 0);
+      auto* gpu = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
+      // Numbered by NUMA node, so a worker whose GPU is on another node has no host space 0.
+      auto const host_spaces = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
+      auto* host             = host_spaces.empty()
+                                 ? nullptr
+                                 : memory.get_memory_space(cucascade::memory::Tier::HOST,
+                                               host_spaces.front()->get_device_id());
       sirius::exchange::nixl_exchange_options opts;
       opts.staging              = params.exchange_host_staging;
       opts.use_shared_memory    = params.exchange_shared_memory;
@@ -1787,6 +1792,19 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
       opts.send_frames          = params.exchange_send_frames;
       opts.tcp_lanes            = params.exchange_tcp_lanes;
       opts.recv_frames_per_peer = params.exchange_recv_frames_per_peer;
+      if (auto const* bytes = std::getenv("SIRIUS_EXCHANGE_MAX_QUEUED_BYTES")) {
+        opts.transport_options.max_queued_bytes = std::stoull(bytes);
+      }
+      if (auto const* on = std::getenv("SIRIUS_EXCHANGE_COMPRESS_TCP"); on && *on == '1') {
+        opts.transport_options.compress_tcp_from = std::size_t{16} << 20;
+      }
+      SIRIUS_LOG_INFO(
+        "exchange: at most {} bytes queued to peers, {} send frames, {} per peer, compression over "
+        "TCP {}",
+        opts.transport_options.max_queued_bytes,
+        opts.send_frames,
+        opts.recv_frames_per_peer,
+        opts.transport_options.compress_tcp_from ? "on" : "off");
       // A batch with no room asks the GPU's downgrade executor for it, as a task would.
       // terminate() shuts the exchange down before the executors go.
       opts.transport_options.request_room = [&downgrade = get_downgrade_executor(gpu->get_id()),

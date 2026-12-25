@@ -47,7 +47,7 @@ std::string what_of(std::exception_ptr const& error)
 
 std::uint64_t bytes_of(cucascade::data_batch& batch)
 {
-  return batch.to_read_only().get_data()->get_size_in_bytes();
+  return batch.to_read_only().get_data()->get_uncompressed_data_size_in_bytes();
 }
 
 }  // namespace

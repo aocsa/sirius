@@ -19,14 +19,18 @@
 #include "data/spill_io_stats.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/table/table_view.hpp>
 
 #include <cuda/stream>
 
 #include <cucascade/data/representation_converter.hpp>
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 /**
  * Spill compression: a GPU batch the downgrade executor moves to the host or disk
@@ -116,6 +120,32 @@ class spill_compression_declined : public std::runtime_error {
  private:
   spill::encode_outcome _outcome;
 };
+
+/// A table encoded on its GPU for the exchange. @c owner keeps the buffers alive.
+struct encoded_message {
+  struct buffer {
+    std::size_t offset;  ///< Where in the payload the buffer goes.
+    std::size_t size;    ///< Never 0.
+    void const* data;
+  };
+  std::shared_ptr<void const> owner;
+  std::vector<std::uint8_t> header;
+  std::vector<buffer> buffers;
+  std::uint64_t payload_bytes{0};
+};
+
+/**
+ * @brief Encodes @p table, of @p raw_bytes in @p space, with its default spill plans.
+ *
+ * Unlike a spill it reserves nothing: it runs inside a sink task, whose reservation the calling
+ * thread already holds. Every GPU write has completed on return.
+ * @throws spill_compression_declined when the payload is over three quarters of @p raw_bytes.
+ *         Anything else it throws, out of memory included, also leaves @p table as it was.
+ */
+[[nodiscard]] encoded_message encode_for_exchange(cudf::table_view const& table,
+                                                  std::size_t raw_bytes,
+                                                  cucascade::memory::memory_space& space,
+                                                  ::cuda::stream_ref stream);
 
 }  // namespace sirius::compression
 

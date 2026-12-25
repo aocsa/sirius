@@ -147,6 +147,10 @@ class nixl_fabric : public fabric {
   }
   /// How writes reach @p peer.
   [[nodiscard]] path path_to(worker_t peer) const { return _peers.at(peer).route; }
+  [[nodiscard]] bool over_tcp(worker_t peer) const override
+  {
+    return path_to(peer) == path::tcp_lanes;
+  }
   /// Whether @p peer shares this host.
   [[nodiscard]] bool same_host(worker_t peer) const
   {

@@ -32,6 +32,7 @@
 #include <cucascade/memory/common.hpp>
 #include <cucascade/memory/fixed_size_host_memory_resource.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -44,11 +45,21 @@ class memory_space;
 
 namespace sirius::exchange {
 
+/// Whether a batch travels compressed, and if not, why not.
+enum class compression_outcome : std::uint8_t {
+  off,  ///< not asked for
+  compressed,
+  small_batch,   ///< under the size asked for
+  small_saving,  ///< the compressed form is over three quarters of the batch, or over 4 GiB
+  failed         ///< the encoder threw, for example for want of GPU memory
+};
+
 /**
  * @brief A GPU batch being sent: its header and where each stream buffer lives.
  *
  * Holds the batch read-only until destroyed, so it cannot spill while frames are copied out of
- * it. Destroy it only once every copy_range() it enqueued has completed.
+ * it; a compressed batch holds the encoded form instead. Destroy it only once every copy_range()
+ * it enqueued has completed.
  */
 class outgoing_batch {
  public:
@@ -56,16 +67,24 @@ class outgoing_batch {
   /// while the original backing storage is still held.
   /// Copies enqueued later on @p stream are ordered after the batch's writer.
   /// Calls @p should_prepare for a nonempty batch before waiting for its writer or planning copies.
+  /// With @p compress_from set, a batch of at least that many bytes is compressed, or sent raw when
+  /// that saves too little or fails.
   /// @return nullopt for a batch with no rows or when @p should_prepare returns false.
   /// @throws sirius::invalid_input_exception when the batch is not on the GPU, or has a column
   ///         neither fixed-width nor STRING.
   [[nodiscard]] static std::optional<outgoing_batch> make(
     std::shared_ptr<cucascade::data_batch> batch,
     ::cuda::stream_ref stream,
-    absl::FunctionRef<bool()> should_prepare = [] { return true; });
+    absl::FunctionRef<bool()> should_prepare = [] { return true; },
+    std::optional<std::size_t> compress_from = std::nullopt);
 
   [[nodiscard]] batch_header const& header() const noexcept { return _header; }
   [[nodiscard]] std::uint64_t stream_bytes() const noexcept { return _header.stream_bytes; }
+  /// What stream_bytes() is, or would be, without compression.
+  [[nodiscard]] std::uint64_t raw_bytes() const noexcept { return _raw_bytes; }
+  [[nodiscard]] compression_outcome outcome() const noexcept { return _outcome; }
+  /// How long the encoder ran, whether or not its result was used.
+  [[nodiscard]] std::chrono::microseconds encode_time() const noexcept { return _encode_time; }
 
   /// Enqueues on @p stream the copies of stream range [@p begin, @p end) into device memory
   /// @p dst; padding between buffers is left as is.
@@ -75,16 +94,25 @@ class outgoing_batch {
   outgoing_batch(std::shared_ptr<cucascade::data_batch> batch,
                  cucascade::read_only_data_batch read_only);
 
+  void compress(cudf::table_view const& view, std::size_t from, ::cuda::stream_ref stream);
+
   std::shared_ptr<cucascade::data_batch> _batch;
-  cucascade::read_only_data_batch _read_only;
+  std::optional<cucascade::read_only_data_batch> _read_only;
   std::unique_ptr<cudf::table> _unsliced;
+  /// The encoded form that _sources point into.
+  std::shared_ptr<void const> _encoded;
+  std::uint64_t _raw_bytes{0};
+  compression_outcome _outcome{compression_outcome::off};
+  std::chrono::microseconds _encode_time{0};
   batch_header _header;
   std::vector<stream_buffer> _buffers;
   std::vector<void const*> _sources;
 };
 
 /**
- * @brief A received batch landing: GPU buffers within a reservation, else host blocks.
+ * @brief A received batch landing: GPU buffers within a reservation, else host blocks. A
+ * compressed batch always lands in host blocks, where the task that takes it finds and decodes it
+ * as it does a compressed spilled batch.
  *
  * Choosing a tier never waits: land() takes a reservation only if one is free now.
  */

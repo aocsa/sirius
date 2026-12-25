@@ -43,6 +43,9 @@ using cucascade::memory::column_metadata;
 // column: i32 type | i32 rows | i32 nulls | i32 scale | u8 has mask | u64 mask offset |
 //         u64 mask size | u8 has data | u64 data offset | u64 data size | u32 n | n x column
 constexpr std::array<char, 4> magic{'S', 'X', 'E', '1'};
+// A compressed batch: "SXC1" | u64 rows | u64 stream bytes | u64 raw bytes | u32 columns |
+//                     u32 n | n bytes of codec header
+constexpr std::array<char, 4> compressed_magic{'S', 'X', 'C', '1'};
 constexpr std::size_t min_column_bytes = 4 * sizeof(std::int32_t) + 2 * sizeof(std::uint8_t) +
                                          4 * sizeof(std::uint64_t) + sizeof(std::uint32_t);
 // STRING is the deepest column sent: one level of children.
@@ -221,6 +224,17 @@ bool sendable(cudf::data_type type) { return is_string(type.id()) || is_fixed_wi
 
 std::vector<std::uint8_t> encode_header(batch_header const& header)
 {
+  if (header.compressed) {
+    auto const& c = *header.compressed;
+    std::vector<std::uint8_t> out(compressed_magic.begin(), compressed_magic.end());
+    put(out, header.rows);
+    put(out, header.stream_bytes);
+    put(out, c.raw_bytes);
+    put(out, c.columns);
+    put(out, static_cast<std::uint32_t>(c.codec_header.size()));
+    out.insert(out.end(), c.codec_header.begin(), c.codec_header.end());
+    return out;
+  }
   std::vector<std::uint8_t> out(magic.begin(), magic.end());
   put(out, header.rows);
   put(out, header.stream_bytes);
@@ -233,7 +247,8 @@ std::vector<std::uint8_t> encode_header(batch_header const& header)
 
 batch_header decode_header(std::span<std::uint8_t const> in)
 {
-  require(take<std::remove_const_t<decltype(magic)>>(in) == magic, "bad magic");
+  auto const kind = take<std::remove_const_t<decltype(magic)>>(in);
+  require(kind == magic || kind == compressed_magic, "bad magic");
   batch_header header;
   header.rows         = take<std::uint64_t>(in);
   header.stream_bytes = take<std::uint64_t>(in);
@@ -241,6 +256,19 @@ batch_header decode_header(std::span<std::uint8_t const> in)
   require(header.rows >= 1 &&
             header.rows < static_cast<std::uint64_t>(std::numeric_limits<cudf::size_type>::max()),
           "row count out of range");
+  if (kind == compressed_magic) {
+    compressed_batch c;
+    c.raw_bytes = take<std::uint64_t>(in);
+    c.columns   = take<std::uint32_t>(in);
+    require(header.stream_bytes >= 1 && c.raw_bytes >= header.stream_bytes,
+            "compressed size out of range");
+    require(c.columns >= 1, "column count out of range");
+    auto const size = take<std::uint32_t>(in);
+    require(size >= 1 && size == in.size(), "codec header size out of range");
+    c.codec_header.assign(in.begin(), in.end());
+    header.compressed = std::move(c);
+    return header;
+  }
   auto const n = take<std::uint32_t>(in);
   require(n >= 1 && n <= in.size() / min_column_bytes, "column count out of range");
   header.columns.reserve(n);

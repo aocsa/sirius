@@ -19,6 +19,7 @@
 // would, copied into its landing, and sealed.
 
 #include "catch.hpp"
+#include "compression/compressed_representation.hpp"
 #include "data/spill_io_stats.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/exchange_test_utils.hpp"
@@ -53,6 +54,7 @@
 namespace {
 
 using namespace sirius::test::exchange_utils;
+using sirius::exchange::compression_outcome;
 using sirius::exchange::decode_header;
 using sirius::exchange::encode_header;
 using sirius::exchange::incoming_batch;
@@ -63,12 +65,17 @@ using sirius::exchange::outgoing_batch;
 /// receive frame overwritten once its copy is done.
 std::shared_ptr<cucascade::data_batch> ship(std::shared_ptr<cucascade::data_batch> batch,
                                             std::size_t frame_bytes,
-                                            Tier expect_tier)
+                                            Tier expect_tier,
+                                            std::optional<std::size_t> compress_from = std::nullopt,
+                                            compression_outcome expect = compression_outcome::off)
 {
   rmm::cuda_stream send_stream;
   rmm::cuda_stream recv_stream;
-  auto out = outgoing_batch::make(std::move(batch), ::cuda::stream_ref{send_stream.value()});
+  auto out = outgoing_batch::make(
+    std::move(batch), ::cuda::stream_ref{send_stream.value()}, [] { return true; }, compress_from);
   REQUIRE(out.has_value());
+  CHECK(out->outcome() == expect);
+  CHECK((out->stream_bytes() < out->raw_bytes()) == (expect == compression_outcome::compressed));
   auto landing = incoming_batch::land(decode_header(encode_header(out->header())),
                                       *env().gpu,
                                       env().host,
@@ -269,6 +276,86 @@ TEST_CASE("a host landing spread over several host blocks keeps every value and 
   auto const want = batch->to_read_only();
   auto const got  = received->to_read_only();
   check_same_rows(sirius::get_cudf_table_view(want), sirius::get_cudf_table_view(got));
+}
+
+TEST_CASE("a compressed batch lands in host memory and decodes to the same rows",
+          "[exchange][batch_io][exchange_compression]")
+{
+  // About 3.2 MB of keys, nullable INT32s and DECIMAL(38,2)s, and strings.
+  auto batch = gpu_batch(sample_table(80'000));
+  for (std::size_t frame : {64 * KiB, 100'000ul, 8 * MiB}) {
+    auto received = ship(batch, frame, Tier::HOST, 1, compression_outcome::compressed);
+    {
+      auto ro          = received->to_read_only();
+      auto const* data = dynamic_cast<sirius::compressed_host_representation const*>(ro.get_data());
+      REQUIRE(data != nullptr);
+      CHECK(data->get_size_in_bytes() < data->get_uncompressed_data_size_in_bytes());
+    }
+    CHECK(digest(received) == digest(batch));  // brings the received batch to the GPU
+    auto const want = batch->to_read_only();
+    auto const got  = received->to_read_only();
+    check_same_rows(sirius::get_cudf_table_view(want), sirius::get_cudf_table_view(got));
+  }
+}
+
+TEST_CASE("a compressed slice is its rows only", "[exchange][batch_io][exchange_compression]")
+{
+  auto table          = sample_table(80'000);
+  auto const slices   = cudf::slice(table->view(), {1'003, 77'001});
+  auto const expected = digest(std::make_unique<cudf::table>(slices.front())->view());
+  auto batch          = sirius::make_data_batch_from_view(slices.front(),
+                                                 std::shared_ptr<cudf::table>(std::move(table)),
+                                                 0,
+                                                 *env().gpu,
+                                                 utils::default_stream(),
+                                                 sirius::telemetry::batch_telemetry_info{});
+  CHECK(digest(ship(batch, 100'000, Tier::HOST, 1, compression_outcome::compressed)) == expected);
+}
+
+TEST_CASE("a batch that compression cannot help goes raw",
+          "[exchange][batch_io][exchange_compression]")
+{
+  auto batch          = gpu_batch(sample_table(20'000));
+  auto const expected = digest(batch);
+  SECTION("too small")
+  {
+    CHECK(digest(ship(batch, MiB, Tier::GPU, 1ul << 30, compression_outcome::small_batch)) ==
+          expected);
+  }
+  SECTION("too little saving")
+  {
+    std::vector<std::int64_t> noise(200'000);
+    std::uint64_t state = 1;
+    for (auto& v : noise) {
+      state = state * 6'364'136'223'846'793'005ull + 1'442'695'040'888'963'407ull;
+      v     = static_cast<std::int64_t>(state ^ (state >> 31));
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(numeric_column(cudf::data_type{cudf::type_id::INT64}, noise));
+    auto random = gpu_batch(std::make_unique<cudf::table>(std::move(columns)));
+    CHECK(digest(ship(random, MiB, Tier::GPU, 1, compression_outcome::small_saving)) ==
+          digest(random));
+  }
+  SECTION("no GPU memory for the encoder")
+  {
+    // About 16 MB, so the encoder needs more than the 2 MiB left for the frames of ship().
+    auto large            = gpu_batch(sample_table(400'000));
+    auto const large_rows = digest(large);
+    std::shared_ptr<cucascade::data_batch> received;
+    {
+      // Allocated, not only reserved: the encoder allocates without a reservation.
+      std::vector<rmm::device_buffer> hold;
+      for (std::size_t chunk = std::size_t{1} << 29; chunk >= 2 * MiB;) {
+        try {
+          hold.emplace_back(chunk, utils::default_stream(), utils::get_resource_ref(*env().gpu));
+        } catch (std::bad_alloc const&) {
+          chunk /= 2;
+        }
+      }
+      received = ship(large, 64 * KiB, Tier::HOST, 1, compression_outcome::failed);
+    }
+    CHECK(digest(received) == large_rows);
+  }
 }
 
 TEST_CASE("a send waits for the batch's pending writer, known or not", "[exchange][batch_io]")

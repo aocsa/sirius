@@ -18,6 +18,7 @@
 // credits, landing, end of stream, notifications in any order, and failure.
 
 #include "catch.hpp"
+#include "data/spill_io_stats.hpp"
 #include "exchange/batch_io.hpp"
 #include "exchange/exchange_runtime.hpp"
 #include "exchange/loopback_fabric.hpp"
@@ -322,6 +323,25 @@ TEST_CASE("a remote send checks the slice's position before preparation and agai
   CHECK(got.batches[{0, stream}] == std::vector<table_digest>{expected});
 }
 
+TEST_CASE("batches to TCP peers travel compressed and arrive with every row",
+          "[exchange][transport]")
+{
+  bool const over_tcp = GENERATE(true, false);
+  CAPTURE(over_tcp);
+  auto& stats       = sirius::spill::io_stats::get();
+  auto const before = stats.snapshot();
+  cluster c{3,
+            8,
+            8,
+            {.shuffle = true, .over_tcp = over_tcp},
+            env().host,
+            transport::options{.compress_tcp_from = 1}};
+  all_to_all(c, {1, 2}, 3, 20'000);
+  // Only compressed batches land in host memory here: two peers, two streams, three batches each.
+  CHECK(stats.snapshot().exchange_to_host_batches - before.exchange_to_host_batches ==
+        (over_tcp ? 3 * 2 * 2 * 3 : 0));
+}
+
 TEST_CASE("one credit per peer and one send frame still deliver many-frame batches",
           "[exchange][transport]")
 {
@@ -455,6 +475,33 @@ TEST_CASE("a receiver with no room holds the frames until room appears", "[excha
   std::lock_guard lock{got.mutex};
   CHECK(got.batches[{0, 5}].size() == 1);
   CHECK_FALSE(got.error);
+}
+
+TEST_CASE("a compressed batch waits for host memory and lands once some is free",
+          "[exchange][transport][exchange_compression]")
+{
+  cluster c(2, 4, 4, {.over_tcp = true}, env().host, {.compress_tcp_from = 1});
+  auto& got           = *c.workers[1].got;
+  auto batch          = gpu_batch(sample_table(30'000));
+  auto const expected = digest(batch);
+  {
+    std::vector<std::unique_ptr<cucascade::memory::reservation>> hold;
+    for (std::size_t chunk = std::size_t{1} << 29; chunk >= MiB;) {
+      if (auto held = env().host->make_reservation_or_null(chunk)) {
+        hold.push_back(std::move(held));
+      } else {
+        chunk /= 2;
+      }
+    }
+    c.workers[0].t->send(5, 1, std::move(batch));
+    c.workers[0].t->close(5, 1);
+    CHECK_FALSE(got.wait_for([&] { return !got.batches.empty(); }, std::chrono::seconds{1}));
+  }
+  REQUIRE(got.wait_for([&] { return got.ended.size() == 1; }));
+  std::lock_guard lock{got.mutex};
+  CHECK_FALSE(got.error);
+  REQUIRE(got.batches[{0, 5}].size() == 1);
+  CHECK(got.batches[{0, 5}].front() == expected);
 }
 
 TEST_CASE("a sender holds a batch of a query until its last frame is staged",

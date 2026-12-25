@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -44,6 +45,14 @@
  */
 namespace sirius::exchange {
 
+/// How to decode a batch that travels Simpatico-compressed.
+struct compressed_batch {
+  std::vector<std::uint8_t> codec_header;
+  /// Bytes the batch takes on the GPU once decoded.
+  std::uint64_t raw_bytes{0};
+  std::uint32_t columns{0};
+};
+
 /// The header of one batch on the wire.
 struct batch_header {
   std::uint64_t rows{0};
@@ -51,6 +60,8 @@ struct batch_header {
   std::uint64_t stream_bytes{0};
   /// Each column's buffers at offsets into the stream.
   std::vector<cucascade::memory::column_metadata> columns;
+  /// Set: the stream is the codec's payload, and @c columns is empty.
+  std::optional<compressed_batch> compressed;
 };
 
 /// A column of @p type can travel: fixed-width or STRING.
@@ -60,7 +71,8 @@ struct batch_header {
 
 /// @throws sirius::invalid_input_exception unless @p bytes is a well-formed header: at least one
 ///         row, and at least one fixed-width or STRING column of that many rows, each buffer the
-///         size its type needs and inside the stream.
+///         size its type needs and inside the stream. A compressed batch names at least one
+///         column and has a codec header, which only the codec can check.
 [[nodiscard]] batch_header decode_header(std::span<std::uint8_t const> bytes);
 
 /// One buffer of a stream.

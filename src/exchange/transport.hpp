@@ -22,6 +22,7 @@
 
 #include <rmm/cuda_stream.hpp>
 
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -129,6 +130,8 @@ class transport {
     /// whatever is queued. Bounds how long waiting senders' batches stay pinned in the queue
     /// (they are already in GPU memory, under their producers' reservations).
     std::size_t max_queued_bytes = std::size_t{1} << 30;
+    /// Compresses batches of at least this many bytes to peers reached over TCP. Unset: none.
+    std::optional<std::size_t> compress_tcp_from;
     /// How long the engine may hold work, or wait for batches a peer's end promised, without
     /// progress before it fails: a lost peer is fail-stop (#2373), so this bounds how long one
     /// hangs a query.
@@ -244,6 +247,15 @@ class transport {
   std::condition_variable _room;
   /// Sent batches not yet freed, by query; _released is notified as they are.
   std::map<distributed_query_id, std::size_t> _held;
+  /// What compression did for each live query's batches to TCP peers; logged by forget().
+  struct compression_use {
+    std::uint64_t raw_bytes{0};
+    std::uint64_t sent_bytes{0};
+    std::chrono::microseconds encode_time{0};
+    std::array<std::uint64_t, 5> batches{};  ///< by compression_outcome
+    std::array<std::uint64_t, 5> bytes{};    ///< raw, by compression_outcome
+  };
+  std::map<distributed_query_id, compression_use> _compression;
   std::condition_variable _released;
   /// Queries cancelled and not yet forgotten.
   std::set<distributed_query_id> _cancelled;

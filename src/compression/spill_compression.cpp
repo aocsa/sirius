@@ -396,6 +396,71 @@ std::vector<std::string> column_names(std::size_t num_columns)
   return names;
 }
 
+/// A reservation covers the allocations of the stream it is attached to, or of the calling
+/// thread under per-thread tracking. Only in the latter case does it also cover the stream pool
+/// that a column-parallel encode runs on, so per-stream tracking encodes on one stream.
+bool tracks_per_thread(cucascade::memory::memory_space const& space)
+{
+  return memory::sirius_memory_reservation_manager::gpu_allocation_tracking_scope(space) ==
+         cucascade::memory::reservation_aware_resource_adaptor::AllocationTrackingScope::PER_THREAD;
+}
+
+/// Encode @p view, of @p uncompressed_bytes, with its default plans. Throws
+/// spill_compression_declined when that does not save enough.
+encoded_batch encode_table(cudf::table_view const& view,
+                           std::size_t uncompressed_bytes,
+                           ::cuda::mr::device_resource_ref mr,
+                           bool per_thread,
+                           double max_compressed_fraction,
+                           ::cuda::stream_ref stream)
+{
+  encoded_batch out;
+  out.uncompressed_bytes = uncompressed_bytes;
+  out.num_rows           = view.num_rows();
+
+  std::string plan;
+  bool all_stored = true;
+  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
+    if (i > 0) { plan += "---\n"; }
+    auto column_plan = compression::default_spill_plan(view.column(i), stream);
+    all_stored       = all_stored && column_plan == compression::kStoredPlan;
+    plan += column_plan;
+  }
+  // Storing every column as is saves nothing, and the encode would still copy the batch.
+  if (all_stored) {
+    throw spill_compression_declined("no column of the batch compresses",
+                                     spill::encode_outcome::small_saving);
+  }
+
+  if (per_thread) {
+    // The pool streams are not ordered after `stream`, which the batch and the plan
+    // sampling ran on.
+    stream.sync();
+    out.table = simpatico::compress_with_plan(
+      view, plan, simpatico::thread_device_stream_pool(kEncodeStreams), mr, {});
+  } else {
+    out.table = simpatico::compress_with_plan(view, plan, stream, mr, {});
+  }
+
+  auto const error = simpatico::build_compressed_table_header(
+    out.table, out.header, out.buffers, out.payload_bytes, stream);
+  if (!error.empty()) { throw std::runtime_error("build_compressed_table_header: " + error); }
+
+  auto const compressed_bytes = out.header.size() + out.payload_bytes;
+  if (static_cast<double>(compressed_bytes) >
+      max_compressed_fraction * static_cast<double>(out.uncompressed_bytes)) {
+    throw spill_compression_declined("compressed " + std::to_string(compressed_bytes) +
+                                       " bytes of " + std::to_string(out.uncompressed_bytes),
+                                     spill::encode_outcome::small_saving);
+  }
+  SIRIUS_LOG_DEBUG("[spill_compression] compressed {} bytes to {} ({} rows, {} columns)",
+                   out.uncompressed_bytes,
+                   compressed_bytes,
+                   out.num_rows,
+                   view.num_columns());
+  return out;
+}
+
 /// Encode @p source with its default plans. Throws spill_compression_declined when the
 /// encode cannot get its headroom or does not save enough; any other exception is a
 /// failure the caller treats the same way.
@@ -404,23 +469,12 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
 {
   nvtx_scoped_range nvtx_range{"sirius::compression::spill_encode"};
   source.wait_for_writer(stream);
-  auto const settings = compression::get_spill_compression_settings();
-  auto const view     = source.get_table_view();
-
-  encoded_batch out;
-  out.uncompressed_bytes = source.get_size_in_bytes();
-  out.num_rows           = view.num_rows();
+  auto const settings           = compression::get_spill_compression_settings();
+  auto const uncompressed_bytes = source.get_size_in_bytes();
 
   auto& space        = source.get_memory_space();
   auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
   if (gpu_mr == nullptr) { throw std::logic_error("spill encode: GPU space has no allocator"); }
-  // A reservation covers the allocations of the stream it is attached to, or of the
-  // calling thread under per-thread tracking. Only in the latter case does it also
-  // cover the stream pool the column-parallel encode runs on, so per-stream tracking
-  // encodes on `stream` alone.
-  auto const per_thread =
-    memory::sirius_memory_reservation_manager::gpu_allocation_tracking_scope(space) ==
-    cucascade::memory::reservation_aware_resource_adaptor::AllocationTrackingScope::PER_THREAD;
 
   // The encoder allocates from the same GPU pool the batch is being evicted from, so
   // it runs only under a reservation of its headroom, which keeps it from taking
@@ -429,7 +483,7 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
   std::size_t reserved_bytes = 0;
   if (settings.encode_reserve_fraction > 0.0) {
     auto const bytes = static_cast<std::size_t>(settings.encode_reserve_fraction *
-                                                static_cast<double>(out.uncompressed_bytes));
+                                                static_cast<double>(uncompressed_bytes));
     auto reservation = space.make_reservation_or_null(bytes);
     if (!reservation) {
       throw spill_compression_declined(
@@ -450,48 +504,12 @@ encoded_batch encode_for_spill(const cucascade::gpu_table_representation& source
     gpu_mr->reset_stream_reservation(stream);
   };
 
-  std::string plan;
-  bool all_stored = true;
-  for (cudf::size_type i = 0; i < view.num_columns(); ++i) {
-    if (i > 0) { plan += "---\n"; }
-    auto column_plan = compression::default_spill_plan(view.column(i), stream);
-    all_stored       = all_stored && column_plan == compression::kStoredPlan;
-    plan += column_plan;
-  }
-  // Storing every column as is saves nothing, and the encode would still copy the batch.
-  if (all_stored) {
-    throw spill_compression_declined("no column of the batch compresses",
-                                     spill::encode_outcome::small_saving);
-  }
-
-  auto const mr = ::cuda::mr::device_resource_ref{*gpu_mr};
-  if (per_thread) {
-    // The pool streams are not ordered after `stream`, which the batch and the plan
-    // sampling ran on.
-    stream.sync();
-    out.table = simpatico::compress_with_plan(
-      view, plan, simpatico::thread_device_stream_pool(kEncodeStreams), mr, {});
-  } else {
-    out.table = simpatico::compress_with_plan(view, plan, stream, mr, {});
-  }
-
-  auto const error = simpatico::build_compressed_table_header(
-    out.table, out.header, out.buffers, out.payload_bytes, stream);
-  if (!error.empty()) { throw std::runtime_error("build_compressed_table_header: " + error); }
-
-  auto const compressed_bytes = out.header.size() + out.payload_bytes;
-  if (static_cast<double>(compressed_bytes) >
-      settings.max_compressed_fraction * static_cast<double>(out.uncompressed_bytes)) {
-    throw spill_compression_declined("compressed " + std::to_string(compressed_bytes) +
-                                       " bytes of " + std::to_string(out.uncompressed_bytes),
-                                     spill::encode_outcome::small_saving);
-  }
-  SIRIUS_LOG_DEBUG("[spill_compression] compressed {} bytes to {} ({} rows, {} columns)",
-                   out.uncompressed_bytes,
-                   compressed_bytes,
-                   out.num_rows,
-                   view.num_columns());
-  return out;
+  return encode_table(source.get_table_view(),
+                      uncompressed_bytes,
+                      ::cuda::mr::device_resource_ref{*gpu_mr},
+                      tracks_per_thread(space),
+                      settings.max_compressed_fraction,
+                      stream);
 }
 
 /// Runs @p encode, the part of a conversion up to the encoded batch, and counts a throw of it as
@@ -700,6 +718,40 @@ std::unique_ptr<cucascade::idata_representation> flush_host_to_disk(
 }
 
 }  // namespace
+
+namespace compression {
+
+encoded_message encode_for_exchange(cudf::table_view const& table,
+                                    std::size_t raw_bytes,
+                                    cucascade::memory::memory_space& space,
+                                    ::cuda::stream_ref stream)
+{
+  nvtx_scoped_range nvtx_range{"sirius::compression::exchange_encode"};
+  constexpr double max_compressed_fraction = 0.75;
+  auto* const gpu_mr = space.get_memory_resource_of<cucascade::memory::Tier::GPU>();
+  if (gpu_mr == nullptr) { throw std::logic_error("exchange encode: GPU space has no allocator"); }
+  auto encoded =
+    std::make_shared<encoded_batch>(encode_table(table,
+                                                 raw_bytes,
+                                                 ::cuda::mr::device_resource_ref{*gpu_mr},
+                                                 tracks_per_thread(space),
+                                                 max_compressed_fraction,
+                                                 stream));
+  stream.sync();
+  encoded_message out;
+  out.header        = std::move(encoded->header);
+  out.payload_bytes = encoded->payload_bytes;
+  for (auto const& b : encoded->buffers) {
+    if (b.size_bytes > 0 && b.device_ptr != nullptr) {
+      out.buffers.push_back(
+        {static_cast<std::size_t>(b.offset), static_cast<std::size_t>(b.size_bytes), b.device_ptr});
+    }
+  }
+  out.owner = std::move(encoded);
+  return out;
+}
+
+}  // namespace compression
 
 void register_spill_compression_converters(cucascade::representation_converter_registry& registry)
 {

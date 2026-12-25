@@ -343,11 +343,18 @@ void sirius_physical_exchange_sink::sink(const operator_data& input_data,
   auto const self     = _service->worker();
   auto const number   = routed.get_position();
   // A broadcast or NULL-key batch is one data_batch for every worker. This worker's copy lands in a
-  // spillable repository, and a spilled batch can no longer be sent, so the peers go first: each
-  // peer's send holds a read lock until its frames are staged. Order per destination is kept.
-  for (std::size_t i = 0; i < batches.size(); ++i) {
-    auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
-    if (to != self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
+  // spillable repository, and a spilled batch can no longer be sent, so the peers go first, under
+  // read locks held here: a send that compresses its batch lets go of it before its frames are
+  // staged. Order per destination is kept.
+  {
+    std::vector<cucascade::read_only_data_batch> locks;
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+      if (routed.destinations()[i] != self) { locks.push_back(batches[i]->to_read_only()); }
+    }
+    for (std::size_t i = 0; i < batches.size(); ++i) {
+      auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
+      if (to != self) { _service->send(_stream, to, batches[i], /*wait_for_room=*/true, number); }
+    }
   }
   for (std::size_t i = 0; i < batches.size(); ++i) {
     auto const to = static_cast<exchange::worker_t>(routed.destinations()[i]);
