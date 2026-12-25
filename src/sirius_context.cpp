@@ -1793,13 +1793,18 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
       if (auto const* on = std::getenv("SIRIUS_EXCHANGE_COMPRESS_TCP"); on && *on == '1') {
         opts.transport_options.compress_tcp_from = std::size_t{16} << 20;
       }
+      if (auto const* on = std::getenv("SIRIUS_EXCHANGE_COMPRESS_ALL"); on && *on == '1') {
+        opts.transport_options.compress_tcp_from   = std::size_t{16} << 20;
+        opts.transport_options.compress_every_path = true;
+      }
       SIRIUS_LOG_INFO(
-        "exchange: at most {} bytes queued to peers, {} send frames, {} per peer, compression over "
-        "TCP {}",
+        "exchange: at most {} bytes queued to peers, {} send frames, {} per peer, compression {}",
         opts.transport_options.max_queued_bytes,
         opts.send_frames,
         opts.recv_frames_per_peer,
-        opts.transport_options.compress_tcp_from ? "on" : "off");
+        opts.transport_options.compress_every_path ? "to every peer"
+        : opts.transport_options.compress_tcp_from ? "to TCP peers"
+                                                   : "off");
       // A batch with no room asks the GPU's downgrade executor for it, as a task would.
       // terminate() shuts the exchange down before the executors go.
       opts.transport_options.request_room = [&downgrade = get_downgrade_executor(gpu->get_id()),

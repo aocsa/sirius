@@ -326,8 +326,9 @@ TEST_CASE("a remote send checks the slice's position before preparation and agai
 TEST_CASE("batches to TCP peers travel compressed and arrive with every row",
           "[exchange][transport]")
 {
-  bool const over_tcp = GENERATE(true, false);
-  CAPTURE(over_tcp);
+  auto const [over_tcp, every_path] =
+    GENERATE(std::pair{true, false}, std::pair{false, false}, std::pair{false, true});
+  CAPTURE(over_tcp, every_path);
   auto& stats       = sirius::spill::io_stats::get();
   auto const before = stats.snapshot();
   cluster c{3,
@@ -335,11 +336,11 @@ TEST_CASE("batches to TCP peers travel compressed and arrive with every row",
             8,
             {.shuffle = true, .over_tcp = over_tcp},
             env().host,
-            transport::options{.compress_tcp_from = 1}};
+            transport::options{.compress_tcp_from = 1, .compress_every_path = every_path}};
   all_to_all(c, {1, 2}, 3, 20'000);
   // Only compressed batches land in host memory here: two peers, two streams, three batches each.
   CHECK(stats.snapshot().exchange_to_host_batches - before.exchange_to_host_batches ==
-        (over_tcp ? 3 * 2 * 2 * 3 : 0));
+        (over_tcp || every_path ? 3 * 2 * 2 * 3 : 0));
 }
 
 TEST_CASE("one credit per peer and one send frame still deliver many-frame batches",

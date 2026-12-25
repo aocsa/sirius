@@ -700,9 +700,10 @@ void transport::send(stream_id stream,
   // frame the engine has staged. The event orders staging after the producer's writes even
   // when planning an unsliced fixed-width batch returns without waiting.
   ::cuda::stream_ref const plan_stream{e.gpu.acquire_stream()};
-  auto const query         = query_of(stream);
-  auto const compress_from = e.fab.over_tcp(to) ? e.opts.compress_tcp_from : std::nullopt;
-  auto out                 = outgoing_batch::make(
+  auto const query = query_of(stream);
+  auto const compress_from =
+    e.opts.compress_every_path || e.fab.over_tcp(to) ? e.opts.compress_tcp_from : std::nullopt;
+  auto out = outgoing_batch::make(
     std::move(batch),
     plan_stream,
     [&] {
@@ -833,7 +834,7 @@ void transport::forget(distributed_query_id first, distributed_query_id last)
     };
     using enum compression_outcome;
     SIRIUS_LOG_INFO(
-      "exchange: query {} on worker {} over TCP: {:.3f} GB sent as {:.3f} GB; {} batches "
+      "exchange: query {} on worker {}, compression: {:.3f} GB sent as {:.3f} GB; {} batches "
       "compressed "
       "({:.3f} GB) in {:.3f} s of encoding; raw: {} small ({:.3f} GB), {} with little saving "
       "({:.3f} GB), {} failed ({:.3f} GB); {} arrivals waited for host memory since the start",

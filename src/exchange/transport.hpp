@@ -132,6 +132,8 @@ class transport {
     std::size_t max_queued_bytes = std::size_t{1} << 30;
     /// Compresses batches of at least this many bytes to peers reached over TCP. Unset: none.
     std::optional<std::size_t> compress_tcp_from;
+    /// With compress_tcp_from set: compresses to every peer, however it is reached.
+    bool compress_every_path{false};
     /// How long the engine may hold work, or wait for batches a peer's end promised, without
     /// progress before it fails: a lost peer is fail-stop (#2373), so this bounds how long one
     /// hangs a query.
@@ -247,7 +249,8 @@ class transport {
   std::condition_variable _room;
   /// Sent batches not yet freed, by query; _released is notified as they are.
   std::map<distributed_query_id, std::size_t> _held;
-  /// What compression did for each live query's batches to TCP peers; logged by forget().
+  /// What compression did for each live query's batches to the peers it applies to; logged by
+  /// forget().
   struct compression_use {
     std::uint64_t raw_bytes{0};
     std::uint64_t sent_bytes{0};
