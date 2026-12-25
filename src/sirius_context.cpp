@@ -1777,13 +1777,8 @@ std::shared_ptr<sirius::exchange::exchange_service> SiriusContext::get_exchange_
           "(CUDA_VISIBLE_DEVICES)",
           gpus);
       }
-      auto* gpu = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
-      // Numbered by NUMA node, so a worker whose GPU is on another node has no host space 0.
-      auto const host_spaces = memory.get_memory_spaces_for_tier(cucascade::memory::Tier::HOST);
-      auto* host             = host_spaces.empty()
-                                 ? nullptr
-                                 : memory.get_memory_space(cucascade::memory::Tier::HOST,
-                                               host_spaces.front()->get_device_id());
+      auto* gpu  = memory.get_memory_space(cucascade::memory::Tier::GPU, 0);
+      auto* host = sirius::exchange::worker_host_space(memory);
       sirius::exchange::nixl_exchange_options opts;
       opts.staging              = params.exchange_host_staging;
       opts.use_shared_memory    = params.exchange_shared_memory;
