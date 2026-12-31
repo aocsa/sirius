@@ -30,6 +30,8 @@ cufile.log
 *result.csv
 *output.txt
 *.tsv
+# Vendored pstack ships a TSV template. The rule above would drop it.
+!.cursor/plugins/pstack/**/*.tsv
 # pixi environments
 .pixi/*
 !.pixi/config.toml

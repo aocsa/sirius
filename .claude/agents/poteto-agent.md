@@ -1,0 +1,1 @@
+../../.cursor/plugins/pstack/agents/poteto-agent.md
