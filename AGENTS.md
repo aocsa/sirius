@@ -5,6 +5,15 @@ operations to the GPU (via cuDF/RMM/cuCascade) and falling back to DuckDB's CPU 
 otherwise. Once the extension is loaded it **transparently intercepts** normal SQL and runs it
 on the GPU — no special syntax needed.
 
+## Software factory
+
+Before changing Sirius, read [design principles](docs/design-principles.md),
+[project goals](docs/project-goals.md), and [empirical research](docs/empirical-research.md).
+[pstack](.cursor/plugins/pstack/README.md) (Lauren Tan) is vendored at
+`.cursor/plugins/pstack/`. Its skills are linked from
+[`.agents/skills`](.agents/skills) and `.claude/skills/`, same as the other shared skills.
+Use [poteto-mode](.agents/skills/poteto-mode/SKILL.md) for rigorous work.
+
 ## Contributions & PRs
 
 **The default branch is `main`** — branch and open PRs against it. If your local clone or a
